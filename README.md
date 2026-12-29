@@ -4,6 +4,7 @@
 ![Python: 3.10+ stdlib](https://img.shields.io/badge/python-3.10%2B%20stdlib--only-green.svg)
 ![Spec: Agent Skills](https://img.shields.io/badge/spec-agentskills.io-orange.svg)
 [![CI](https://github.com/bytarik/hardware-engineering-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/bytarik/hardware-engineering-skills/actions/workflows/ci.yml)
+[![Listed in Awesome Agent Skills](https://sagargupta.online/awesome-skills/badge.svg)](https://github.com/Sagargupta16/awesome-skills)
 
 Deterministic, standards-grounded **Agent Skills** for end-to-end electronic hardware design, verification, manufacturing release, and commercial product engineering. Compatible with the [Agent Skills specification](https://agentskills.io) across **Claude Code**, **OpenAI Codex**, **Gemini / Antigravity**, and any compatible CLI/IDE agent harness.
 
