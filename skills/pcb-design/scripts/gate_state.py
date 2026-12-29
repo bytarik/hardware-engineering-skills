@@ -204,7 +204,7 @@ def display_path(project: Path, p: Path) -> str:
     proj_root = project.resolve()
     resolved = p.resolve()
     if resolved.is_relative_to(proj_root):
-        return str(resolved.relative_to(proj_root))
+        return resolved.relative_to(proj_root).as_posix()
     return str(resolved)
 
 

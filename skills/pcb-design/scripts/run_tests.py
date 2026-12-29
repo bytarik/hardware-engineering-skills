@@ -5,6 +5,7 @@ Expected values come from hand calculations or primary standards, never copied f
 from __future__ import annotations
 
 import json
+import locale
 import os
 import subprocess
 import sys
@@ -16,7 +17,10 @@ S = Path(__file__).resolve().parent
 
 
 def run(script: str, *a: str, cwd: str | None = None):
-    enc = os.environ.get("PYTHONIOENCODING", "").split(":", 1)[0] or "utf-8"
+    enc = (
+        os.environ.get("PYTHONIOENCODING", "").split(":", 1)[0]
+        or ("utf-8" if os.environ.get("PYTHONUTF8") == "1" else locale.getpreferredencoding(False))
+    )
     r = subprocess.run([sys.executable, "-B", str(S / script), *a], capture_output=True, text=True, encoding=enc, errors="replace", cwd=cwd)
     return r.returncode, r.stdout, r.stderr
 

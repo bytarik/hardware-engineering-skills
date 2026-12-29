@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import locale
 import os
 import subprocess
 import sys
@@ -14,7 +15,10 @@ VAL = S / "validate_skill.py"
 
 
 def run(script: Path, *args: str):
-    enc = os.environ.get("PYTHONIOENCODING", "").split(":", 1)[0] or "utf-8"
+    enc = (
+        os.environ.get("PYTHONIOENCODING", "").split(":", 1)[0]
+        or ("utf-8" if os.environ.get("PYTHONUTF8") == "1" else locale.getpreferredencoding(False))
+    )
     r = subprocess.run([sys.executable, "-B", str(script), *args], capture_output=True, text=True, encoding=enc, errors="replace")
     return r.returncode, r.stdout, r.stderr
 
