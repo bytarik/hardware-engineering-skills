@@ -1,0 +1,1149 @@
+#!/usr/bin/env python3
+"""Zero-pcbnew streaming KiCad .kicad_pcb physics and geometry auditor.
+
+Uses Python 3.10+ standard library only. Streams past large (zone ...) blocks so
+13 MB+ boards scan in around one second.
+Subcommands: proximity, mounting-holes, density, trace-drop, board-mate.
+Exit codes: 0 clean | 1 violation | 2 uncheckable (missing pin, corrupt file, disconnected net).
+"""
+from __future__ import annotations
+
+import argparse
+import heapq
+import json
+import math
+import re
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterator
+
+COPPER_LAYERS_ORDER = ("F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu", "B.Cu")
+SKIP_BBOX_RE = re.compile(r"^(H\d+|FID\d*|MH\d*|TP\d*)$", re.IGNORECASE)
+
+
+@dataclass
+class Pad:
+    ref: str
+    num: str
+    wx: float
+    wy: float
+    sx: float
+    sy: float
+    angle_deg: float
+    layers: set[str]
+    net: str
+    attr: str
+    pinfunction: str = ""
+
+
+@dataclass
+class Footprint:
+    ref: str
+    lib_id: str
+    layer: str
+    fx: float
+    fy: float
+    deg: float
+    pads: list[Pad] = field(default_factory=list)
+
+
+@dataclass
+class Segment:
+    layer: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    width: float
+    net: str
+
+
+@dataclass
+class Via:
+    x: float
+    y: float
+    size: float
+    drill: float
+    layers: tuple[str, str]
+    net: str
+
+
+@dataclass
+class ZonePour:
+    layers: set[str]
+    net: str
+    polygons: list[tuple[str, list[tuple[float, float]]]]  # (layer, pts)
+
+
+@dataclass
+class Board:
+    copper_layers: list[str]
+    nets: dict[int, str]
+    footprints: dict[str, Footprint]
+    segments: list[Segment]
+    vias: list[Via]
+    edge_points: list[tuple[float, float]]
+    bad_arcs: list[tuple[float, float, float]]  # (mid_x, mid_y, angle_deg)
+    zones: list[ZonePour] = field(default_factory=list)
+    copper_net_nodes: int = 0
+    resolved_copper_nets: int = 0
+
+
+def _err(msg: str, rc: int = 2) -> int:
+    print(f"UNCHECKABLE: {msg}", file=sys.stderr)
+    return rc
+
+
+def _tokenize_sexp(block: str) -> list[Any]:
+    """Parse a single S-expression block into nested Python lists."""
+    out: list[Any] = []
+    stack: list[list[Any]] = [out]
+    i = 0
+    n = len(block)
+    while i < n:
+        c = block[i]
+        if c.isspace():
+            i += 1
+            continue
+        if c == "(":
+            lst: list[Any] = []
+            stack[-1].append(lst)
+            stack.append(lst)
+            i += 1
+            continue
+        if c == ")":
+            if len(stack) > 1:
+                stack.pop()
+            i += 1
+            continue
+        if c == '"':
+            j = i + 1
+            buf: list[str] = []
+            while j < n:
+                ch = block[j]
+                if ch == "\\" and j + 1 < n:
+                    nxt = block[j + 1]
+                    buf.append({"n": "\n", "t": "\t", "r": "\r"}.get(nxt, nxt))
+                    j += 2
+                    continue
+                if ch == '"':
+                    break
+                buf.append(ch)
+                j += 1
+            stack[-1].append("".join(buf))
+            i = j + 1
+            continue
+        j = i
+        while j < n and not block[j].isspace() and block[j] not in "()":
+            j += 1
+        stack[-1].append(block[i:j])
+        i = j
+    return out[0] if out and isinstance(out[0], list) else []
+
+
+def iter_top_blocks(text: str, wanted: set[str]) -> Iterator[tuple[str, str]]:
+    """Stream only requested top-level blocks from the root (kicad_pcb ...)."""
+    n = len(text)
+    i = text.find("(")
+    if i == -1:
+        return
+    i += 1
+    while i < n and text[i].isspace():
+        i += 1
+    while i < n and not text[i].isspace() and text[i] not in "()":
+        i += 1
+
+    depth = 1
+    in_str = False
+    while i < n and depth >= 1:
+        c = text[i]
+        if in_str:
+            if c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            i += 1
+            continue
+        if c == "(":
+            if depth == 1:
+                start = i
+                j = i + 1
+                while j < n and text[j].isspace():
+                    j += 1
+                k = j
+                while k < n and not text[k].isspace() and text[k] not in "()":
+                    k += 1
+                tag = text[j:k]
+                keep = tag in wanted
+                d = 1
+                p = k
+                s_in = False
+                while p < n and d > 0:
+                    ch = text[p]
+                    if s_in:
+                        if ch == "\\" and p + 1 < n:
+                            p += 2
+                            continue
+                        if ch == '"':
+                            s_in = False
+                        p += 1
+                        continue
+                    if ch == '"':
+                        s_in = True
+                    elif ch == "(":
+                        d += 1
+                    elif ch == ")":
+                        d -= 1
+                    p += 1
+                if keep:
+                    yield tag, text[start:p]
+                i = p
+                continue
+            depth += 1
+            i += 1
+            continue
+        if c == ")":
+            depth -= 1
+            i += 1
+            continue
+        i += 1
+
+
+def _child(node: list[Any], tag: str) -> list[Any] | None:
+    for el in node[1:]:
+        if isinstance(el, list) and el and el[0] == tag:
+            return el
+    return None
+
+
+def _children(node: list[Any], tag: str) -> list[list[Any]]:
+    return [el for el in node[1:] if isinstance(el, list) and el and el[0] == tag]
+
+
+def _f(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _expand_layers(raw_layers: list[str], copper_layers: list[str]) -> set[str]:
+    out: set[str] = set()
+    for lyr in raw_layers:
+        if lyr == "*.Cu":
+            out.update(copper_layers)
+        elif lyr.endswith(".Cu"):
+            out.add(lyr)
+    return out
+
+
+def _arc_sweep_deg(
+    s: tuple[float, float], m: tuple[float, float], e: tuple[float, float]
+) -> float | None:
+    """Compute arc sweep angle in degrees from (start, mid, end) points."""
+    x1, y1 = s
+    x2, y2 = m
+    x3, y3 = e
+    d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(d) < 1e-9:
+        return None
+    s1 = x1 * x1 + y1 * y1
+    s2 = x2 * x2 + y2 * y2
+    s3 = x3 * x3 + y3 * y3
+    cx = (s1 * (y2 - y3) + s2 * (y3 - y1) + s3 * (y1 - y2)) / d
+    cy = (s1 * (x3 - x2) + s2 * (x1 - x3) + s3 * (x2 - x1)) / d
+
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    a2 = math.atan2(y2 - cy, x2 - cx)
+    a3 = math.atan2(y3 - cy, x3 - cx)
+
+    def ccw(fr: float, to: float) -> float:
+        return (to - fr) % (2.0 * math.pi)
+
+    if ccw(a1, a2) <= ccw(a1, a3):
+        sweep = ccw(a1, a3)
+    else:
+        sweep = ccw(a3, a1)
+    return math.degrees(sweep)
+
+
+def _pad_world_xy(fx: float, fy: float, fp_deg: float, px: float, py: float) -> tuple[float, float]:
+    """Verified KiCad 9 pad transform (identical for both F.Cu and B.Cu)."""
+    a = math.radians(fp_deg)
+    return (
+        fx + px * math.cos(a) + py * math.sin(a),
+        fy - px * math.sin(a) + py * math.cos(a),
+    )
+
+
+def _resolve_net_node(nn: list[Any] | None, nets: dict[int, str]) -> tuple[bool, str]:
+    """Resolve KiCad 9 numeric (net 1) / (net 1 "VBUS") and KiCad 10 string (net "VBUS")."""
+    if not nn or len(nn) < 2:
+        return False, ""
+    if len(nn) >= 3:
+        return True, str(nn[2])
+    tok = str(nn[1])
+    if tok.lstrip("-").isdigit():
+        return True, nets.get(int(tok), "")
+    return True, tok
+
+
+def _sample_arc(
+    ps: tuple[float, float],
+    pm: tuple[float, float],
+    pe: tuple[float, float],
+    steps: int = 16,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Approximate a 3-point circular arc by line segments for clearance checks."""
+    ax, ay = ps
+    bx, by = pm
+    cx, cy = pe
+    d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if abs(d) < 1e-12:
+        return [(ps, pe)]
+    ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d
+    uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d
+    r = math.hypot(ax - ux, ay - uy)
+    if r <= 0:
+        return [(ps, pe)]
+    a1 = math.atan2(ay - uy, ax - ux)
+    a2 = math.atan2(by - uy, bx - ux)
+    a3 = math.atan2(cy - uy, cx - ux)
+
+    def _ccw(u: float, v: float) -> float:
+        return (v - u) % (2.0 * math.pi)
+
+    if _ccw(a1, a2) <= _ccw(a1, a3):
+        sweep = _ccw(a1, a3)
+    else:
+        sweep = -_ccw(a3, a1)
+    pts = [(ux + r * math.cos(a1 + sweep * i / steps), uy + r * math.sin(a1 + sweep * i / steps)) for i in range(steps + 1)]
+    return [(pts[i], pts[i + 1]) for i in range(steps)]
+
+
+def _point_in_poly(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-18) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _extract_balanced(text: str, start: int) -> tuple[str, int]:
+    depth = 0
+    in_str = False
+    esc = False
+    n = len(text)
+    for i in range(start, n):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1], i + 1
+    return text[start:], n
+
+
+def _parse_outer_zone(blk: str, nets: dict[int, str], outer: tuple[str, str]) -> tuple[ZonePour | None, bool, bool]:
+    """Fast regex-based outer-layer zone parser to avoid tokenizing huge filled polygons."""
+    hdr_end = blk.find("(filled_polygon")
+    hdr = blk[:hdr_end] if hdr_end != -1 else blk
+    # Skip keepout zones (rule areas)
+    if "(keepout" in hdr:
+        return None, False, False
+    z_layers: set[str] = set()
+    lm = re.search(r'\(layers\s+([^)]*)\)', hdr)
+    if lm:
+        for tok in re.findall(r'"([^"]+)"|(\S+)', lm.group(1)):
+            name = tok[0] or tok[1]
+            if name in ("*.Cu", "F&B.Cu"):
+                z_layers.update(outer)
+            elif name in outer:
+                z_layers.add(name)
+    lm1 = re.search(r'\(layer\s+(?:"([^"]+)"|(\S+))\)', hdr)
+    if lm1 and not lm:
+        name = lm1.group(1) or lm1.group(2)
+        if name in outer:
+            z_layers.add(name)
+    if not z_layers:
+        return None, False, False
+
+    has_net = False
+    net_name = ""
+    nnm = re.search(r'\(net_name\s+"([^"]*)"\)', hdr)
+    if nnm:
+        has_net = True
+        net_name = nnm.group(1)
+    else:
+        nm = re.search(r'\(net\s+(?:"([^"]*)"|(-?\d+))\)', hdr)
+        if nm:
+            has_net = True
+            if nm.group(1) is not None:
+                net_name = nm.group(1)
+            elif nm.group(2) is not None:
+                net_name = nets.get(int(nm.group(2)), "")
+
+    polys: list[tuple[str, list[tuple[float, float]]]] = []
+    pos = 0
+    while True:
+        idx = blk.find("(filled_polygon", pos)
+        if idx == -1:
+            break
+        fp_blk, pos = _extract_balanced(blk, idx)
+        plm = re.search(r'\(layer\s+(?:"([^"]+)"|(\S+))\)', fp_blk[:120])
+        plyr = (plm.group(1) or plm.group(2)) if plm else next(iter(z_layers))
+        if plyr not in outer:
+            continue
+        pts_idx = fp_blk.find("(pts")
+        if pts_idx == -1:
+            continue
+        pts_blk, _ = _extract_balanced(fp_blk, pts_idx)
+        pts = [(float(x), float(y)) for x, y in re.findall(r'\(xy\s+([-\d.eE+]+)\s+([-\d.eE+]+)\)', pts_blk)]
+        if len(pts) >= 3:
+            polys.append((plyr, pts))
+    return ZonePour(layers=z_layers, net=net_name, polygons=polys), has_net, bool(net_name)
+
+
+def load_board(path: Path, load_outer_zones: bool = False) -> Board:
+    text = path.read_text(encoding="utf-8")
+    if "(kicad_pcb" not in text[:200]:
+        raise ValueError(f"Does not appear to be a KiCad PCB file: {path}")
+
+    wanted = {"layers", "net", "footprint", "segment", "arc", "via", "gr_line", "gr_arc", "gr_rect", "gr_poly"}
+    if load_outer_zones:
+        wanted.add("zone")
+    copper_layers: list[str] = []
+    nets: dict[int, str] = {}
+    footprints: dict[str, Footprint] = {}
+    segments: list[Segment] = []
+    vias: list[Via] = []
+    zones: list[ZonePour] = []
+    edge_points: list[tuple[float, float]] = []
+    bad_arcs: list[tuple[float, float, float]] = []
+    copper_net_nodes = 0
+    resolved_copper_nets = 0
+
+    raw_fps: list[list[Any]] = []
+    outer = ("F.Cu", "B.Cu")
+    for tag, blk in iter_top_blocks(text, wanted):
+        if tag == "zone":
+            zp, has_n, res_n = _parse_outer_zone(blk, nets, outer)
+            if zp is not None:
+                zones.append(zp)
+                if has_n:
+                    copper_net_nodes += 1
+                if res_n:
+                    resolved_copper_nets += 1
+            continue
+        node = _tokenize_sexp(blk)
+        if not node:
+            continue
+        if tag == "layers":
+            for el in node[1:]:
+                if isinstance(el, list) and len(el) >= 3 and isinstance(el[1], str):
+                    nm = el[1]
+                    if nm in ("F.Cu", "B.Cu") or re.fullmatch(r"In\d+\.Cu", nm):
+                        copper_layers.append(nm)
+        elif tag == "net":
+            if len(node) >= 3:
+                try:
+                    nets[int(node[1])] = str(node[2])
+                except ValueError:
+                    pass
+        elif tag == "footprint":
+            raw_fps.append(node)
+        elif tag == "segment":
+            sn, en, wn, ln, nn = (
+                _child(node, "start"), _child(node, "end"),
+                _child(node, "width"), _child(node, "layer"), _child(node, "net"),
+            )
+            if sn and en and wn and ln and len(sn) >= 3 and len(en) >= 3:
+                has_n, net_name = _resolve_net_node(nn, nets)
+                if has_n:
+                    copper_net_nodes += 1
+                if net_name:
+                    resolved_copper_nets += 1
+                segments.append(Segment(
+                    layer=str(ln[1]),
+                    x1=_f(sn[1]), y1=_f(sn[2]),
+                    x2=_f(en[1]), y2=_f(en[2]),
+                    width=_f(wn[1]),
+                    net=net_name,
+                ))
+        elif tag == "arc":
+            sn, mn, en, wn, ln, nn = (
+                _child(node, "start"), _child(node, "mid"), _child(node, "end"),
+                _child(node, "width"), _child(node, "layer"), _child(node, "net"),
+            )
+            if sn and mn and en and wn and ln and len(sn) >= 3 and len(mn) >= 3 and len(en) >= 3:
+                has_n, net_name = _resolve_net_node(nn, nets)
+                if has_n:
+                    copper_net_nodes += 1
+                if net_name:
+                    resolved_copper_nets += 1
+                w_val = _f(wn[1])
+                lyr = str(ln[1])
+                for p1, p2 in _sample_arc((_f(sn[1]), _f(sn[2])), (_f(mn[1]), _f(mn[2])), (_f(en[1]), _f(en[2]))):
+                    segments.append(Segment(layer=lyr, x1=p1[0], y1=p1[1], x2=p2[0], y2=p2[1], width=w_val, net=net_name))
+        elif tag == "via":
+            an, sn, dn, ln, nn = (
+                _child(node, "at"), _child(node, "size"),
+                _child(node, "drill"), _child(node, "layers"), _child(node, "net"),
+            )
+            if an and sn and len(an) >= 3:
+                has_n, net_name = _resolve_net_node(nn, nets)
+                if has_n:
+                    copper_net_nodes += 1
+                if net_name:
+                    resolved_copper_nets += 1
+                l_pair = (str(ln[1]), str(ln[2])) if ln and len(ln) >= 3 else ("F.Cu", "B.Cu")
+                vias.append(Via(
+                    x=_f(an[1]), y=_f(an[2]),
+                    size=_f(sn[1]),
+                    drill=_f(dn[1]) if dn else 0.0,
+                    layers=l_pair,
+                    net=net_name,
+                ))
+        elif tag in ("gr_line", "gr_arc", "gr_rect", "gr_poly"):
+            ln = _child(node, "layer")
+            if not ln or str(ln[1]) != "Edge.Cuts":
+                continue
+            if tag == "gr_line":
+                s, e = _child(node, "start"), _child(node, "end")
+                if s and e and len(s) >= 3 and len(e) >= 3:
+                    edge_points.extend([(_f(s[1]), _f(s[2])), (_f(e[1]), _f(e[2]))])
+            elif tag == "gr_rect":
+                s, e = _child(node, "start"), _child(node, "end")
+                if s and e and len(s) >= 3 and len(e) >= 3:
+                    edge_points.extend([(_f(s[1]), _f(s[2])), (_f(e[1]), _f(e[2]))])
+            elif tag == "gr_arc":
+                s, m, e = _child(node, "start"), _child(node, "mid"), _child(node, "end")
+                if s and m and e and len(s) >= 3 and len(m) >= 3 and len(e) >= 3:
+                    ps, pm, pe = (_f(s[1]), _f(s[2])), (_f(m[1]), _f(m[2])), (_f(e[1]), _f(e[2]))
+                    edge_points.extend([ps, pm, pe])
+                    sw = _arc_sweep_deg(ps, pm, pe)
+                    if sw is not None and sw > 185.0:
+                        bad_arcs.append((pm[0], pm[1], sw))
+            elif tag == "gr_poly":
+                pts = _child(node, "pts")
+                if pts:
+                    for xy in _children(pts, "xy"):
+                        if len(xy) >= 3:
+                            edge_points.append((_f(xy[1]), _f(xy[2])))
+
+    if not copper_layers:
+        copper_layers = ["F.Cu", "B.Cu"]
+
+    for node in raw_fps:
+        lib_id = str(node[1]) if len(node) >= 2 else ""
+        ln = _child(node, "layer")
+        an = _child(node, "at")
+        if not an or len(an) < 3:
+            continue
+        fx, fy = _f(an[1]), _f(an[2])
+        deg = _f(an[3]) if len(an) >= 4 else 0.0
+        fp_layer = str(ln[1]) if ln and len(ln) >= 2 else "F.Cu"
+
+        ref = ""
+        for prop in _children(node, "property"):
+            if len(prop) >= 3 and str(prop[1]) == "Reference":
+                ref = str(prop[2])
+                break
+        if not ref:
+            for ft in _children(node, "fp_text"):
+                if len(ft) >= 3 and str(ft[1]) == "reference":
+                    ref = str(ft[2])
+                    break
+        if not ref:
+            continue
+
+        fp = Footprint(ref=ref, lib_id=lib_id, layer=fp_layer, fx=fx, fy=fy, deg=deg)
+        for pn in _children(node, "pad"):
+            if len(pn) < 4:
+                continue
+            pnum = str(pn[1])
+            pattr = str(pn[2])
+            pan = _child(pn, "at")
+            psn = _child(pn, "size")
+            pln = _child(pn, "layers")
+            pnet = _child(pn, "net")
+            pfunc_n = _child(pn, "pinfunction")
+            pfunc = str(pfunc_n[1]) if pfunc_n and len(pfunc_n) >= 2 else ""
+            px = _f(pan[1]) if pan and len(pan) >= 3 else 0.0
+            py = _f(pan[2]) if pan and len(pan) >= 3 else 0.0
+            pdeg = _f(pan[3]) if pan and len(pan) >= 4 else deg
+            sx = _f(psn[1]) if psn and len(psn) >= 3 else 0.0
+            sy = _f(psn[2]) if psn and len(psn) >= 3 else 0.0
+            raw_l = [str(x) for x in pln[1:]] if pln else []
+            lset = _expand_layers(raw_l, copper_layers)
+            has_n, net_name = _resolve_net_node(pnet, nets)
+            if has_n:
+                copper_net_nodes += 1
+            if net_name:
+                resolved_copper_nets += 1
+            wx, wy = _pad_world_xy(fx, fy, deg, px, py)
+            fp.pads.append(Pad(
+                ref=ref, num=pnum, wx=wx, wy=wy, sx=sx, sy=sy,
+                angle_deg=pdeg, layers=lset, net=net_name, attr=pattr, pinfunction=pfunc,
+            ))
+        footprints[ref] = fp
+
+    return Board(
+        copper_layers=copper_layers, nets=nets, footprints=footprints,
+        segments=segments, vias=vias, edge_points=edge_points, bad_arcs=bad_arcs,
+        zones=zones, copper_net_nodes=copper_net_nodes, resolved_copper_nets=resolved_copper_nets,
+    )
+
+
+def _pt_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> tuple[float, float]:
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 == 0.0 else max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+    return math.hypot(x1 + t * dx - px, y1 + t * dy - py), t
+
+
+def _pt_rot_rect_dist(px: float, py: float, pad: Pad) -> float:
+    a = math.radians(pad.angle_deg)
+    rx = px - pad.wx
+    ry = py - pad.wy
+    lx = rx * math.cos(a) - ry * math.sin(a)
+    ly = rx * math.sin(a) + ry * math.cos(a)
+    dx = max(abs(lx) - pad.sx * 0.5, 0.0)
+    dy = max(abs(ly) - pad.sy * 0.5, 0.0)
+    return math.hypot(dx, dy)
+
+
+def _find_pads(board: Board, pin_spec: str) -> list[Pad]:
+    if "." not in pin_spec:
+        return []
+    ref, pnum = pin_spec.split(".", 1)
+    fp = board.footprints.get(ref)
+    if not fp:
+        return []
+    return [p for p in fp.pads if p.num == pnum or (p.pinfunction and p.pinfunction == pnum)]
+
+
+def _is_foreign_net(net: str, hole_net: str) -> bool:
+    if not net or net.startswith("unconnected-"):
+        return False
+    return net != hole_net
+
+
+def cmd_proximity(args: argparse.Namespace) -> int:
+    pcb_p, rules_p = Path(args.board), Path(args.rules)
+    if not pcb_p.is_file() or not rules_p.is_file():
+        return _err("PCB or rules JSON file not found.")
+    try:
+        board = load_board(pcb_p)
+        raw = json.loads(rules_p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        return _err(str(exc))
+
+    rules = raw.get("rules") if isinstance(raw, dict) else raw
+    if not isinstance(rules, list) or not rules:
+        return _err("Rules list is empty or malformed.")
+
+    fails = 0
+    missing = 0
+    for idx, r in enumerate(rules, 1):
+        if not isinstance(r, dict) or "a" not in r or "b" not in r or "max_mm" not in r:
+            print(f"MISSING rule #{idx}: 'a', 'b', 'max_mm' are required")
+            missing += 1
+            continue
+        pa = _find_pads(board, str(r["a"]))
+        pb = _find_pads(board, str(r["b"]))
+        if not pa or not pb:
+            which = str(r["a"]) if not pa else str(r["b"])
+            print(f"MISSING pin not found: {which}")
+            missing += 1
+            continue
+        max_mm = _f(r["max_mm"], -1.0)
+        if max_mm < 0.0:
+            print(f"MISSING invalid max_mm: {r['max_mm']!r}")
+            missing += 1
+            continue
+        dist = min(math.hypot(a.wx - b.wx, a.wy - b.wy) for a in pa for b in pb)
+        reason = str(r.get("reason", ""))
+        if dist > max_mm:
+            fails += 1
+            print(f"VIOLATION {r['a']} <-> {r['b']}: {dist:.2f} mm > {max_mm:.2f} mm | {reason}")
+
+    print(f"PROXIMITY: {len(rules)} rules | {fails} violations | {missing} uncheckable")
+    return 1 if fails else (2 if missing else 0)
+
+
+def cmd_mounting_holes(args: argparse.Namespace) -> int:
+    pcb_p = Path(args.board)
+    if not pcb_p.is_file():
+        return _err(f"PCB not found: {pcb_p}")
+    if args.radius_mm <= 0:
+        return _err("--radius-mm must be > 0.")
+    try:
+        board = load_board(pcb_p, load_outer_zones=True)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return _err(str(exc))
+
+    if board.copper_net_nodes > 0 and board.resolved_copper_nets == 0:
+        return _err("Copper net nodes exist, but zero net names could be resolved (check KiCad format).")
+
+    unfilled = [z.net or "(unnamed)" for z in board.zones if z.net and not z.polygons]
+    if unfilled:
+        return _err(
+            f"Unfilled outer-layer zone(s) found ({', '.join(sorted(set(unfilled))[:5])}) -- "
+            "refill zones in KiCad before running mounting-holes."
+        )
+
+    pref = re.escape(args.hole_prefix)
+    hole_re = re.compile(rf"^{pref}\d+$", re.IGNORECASE)
+    holes: list[Footprint] = [
+        fp for fp in sorted(board.footprints.values(), key=lambda f: f.ref)
+        if hole_re.match(fp.ref) or "mountinghole" in fp.lib_id.lower()
+    ]
+    if not holes:
+        if args.allow_no_holes:
+            print("WARNING: No mounting holes found (--allow-no-holes).")
+            return 0
+        return _err("No mounting holes found (pass --allow-no-holes if intentional).")
+
+    outer = ("F.Cu", "B.Cu")
+    violations: dict[tuple[str, str, str], float] = {}
+
+    for h in holes:
+        hx, hy = h.fx, h.fy
+        hole_net = next((p.net for p in h.pads if p.net), "")
+        for s in board.segments:
+            if s.layer not in outer or not _is_foreign_net(s.net, hole_net):
+                continue
+            d, _ = _pt_seg_dist(hx, hy, s.x1, s.y1, s.x2, s.y2)
+            clearance = d - s.width * 0.5
+            if clearance < args.radius_mm:
+                key = (h.ref, s.layer, s.net)
+                violations[key] = min(violations.get(key, 1e9), max(0.0, clearance))
+        for v in board.vias:
+            if not _is_foreign_net(v.net, hole_net):
+                continue
+            clearance = math.hypot(hx - v.x, hy - v.y) - v.size * 0.5
+            if clearance < args.radius_mm:
+                for lyr in outer:
+                    key = (h.ref, lyr, v.net)
+                    violations[key] = min(violations.get(key, 1e9), max(0.0, clearance))
+        for fp in board.footprints.values():
+            if fp.ref == h.ref:
+                continue
+            for p in fp.pads:
+                if p.attr == "np_thru_hole" or not _is_foreign_net(p.net, hole_net):
+                    continue
+                hit_outer = [lyr for lyr in outer if lyr in p.layers]
+                if not hit_outer:
+                    continue
+                clearance = _pt_rot_rect_dist(hx, hy, p)
+                if clearance < args.radius_mm:
+                    for lyr in hit_outer:
+                        key = (h.ref, lyr, p.net)
+                        violations[key] = min(violations.get(key, 1e9), max(0.0, clearance))
+        for z in board.zones:
+            if not _is_foreign_net(z.net, hole_net):
+                continue
+            for lyr, poly in z.polygons:
+                if lyr not in outer:
+                    continue
+                if _point_in_poly(hx, hy, poly):
+                    clearance = 0.0
+                else:
+                    clearance = 1e9
+                    n_pts = len(poly)
+                    for idx in range(n_pts):
+                        p1 = poly[idx]
+                        p2 = poly[(idx + 1) % n_pts]
+                        d, _ = _pt_seg_dist(hx, hy, p1[0], p1[1], p2[0], p2[1])
+                        if d < clearance:
+                            clearance = d
+                if clearance < args.radius_mm:
+                    key = (h.ref, lyr, z.net)
+                    violations[key] = min(violations.get(key, 1e9), max(0.0, clearance))
+
+    for (href, lyr, net), mm_val in sorted(violations.items()):
+        side = "top" if lyr == "F.Cu" else "bottom"
+        print(f"UNDER-WASHER {href} {side} {net} {mm_val:.2f} mm (< {args.radius_mm:.2f} mm)")
+    print(f"MOUNTING HOLES: {len(holes)} holes | radius {args.radius_mm:.2f} mm | copper violations: {len(violations)}")
+    return 1 if violations else 0
+
+
+def cmd_density(args: argparse.Namespace) -> int:
+    pcb_p = Path(args.board)
+    if not pcb_p.is_file():
+        return _err(f"PCB not found: {pcb_p}")
+    if args.grid_mm <= 0 or args.max_cell_pct <= 0:
+        return _err("--grid-mm and --max-cell-pct must be > 0.")
+    try:
+        board = load_board(pcb_p)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return _err(str(exc))
+
+    if not board.edge_points:
+        return _err("No Edge.Cuts outline found.")
+    xs = [p[0] for p in board.edge_points]
+    ys = [p[1] for p in board.edge_points]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    w, h = x1 - x0, y1 - y0
+    if w <= 0 or h <= 0:
+        return _err("Invalid Edge.Cuts bounding box.")
+
+    for mx, my, sw in board.bad_arcs:
+        print(f"INVERTED ARC WARNING ({mx:.2f}, {my:.2f}): sweep angle {sw:.1f} deg (> 185 deg) -- check inner corner!")
+
+    outside: list[str] = []
+    g = args.grid_mm
+    nx = max(1, math.ceil(w / g))
+    ny = max(1, math.ceil(h / g))
+    pad_area = [[0.0] * nx for _ in range(ny)]
+    part_cnt = [[0] * nx for _ in range(ny)]
+    thirds = [0, 0, 0]
+
+    for fp in sorted(board.footprints.values(), key=lambda f: f.ref):
+        if SKIP_BBOX_RE.match(fp.ref) or "mountinghole" in fp.lib_id.lower() or "fiducial" in fp.lib_id.lower():
+            continue
+        if not (x0 - 0.05 <= fp.fx <= x1 + 0.05 and y0 - 0.05 <= fp.fy <= y1 + 0.05):
+            outside.append(f"{fp.ref} ({fp.fx:.2f}, {fp.fy:.2f})")
+            continue
+        ci = min(nx - 1, max(0, int((fp.fx - x0) / g)))
+        cj = min(ny - 1, max(0, int((fp.fy - y0) / g)))
+        part_cnt[cj][ci] += 1
+        t_idx = min(2, max(0, int((fp.fx - x0) / w * 3.0)))
+        thirds[t_idx] += 1
+        for p in fp.pads:
+            pi = min(nx - 1, max(0, int((p.wx - x0) / g)))
+            pj = min(ny - 1, max(0, int((p.wy - y0) / g)))
+            pad_area[pj][pi] += max(0.25, p.sx * p.sy)
+
+    hot_cells: list[tuple[int, int, float]] = []
+    cell_a = g * g
+    for j in range(ny):
+        for i in range(nx):
+            pct = 100.0 * pad_area[j][i] / cell_a
+            if pct > args.max_cell_pct:
+                hot_cells.append((i, j, pct))
+
+    print(f"DENSITY: board {w:.1f}x{h:.1f} mm | {sum(thirds)} parts | L/C/R: {thirds[0]}/{thirds[1]}/{thirds[2]}")
+    print(
+        f"  Grid {g:g} mm ({nx}x{ny}) | >{args.max_cell_pct:g}% dense cells: {len(hot_cells)} | "
+        f"inverted arcs: {len(board.bad_arcs)} | out-of-board: {len(outside)}"
+    )
+    for msg in outside[:20]:
+        print(f"  OUT-OF-BOARD: {msg}")
+    for i, j, pct in sorted(hot_cells, key=lambda q: -q[2])[:8]:
+        print(f"  DENSE CELL ({x0 + i*g:.1f}, {y0 + j*g:.1f}): {pct:.0f}% ({part_cnt[j][i]} parts)")
+
+    fail = bool(outside or board.bad_arcs or (args.strict and hot_cells))
+    return 1 if fail else 0
+
+
+def _via_layer_set(via: Via, copper_layers: list[str]) -> list[str]:
+    l0, l1 = via.layers
+    if l0 in copper_layers and l1 in copper_layers:
+        i0, i1 = copper_layers.index(l0), copper_layers.index(l1)
+        lo, hi = min(i0, i1), max(i0, i1)
+        return copper_layers[lo : hi + 1]
+    return list(copper_layers)
+
+
+def _solve_net_path(
+    board: Board,
+    net: str,
+    pin_a: str,
+    pin_b: str,
+    rho_ohm_mm: float,
+    t_outer_mm: float,
+    t_inner_mm: float,
+    via_ohm: float,
+) -> tuple[float, float, float, int, bool] | None:
+    pads_a = [p for p in _find_pads(board, pin_a) if p.net == net]
+    pads_b = [p for p in _find_pads(board, pin_b) if p.net == net]
+    if not pads_a or not pads_b:
+        return None
+
+    G: dict[Any, list[tuple[Any, float, float, float, int, bool]]] = defaultdict(list)
+
+    def add_edge(u: Any, v: Any, r: float, w: float, ln: float, dv: int, inner: bool = False) -> None:
+        G[u].append((v, r, w, ln, dv, inner))
+        G[v].append((u, r, w, ln, dv, inner))
+
+    def nk(layer: str, x: float, y: float) -> tuple[str, float, float]:
+        return (layer, round(x, 2), round(y, 2))
+
+    nodes: list[tuple[str, float, float]] = []
+    segs = [s for s in board.segments if s.net == net]
+    for s in segs:
+        if s.width <= 0:
+            continue
+        ln = math.hypot(s.x2 - s.x1, s.y2 - s.y1)
+        if ln == 0.0:
+            continue
+        is_inner = s.layer not in ("F.Cu", "B.Cu")
+        t_mm = t_inner_mm if is_inner else t_outer_mm
+        u = nk(s.layer, s.x1, s.y1)
+        v = nk(s.layer, s.x2, s.y2)
+        add_edge(u, v, rho_ohm_mm * ln / (s.width * t_mm), s.width, ln, 0, is_inner)
+        nodes.extend([u, v])
+
+    vias = [v for v in board.vias if v.net == net]
+    for via in vias:
+        ls = _via_layer_set(via, board.copper_layers)
+        if len(ls) >= 2:
+            base = nk(ls[0], via.x, via.y)
+            nodes.append(base)
+            for lyr in ls[1:]:
+                nxt = nk(lyr, via.x, via.y)
+                add_edge(base, nxt, via_ohm, 99.0, 0.0, 1)
+                nodes.append(nxt)
+
+    uniq_nodes = list(set(nodes))
+    by_layer: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
+    for nd in uniq_nodes:
+        by_layer[nd[0]].append(nd)
+
+    for s in segs:
+        if s.width <= 0:
+            continue
+        ln_tot = math.hypot(s.x2 - s.x1, s.y2 - s.y1)
+        if ln_tot == 0.0:
+            continue
+        is_inner = s.layer not in ("F.Cu", "B.Cu")
+        t_mm = t_inner_mm if is_inner else t_outer_mm
+        for nd in by_layer.get(s.layer, ()):
+            _, nx, ny = nd
+            d, t = _pt_seg_dist(nx, ny, s.x1, s.y1, s.x2, s.y2)
+            if 0.001 < t < 0.999 and d < 0.025:
+                for ex, ey in ((s.x1, s.y1), (s.x2, s.y2)):
+                    el_len = math.hypot(nx - ex, ny - ey)
+                    if el_len > 0.0:
+                        add_edge(nd, nk(s.layer, ex, ey), rho_ohm_mm * el_len / (s.width * t_mm), s.width, el_len, 0, is_inner)
+
+    # Connect pads to any matching copper node inside pad box (+0.025 mm tolerance) using 1e-7 ohm link.
+    all_net_pads = [p for fp in board.footprints.values() for p in fp.pads if p.net == net]
+    for p in all_net_pads:
+        pnode = ("PAD", p.ref, p.num, round(p.wx, 3), round(p.wy, 3))
+        for lyr in p.layers:
+            for nd in by_layer.get(lyr, ()):
+                if _pt_rot_rect_dist(nd[1], nd[2], p) <= 0.025:
+                    add_edge(pnode, nd, 1e-7, 99.0, 0.0, 0)
+
+    starts = [("PAD", p.ref, p.num, round(p.wx, 3), round(p.wy, 3)) for p in pads_a]
+    goals = {("PAD", p.ref, p.num, round(p.wx, 3), round(p.wy, 3)) for p in pads_b}
+    pq: list[tuple[float, int, Any, float, float, int, bool]] = []
+    seq = 0
+    for st in starts:
+        seq += 1
+        heapq.heappush(pq, (0.0, seq, st, 99.0, 0.0, 0, False))
+    seen: set[Any] = set()
+    while pq:
+        r_acc, _, u, min_w, l_acc, v_acc, used_in = heapq.heappop(pq)
+        if u in goals:
+            return r_acc, (0.0 if min_w > 90 else min_w), l_acc, v_acc, used_in
+        if u in seen:
+            continue
+        seen.add(u)
+        for v, dr, w, dl, dv, is_in in G.get(u, ()):
+            if v not in seen:
+                seq += 1
+                heapq.heappush(pq, (r_acc + dr, seq, v, min(min_w, w), l_acc + dl, v_acc + dv, used_in or is_in))
+    return None
+
+
+def cmd_trace_drop(args: argparse.Namespace) -> int:
+    pcb_p, rules_p = Path(args.board), Path(args.rules)
+    if not pcb_p.is_file() or not rules_p.is_file():
+        return _err("PCB or rules JSON file not found.")
+    if args.oz <= 0 or (args.inner_oz is not None and args.inner_oz <= 0) or args.temp_c < -273.15 or args.via_mohm < 0:
+        return _err("oz > 0, inner-oz > 0, temp_c >= -273.15, and via_mohm >= 0 are required.")
+    try:
+        board = load_board(pcb_p)
+        raw = json.loads(rules_p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        return _err(str(exc))
+    if board.copper_net_nodes > 0 and board.resolved_copper_nets == 0:
+        return _err("Copper net nodes exist, but zero net names could be resolved (check KiCad format).")
+    rules = raw.get("rules") if isinstance(raw, dict) else raw
+    if not isinstance(rules, list) or not rules:
+        return _err("Rules list is empty or malformed.")
+
+    rho = 1.724e-5 * (1.0 + 0.00393 * (args.temp_c - 20.0))  # ohm*mm
+    t_outer_mm = args.oz * 0.0348
+    t_inner_mm = (args.inner_oz if args.inner_oz is not None else args.oz) * 0.0348
+    via_ohm = args.via_mohm / 1000.0
+    warned_inner = False
+
+    fails = 0
+    missing = 0
+    for idx, r in enumerate(rules, 1):
+        try:
+            net = str(r["net"])
+            pa, pb = str(r["a"]), str(r["b"])
+            cur = _f(r["current_a"])
+            max_drop = _f(r["max_drop_mv"])
+            min_w_req = _f(r.get("min_width_mm", 0.0))
+        except (KeyError, TypeError):
+            print(f"MISSING rule #{idx}: net, a, b, current_a, max_drop_mv are required")
+            missing += 1
+            continue
+        res = _solve_net_path(board, net, pa, pb, rho, t_outer_mm, t_inner_mm, via_ohm)
+        if res is None:
+            print(f"OPEN/MISSING {net} {pa} -> {pb}: no continuous copper path found")
+            missing += 1
+            continue
+        r_ohm, min_w, length_mm, n_via, used_inner = res
+        if used_inner and args.inner_oz is None and not warned_inner:
+            print("NOTE: --inner-oz not set; assuming inner copper equals --oz (many fabs default to 0.5 oz).")
+            warned_inner = True
+        r_mohm = r_ohm * 1000.0
+        drop_mv = cur * r_mohm
+        bad = drop_mv > max_drop or (min_w_req > 0 and min_w < min_w_req)
+        if bad:
+            fails += 1
+        tag = "VIOLATION" if bad else "OK"
+        print(
+            f"{tag} {net} {pa}->{pb} | L={length_mm:.2f} mm | minW={min_w:.2f} mm | "
+            f"R={r_mohm:.2f} mOhm | dV={drop_mv:.2f} mV (max {max_drop:.2f}) | via={n_via}"
+        )
+
+    print(f"TRACE DROP: {len(rules)} rules | {fails} violations | {missing} uncheckable")
+    return 1 if fails else (2 if missing else 0)
+
+
+def cmd_board_mate(args: argparse.Namespace) -> int:
+    main_p, child_p = Path(args.main), Path(args.daughter)
+    if not main_p.is_file() or not child_p.is_file():
+        return _err("Main or daughterboard PCB file not found.")
+    if args.tol_mm < 0:
+        return _err("--tol-mm must be >= 0.")
+    pairs: list[tuple[str, str]] = []
+    for tok in args.pairs.split(","):
+        if ":" not in tok:
+            return _err(f"Invalid --pairs entry (expected MAIN_REF:DAUGHTER_REF): {tok}")
+        a, b = tok.split(":", 1)
+        pairs.append((a.strip(), b.strip()))
+    if not pairs:
+        return _err("At least one connector pair is required.")
+
+    try:
+        main_b = load_board(main_p)
+        child_b = load_board(child_p)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return _err(str(exc))
+
+    fails = 0
+    missing = 0
+    checked = 0
+    for ra, rb in pairs:
+        fa, fb = main_b.footprints.get(ra), child_b.footprints.get(rb)
+        if not fa or not fb:
+            print(f"MISSING connector not found: {ra if not fa else rb}")
+            missing += 1
+            continue
+        pa = {p.num: p for p in fa.pads if p.num}
+        pb = {p.num: p for p in fb.pads if p.num}
+        nums = sorted(set(pa) | set(pb))
+        if not nums:
+            print(f"MISSING {ra}:{rb} has no numbered pads")
+            missing += 1
+            continue
+        for num in nums:
+            if num not in pa or num not in pb:
+                print(f"MISSING pin {ra}.{num} <-> {rb}.{num}")
+                missing += 1
+                continue
+            checked += 1
+            ax, ay = pa[num].wx, pa[num].wy
+            ex, ey = pb[num].wx + args.dx, pb[num].wy + args.dy
+            diff = math.hypot(ax - ex, ay - ey)
+            if diff > args.tol_mm:
+                fails += 1
+                print(
+                    f"VIOLATION {ra}.{num} ({ax:.2f},{ay:.2f}) != "
+                    f"{rb}.{num}+{args.dx:g},{args.dy:g} ({ex:.2f},{ey:.2f}) | delta {diff:.3f} mm"
+                )
+
+    print(f"BOARD MATE: {checked} pins | {fails} mismatch | {missing} missing")
+    return 1 if fails else (2 if missing else 0)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_y = sub.add_parser("proximity", help="Audit pin-pair distance rules.")
+    p_y.add_argument("board", help=".kicad_pcb")
+    p_y.add_argument("rules", help="JSON proximity rules file")
+    p_y.set_defaults(func=cmd_proximity)
+
+    p_v = sub.add_parser("mounting-holes", help="Check outer-layer foreign copper under mounting holes/washers.")
+    p_v.add_argument("board", help=".kicad_pcb")
+    p_v.add_argument("--radius-mm", type=float, default=5.0, help="Copper-free radius (default 5.0 mm)")
+    p_v.add_argument("--hole-prefix", default="H", help="Mounting hole ref prefix (default H)")
+    p_v.add_argument("--allow-no-holes", action="store_true", help="Warn instead of failing if no holes exist")
+    p_v.set_defaults(func=cmd_mounting_holes)
+
+    p_d = sub.add_parser("density", help="Board outline, inverted arcs, out-of-board parts, and cell density.")
+    p_d.add_argument("board", help=".kicad_pcb")
+    p_d.add_argument("--grid-mm", type=float, default=10.0, help="Grid cell size (mm)")
+    p_d.add_argument("--max-cell-pct", type=float, default=60.0, help="Pad density threshold per cell (%%, default 60)")
+    p_d.add_argument("--strict", action="store_true", help="Return rc=1 on dense cells (bad arcs always fail)")
+    p_d.set_defaults(func=cmd_density)
+
+    p_r = sub.add_parser("trace-drop", help="Copper trace/via resistance, voltage drop, and neck width check.")
+    p_r.add_argument("board", help=".kicad_pcb")
+    p_r.add_argument("rules", help="JSON trace-drop rules file")
+    p_r.add_argument("--oz", type=float, default=1.0, help="Outer copper weight (default 1.0 oz)")
+    p_r.add_argument("--inner-oz", type=float, default=None, help="Inner copper weight for In*.Cu (defaults to --oz)")
+    p_r.add_argument("--temp-c", type=float, default=60.0, help="Copper temperature (default 60 C)")
+    p_r.add_argument("--via-mohm", type=float, default=1.1, help="Single-via resistance (default 1.1 mOhm)")
+    p_r.set_defaults(func=cmd_trace_drop)
+
+    p_k = sub.add_parser("board-mate", help="Verify connector pin alignment between main and daughterboard.")
+    p_k.add_argument("main", help="Main .kicad_pcb")
+    p_k.add_argument("daughter", help="Daughter .kicad_pcb")
+    p_k.add_argument("--dx", type=float, required=True, help="Daughterboard X offset (mm)")
+    p_k.add_argument("--dy", type=float, required=True, help="Daughterboard Y offset (mm)")
+    p_k.add_argument("--pairs", required=True, help="Connector pairs: J1:J2,J3:J4")
+    p_k.add_argument("--tol-mm", type=float, default=0.15, help="Allowable misalignment (default 0.15 mm)")
+    p_k.set_defaults(func=cmd_board_mate)
+
+    return ap
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    ap = build_parser()
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Compare schematic intent assertions against a real KiCad XML netlist (stdlib only).
+
+Usage: intent_check.py <intent.json> <netlist.xml>
+Supported intent formats:
+  1) Structured lists: must_connect / must_not_connect / must_be_open (assets/netlist-intent-schema.md)
+  2) Flat pin map {"R1.1": "NET_LABEL", ...}: checks pin-grouping equivalence rather than literal names.
+Exit codes: 0 clean | 1 intent violation | 2 uncheckable (missing/bad file, unknown pin/net, empty list).
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+
+
+FIELDS = ("must_connect", "must_not_connect", "must_be_open")
+META = {"schema_version", "board", "pin_id_format", "note"}
+
+
+class Uncheckable(Exception):
+    pass
+
+
+def read_netlist(path: str):
+    """Return (pin -> net set, net -> terminal list, pin -> real terminal set)."""
+    root = ET.parse(path).getroot()
+    pin_nets: dict[str, set[str]] = defaultdict(set)
+    pin_terms: dict[str, set[str]] = defaultdict(set)
+    nets: dict[str, list[str]] = {}
+    for n in root.iter("net"):
+        name = n.get("name") or ""
+        if not name or name in nets:
+            raise Uncheckable(f"unnamed or duplicate net in netlist: {name!r}")
+        terms = []
+        for d in n.iter("node"):
+            ref, pin, func = d.get("ref"), d.get("pin"), d.get("pinfunction")
+            terms.append(f"{ref}.{pin}")
+            for key in {pin, func or pin}:
+                pin_nets[f"{ref}.{key}"].add(name)
+                pin_terms[f"{ref}.{key}"].add(f"{ref}.{pin}")
+        nets[name] = terms
+    if not pin_nets:
+        raise Uncheckable("no pins found in netlist (is this a KiCad XML export?)")
+    return pin_nets, nets, pin_terms
+
+
+def resolve_nets(token: str, pin_nets, nets) -> set[str]:
+    if token in pin_nets:
+        return pin_nets[token]
+    for cand in (token, "/" + token):
+        if cand in nets:
+            return {cand}
+    raise Uncheckable(f"not found in netlist: {token}")
+
+
+def check_structured(intent: dict, pin_nets, nets, pin_terms):
+    violations, missing, count = [], [], 0
+    unknown = sorted(set(intent) - set(FIELDS) - META)
+    if unknown:
+        raise Uncheckable(f"unknown field(s) (typo?): {', '.join(unknown)}")
+    for field in FIELDS:
+        entries = intent.get(field, [])
+        if not isinstance(entries, list):
+            raise Uncheckable(f"{field} is not a list")
+        for item in entries:
+            count += 1
+            try:
+                reason = item.get("reason", "")
+                if field == "must_be_open":
+                    p = item["pin"]
+                    if p not in pin_terms:
+                        raise Uncheckable(f"not found in netlist: {p}")
+                    for net_name in resolve_nets(p, pin_nets, nets):
+                        # Two identically named pins (e.g. two NC pins) wired together are NOT open!
+                        real = [t for t in nets[net_name] if not re.fullmatch(r"TP\d+", t.split(".")[0])]
+                        if len(real) > 1:
+                            violations.append(f"SHOULD BE OPEN  {p} -> {net_name} ({', '.join(real[:4])}) | {reason}")
+                    continue
+                a = resolve_nets(item["a"], pin_nets, nets)
+                b = resolve_nets(item["b"], pin_nets, nets)
+                if field == "must_connect" and not (len(a) == 1 and a == b):
+                    violations.append(
+                        f"DISCONNECTED    {item['a']} ({', '.join(sorted(a))}) x "
+                        f"{item['b']} ({', '.join(sorted(b))}) | {reason}"
+                    )
+                if field == "must_not_connect" and (a & b):
+                    violations.append(
+                        f"MERGED          {item['a']} = {item['b']} ({', '.join(sorted(a & b))}) | {reason}"
+                    )
+            except Uncheckable as exc:
+                missing.append(str(exc))
+            except (KeyError, AttributeError, TypeError):
+                missing.append(f"{field}: malformed entry {item!r}")
+    return violations, missing, count
+
+
+def check_flat_map(intent: dict, pin_nets):
+    violations, missing = [], []
+    exp_groups = defaultdict(lambda: defaultdict(list))
+    act_groups = defaultdict(lambda: defaultdict(list))
+    for pin, label in intent.items():
+        if pin not in pin_nets:
+            missing.append(f"not found in netlist: {pin}")
+            continue
+        for net_name in pin_nets[pin]:
+            exp_groups[label][net_name].append(pin)
+            act_groups[net_name][label].append(pin)
+    fmt = lambda g: " | ".join(f"{k}: {', '.join(v[:3])}" for k, v in sorted(g.items()))
+    for label, g in exp_groups.items():
+        if len(g) > 1:
+            violations.append(f"DISCONNECTED    {label} split across multiple nets -> {fmt(g)}")
+    for net_name, g in act_groups.items():
+        if len(g) > 1:
+            violations.append(f"MERGED          {net_name} combines multiple intent groups -> {fmt(g)}")
+    return violations, missing, len(intent)
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    if len(sys.argv) != 3 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if sys.argv[1:2] in (["-h"], ["--help"]) else 2
+    try:
+        with open(sys.argv[1], encoding="utf-8") as f:
+            intent = json.load(f)
+        pin_nets, nets, pin_terms = read_netlist(sys.argv[2])
+        if not isinstance(intent, dict):
+            raise Uncheckable("intent file is not a JSON object")
+        if any(k.startswith("must_") for k in intent):
+            violations, missing, count = check_structured(intent, pin_nets, nets, pin_terms)
+        elif intent and all(isinstance(v, str) and "." in k for k, v in intent.items()):
+            violations, missing, count = check_flat_map(intent, pin_nets)
+        else:
+            raise Uncheckable("unrecognized intent format")
+        if not count:
+            raise Uncheckable("empty intent list: nothing was checked")
+    except (OSError, ValueError, ET.ParseError, Uncheckable) as exc:
+        print(f"UNCHECKABLE: {exc}")
+        return 2
+    for v in violations:
+        print("VIOLATION ", v)
+    for m in missing:
+        print("MISSING   ", m)
+    print(f"{count} assertions | {len(violations)} violations | {len(missing)} uncheckable | netlist: {len(nets)} nets")
+    return 1 if violations else 2 if missing else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

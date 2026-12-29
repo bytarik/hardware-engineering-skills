@@ -1,0 +1,40 @@
+name: Validate & Test Skills
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Validate pcb-design skill package
+        run: python -B skills/pcb-design/scripts/validate_skill.py skills/pcb-design
+
+      - name: Run pcb-design regression suite
+        run: python -B skills/pcb-design/scripts/run_tests.py
+
+      - name: Validate hardware-product-engineering skill package
+        run: python -B skills/hardware-product-engineering/scripts/validate_skill.py skills/hardware-product-engineering
+
+      - name: Run hardware-product-engineering regression suite
+        run: python -B skills/hardware-product-engineering/scripts/run_tests.py

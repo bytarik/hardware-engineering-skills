@@ -1,0 +1,91 @@
+# 05 — EDA Pitfalls, Bundled Tooling & Invalidation Matrix
+
+## Table of Contents
+- [1. KiCad, MCP, Autorouter & Tool-Blindness Pitfalls](#1-kicad-mcp-autorouter--tool-blindness-pitfalls)
+- [2. Bundled Scripts & Open-Source Ecosystem](#2-bundled-scripts--open-source-ecosystem)
+- [3. Cross-EDA Platform Mapping (KiCad / EasyEDA Pro / Altium)](#3-cross-eda-platform-mapping-kicad--easyeda-pro--altium)
+- [4. Change & Invalidation Matrix](#4-change--invalidation-matrix)
+
+---
+
+## 1. KiCad, MCP, Autorouter & Tool-Blindness Pitfalls
+
+Lessons distilled from real production repositories and automated EDA runs:
+
+- **KiCad GUI lock (`*.lck`):** When any `*.lck` file is present, **never write board/schematic files directly to disk**. Choose exactly one workflow and never mix them: **(a)** GUI closed → edit/script on disk → reopen GUI, OR **(b)** GUI open → edit solely via IPC/MCP → save from GUI.
+- **MCP `batch_add_and_connect`:** Multi-unit symbols (e.g., 74AHCT125) may be placed as Unit A repeatedly (triggering 100+ ERC errors). Test multi-unit symbols on a scratch sheet first and separate `batch_add_components` from `batch_connect`.
+- **MCP `delete_trace` and `run_erc`:** `delete_trace` may delete the nearest wrong trace; delete by exact endpoints in file automation. `run_erc` wrappers may truncate at the first 30 violations — always run `kicad-cli` directly for official reports.
+- **`kicad-cli pcb drc`:** May cap reporting at **199** entries per violation type; add `--all-track-errors` and read **warnings**, not just errors.
+- **`pcbnew` `pad.GetLayer()` bug:** Can return `F.Cu` even for pads flipped onto `B.Cu` (hiding real bottlenecks!). Always use **`pad.IsOnLayer(layer)`**.
+- **`pcbnew` `ZONE()` and `FootprintLoad`:** Default `ZONE()` clearance (0.5 mm) can fragment pours. `FootprintLoad` can hang on `kimathLogOverflow` dialogs in some libraries; parse `.kicad_mod` as plain text in automation.
+- **Library polarity mismatches:** Verify KiCad `BAV99` (pin 1 labeled `"K"` vs. vendor anode) and `XT60`/`XT30` (pad 1 may be `"−"`).
+- **Freerouting / autorouters:** Some autorouters ignore copper zones and plow foreign traces through power pours. Tools that write their minimum achieved clearance back into project rules can grade their own homework — keep approved rule files locked separately.
+- **Tool-blindness ("read-the-wrong-thing") examples:**
+  - Cached 3D models showing nonexistent 8.477 mm TH leads on an SMD-converted footprint while the drill file had zero holes.
+  - Bounding-box calculators reporting 20 discrete gold square pads (**21.93 mm²**) as 61.0 mm².
+  - Gerber checkers lacking `obround` aperture handling reporting false short circuits.
+- **KiCad 11 IPC API transition:** *(Version-dependent roadmap note; verify against your installed release notes.)* Ecosystem MCP servers are transitioning away from SWIG `pcbnew` toward the official **IPC API + `kicad-cli`** stack. Prefer IPC API + `kicad-cli` for new automation.
+- **MCP audit caveats:** *(Verify against your installed version.)* Some MCP decoupling audits check connectivity only (`pcb_distance_checked: false`), returning `INCOMPLETE` when distance proof is missing; some release-evidence helpers treat missing fields as zero — always verify schematic-to-PCB parity independently.
+
+### 1B. Hardware-as-Code Principles
+- **Single source of truth & determinism:** Generate schematic, intent assertions, BOM, and placement from one authoritative definition; sort pad lists deterministically before passing them to routers so schematic reordering never perturbs routing.
+- **Single-command parallel verification:** Run independent checks concurrently (`& ... wait`) targeting 15–60 s turnaround; optimize slow tools with caching or compiled helpers instead of reducing test coverage.
+- **Multi-board families:** Drive core + daughterboard variants from one script suite via an environment selector (e.g., `BOARD=daughter`).
+- **Offline PDF reading:** When `pdftotext`/`pdftoppm` are unavailable on macOS, fall back to system PDF APIs/QuickLook (`qlmanage -t`, `sips`); if a distributor PDF returns blank or non-English pages, fetch the primary manufacturer English datasheet.
+
+---
+
+## 2. Bundled Scripts & Open-Source Ecosystem
+
+- **Self-contained portable scripts bundled in `scripts/` (9 tools, Python 3.10+ stdlib only, zero mandatory third-party deps):**
+  - `scripts/gate_state.py` — 11-phase gate state machine, evidence integrity, and SHA-256 release manifests.
+  - `scripts/pcb_calc.py` — 15 deterministic physics, EMC, safety, PDN, SI, and lifetime calculators.
+  - `scripts/intent_check.py` — Schematic intent assertions vs. KiCad XML netlist (structured list or flat pin map).
+  - `scripts/drc_audit.py` — KiCad DRC/ERC critical-warning summarizer, `gerber-match`, and 1:1 `bom-cpl-match`.
+  - `scripts/pcb_audit.py` — Zero-`pcbnew` streaming `.kicad_pcb` auditor: `proximity`, `mounting-holes`, `density`, `trace-drop`, and `board-mate`.
+  - `scripts/assembly_prep.py` — JLCPCB `cpl-fix` (top/bottom rotation & centroid offset, inch trap guard, orientation audit CSV) and `lcsc-check` (unofficial web-catalog JSON endpoint or `--mock-json`).
+  - `scripts/datasheet_lookup.py` — Offline canonical OCM datasheet/errata/PCN URL builder & extensible regional search-query generator (`urls` and `bom-plan` with `--country` / `--extra-site`).
+  - `scripts/validate_skill.py` — Agent Skills package integrity, symlink, link-parser, and Python syntax validator.
+  - `scripts/run_tests.py` — Full regression suite with hand-computed assertions; run after every skill edit.
+- **Complementary open-source tools (verify version, commit, and license before installing):**
+  1. `github.com/aklofas/kicad-happy` (`analyze_emc.py`): 18-category / 44-rule analytical EMC pre-check.
+  2. `github.com/daishuge/pcb-skill`: Netlist intent assertion workflow + raw Gerber/drill inspection.
+  3. `github.com/Keitark/pcba-design-skills`: Gate state-machine & hash-locked manifest concepts.
+  4. `github.com/John-owo/pcb-agent-workflow` (`pixel_compare.py`): Pixel-level EQ / fab-file diffing.
+  5. `github.com/TommyHolt/trouting` & `Konnect-EDA`: Pour-aware PathFinder routing and IPC-API Rust MCP server.
+- **Optional deeper local automation:** Projects needing FEM thermal maps, 2D DC current-density solvers, plate-modal vibration checks, or SPICE single-fault sweeps can plug them into `design/gates/phase-NN.md` as extra evidence alongside the bundled portable scripts.
+
+---
+
+## 3. Cross-EDA Platform Mapping (KiCad / EasyEDA Pro / Altium)
+
+`scripts/gate_state.py` and `scripts/pcb_calc.py` are **100% EDA-agnostic**. Map CAD-specific steps as follows:
+
+| Capability | KiCad 9 / 10 | EasyEDA Pro | Altium Designer |
+|---|---|---|---|
+| Design rules | `.kicad_dru` (`memberOfFootprint`) | Design Rule Manager | Design Rules (Query) |
+| DRC & schematic parity | `kicad-cli pcb drc --schematic-parity --all-track-errors --exit-code-violations` | Update PCB + Design Rule Check | Project Validate + DRC |
+| Fab outputs (Gerber/ODB++/IPC-2581/BOM/CPL) | `kicad-cli` / KiBot (`pos --units mm --exclude-dnp`) | Export → Fabrication / BOM / Pick&Place (mm) | OutJob (ODB++/IPC-2581/Pick&Place/BOM) |
+| Netlist assertions (`design/intent.json`) | KiCad XML netlist | EasyEDA Pro netlist export | IPC-D-356A / EDIF / Protel netlist |
+
+---
+
+## 4. Change & Invalidation Matrix
+
+`scripts/gate_state.py invalidate --change <type>` enforces a **suffix-closed** invalidation policy — no downstream gate may remain `PASS` while an upstream gate is `BLOCKED`:
+
+| `--change` Type | Gates Marked `BLOCKED` | Rationale |
+|---|---|---|
+| `requirements` | `phase0_requirements`..`phase10_bench_bringup` (all) | Changing the design envelope invalidates every downstream gate. |
+| `part` | `phase1_parts`..`phase10_bench_bringup` | MPN/footprint/pinout changes propagate from schematic to ordering. |
+| `netlist` | `phase2_schematic_sim`..`phase10_bench_bringup` | Circuit/connectivity changes invalidate placement, routing, and fab. |
+| `stackup` | `phase3_stackup_rules`..`phase10_bench_bringup` | Alters impedance, copper weight, thermal spreading, and EMC. |
+| `placement` | `phase4_placement_mech`..`phase10_bench_bringup` | Requires re-checking proximity, mechanics, thermals, and routing. |
+| `power_thermal` | `phase5_power_thermal`..`phase10_bench_bringup` | Copper/via/thermal changes affect routing and EMC. |
+| `routing` | `phase6_routing_physics`..`phase10_bench_bringup` | Trace changes impact EMC, adversarial review, and fab outputs. |
+| `bom` | `phase9_fab_package`, `phase10_bench_bringup` | Export/DNP formatting only; use `--change part` if an MPN changed. |
+| `cpl` | `phase9_fab_package`, `phase10_bench_bringup` | Pick-and-place edits require regenerating the manifest hash. |
+| `browser_placement` | `phase9_fab_package`, `phase10_bench_bringup` | Manual fab-portal edits block ordering until synced back via `--cpl-synced`. |
+| `stock_price` | `phase9_fab_package`, `phase10_bench_bringup` | Supplier/pricing refresh only; use `--change part` if an MPN changed. |
+
+**Rule:** No subsequent gate can receive `PASS` or `NA` while any predecessor is `BLOCKED`; updating an existing gate's status or evidence hash via `record` automatically marks all downstream satisfied gates `BLOCKED`. `--force` requires `--force-reason` and is permanently audited in `history`.
