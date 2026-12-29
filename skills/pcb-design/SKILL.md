@@ -14,7 +14,7 @@ compatibility: >-
   Designer; ngspice (macOS/Linux/Windows)
 metadata:
   author: bytarik
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 # PCB Design & Verification (`pcb-design`)
@@ -39,7 +39,7 @@ Do not run all 11 phases on every task; select the mode based on objective risk 
 2. **`ERC/DRC = 0` is not proof of success:** Do not pass a gate without netlist intent assertions (`must_connect` / `must_not_connect` / `must_be_open`), proximity, current, thermal, and physics checks.
 3. **Never calculate in your head:** Use `scripts/pcb_calc.py` or `ngspice` for vias, traces, Kelvin error, corner tolerances, crystals, snubbers, creepage, buck converters, filters, skew, PDN, thermals, and Ott EMC.
 4. **No evidence means `INCOMPLETE`:** Never assign `PASS` with fabricated pinouts, LCSC codes, or empty files (`gate_state.py` enforces evidence files and reviewers).
-5. **Test the measurement tool too:** Inject an intentional fault into every green custom check or test to prove it catches failures; rely on raw Gerber/drill/ODB++/IPC-D-356A rather than 3D renders.
+5. **Test the measurement tool too:** Inject an intentional fault into every green custom check or test to prove it catches failures. Faults you already know when writing a rule only prove the rule runs; score a check on faults someone else picked, and report its **coverage** next to every "0 violations". Rely on raw Gerber/drill/ODB++/IPC-D-356A rather than 3D renders.
 6. **Changes mark downstream gates `BLOCKED`:** Never order boards without running `gate_state.py invalidate` and refreshing `release-manifest.json` SHA-256 hashes.
 7. **The designer does not approve their own work:** Critical phases require a fresh independent adversarial reviewer and/or second model (`phase8_adversarial_review` enforces `designer != reviewer`); every suggestion is a claim closed by math, simulation, or datasheet.
 8. **Physics over folklore:** For AGND/DGND splits, 4-layer stackups, 3-decade decoupling, copper under inductors, IPC-2152, 90° bends, and `3W`/`3H`, [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md) governs.
@@ -64,20 +64,20 @@ Load only the references needed for the active phase. Copy [gate-report-template
 |---|---|---|---|---|
 | **0** | `phase0_requirements` | Requirements, safety/regulatory (IEC 62368-1 / 61800-5-1, export control), power sequencing, net table | [02-architecture-parts-schematic-simulation.md](references/02-architecture-parts-schematic-simulation.md), [electrical-net-table.md](assets/electrical-net-table.md) | Filled net table, V/I/altitude/CTI/EMC market, export-control snapshot |
 | **1** | `phase1_parts` | Part selection, stock (`>= 3x`), EOL/NRND, EAS@I, reverse-polarity/precharge/I²t/BMS, errata, 4-region cost & AVL | [02-architecture-parts-schematic-simulation.md](references/02-architecture-parts-schematic-simulation.md), [08-global-sourcing-datasheets-and-research.md](references/08-global-sourcing-datasheets-and-research.md) | `datasheet_lookup.py`, distributor quotes (`assembly_prep.py lcsc-check` when assembling at JLCPCB/LCSC) |
-| **2** | `phase2_schematic_sim` | Left-to-right schematic, `EN->PGOOD->nRESET`, regulator stability, `intent.json`, `ngspice` + single-fault + USB surge | [02-architecture-parts-schematic-simulation.md](references/02-architecture-parts-schematic-simulation.md), [06-advanced-tricks-and-failure-analysis.md](references/06-advanced-tricks-and-failure-analysis.md), [netlist-intent-schema.md](assets/netlist-intent-schema.md) | `intent_check.py` (rc=0), `pcb_calc.py divider/crystal/buck/filter`, `ngspice` log |
+| **2** | `phase2_schematic_sim` | Left-to-right schematic, `EN->PGOOD->nRESET`, regulator stability, `intent.json`, `ngspice` + single-fault + USB surge | [02-architecture-parts-schematic-simulation.md](references/02-architecture-parts-schematic-simulation.md), [06-advanced-tricks-and-failure-analysis.md](references/06-advanced-tricks-and-failure-analysis.md), [netlist-intent-schema.md](assets/netlist-intent-schema.md) | `intent_check.py` (rc=0), `netlist_rules.py` (screening only), `pcb_calc.py divider/crystal/buck/filter`, `ngspice` log |
 | **3** | `phase3_stackup_rules` | Fab-named stackup (`7628`/`2116`/`3313`), inner/outer Cu, BGA/HDI/IPC-4761 Type VII, IPC-6012 Class 2/3, rule lock | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md), [07-motherboard-npi-manufacturing-ci.md](references/07-motherboard-npi-manufacturing-ci.md) | Stackup + locked rule file (`.kicad_dru`/EasyEDA/Altium), sentinel rule test |
-| **4** | `phase4_placement_mech` | Placement (80% of quality), proximity (`<= 2 mm`), density, screw/washer (M4: `>= 5 mm`), lugs, antenna keepout, MLCC flex, vibration | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [electrical-net-table.md](assets/electrical-net-table.md), [proximity-resistance-schema.md](assets/proximity-resistance-schema.md) | `pcb_audit.py proximity/mounting-holes/density/board-mate`, lug/vib check, 2D plot |
-| **5** | `phase5_power_thermal` | Solid GND, solid/relief, thermal vias, **PDN `Z_target` / Remote Sense**, islands/necks, `T_J/R_theta`, NTC placement | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md), [07-motherboard-npi-manufacturing-ci.md](references/07-motherboard-npi-manufacturing-ci.md) | `pcb_calc.py via/trace/therm/pdn`, `pcb_audit.py trace-drop`, island/neck/thermal audit |
-| **6** | `phase6_routing_physics` | 5-step routing order, vialess gates, Kelvin, diff skew + package flight-time, PCIe/DDR, `input.sha256` | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [06-advanced-tricks-and-failure-analysis.md](references/06-advanced-tricks-and-failure-analysis.md), [07-motherboard-npi-manufacturing-ci.md](references/07-motherboard-npi-manufacturing-ci.md) | `pcb_calc.py kelvin/stub/skew`, `input.sha256`, DRC summary incl. warnings |
-| **7** | `phase7_emc_esd` | 18-category / 44-rule EMC, FCC/CISPR 32 + IEC 61000-4-x, 2-stage TVS, Y-cap/chassis, HV creepage/slots/conformal coat | [04-emc-adversarial-fab-bringup.md](references/04-emc-adversarial-fab-bringup.md), [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md), [06-advanced-tricks-and-failure-analysis.md](references/06-advanced-tricks-and-failure-analysis.md) | `pcb_calc.py emc/snubber/creepage`, EMC pre-screen, TVS & HV table |
+| **4** | `phase4_placement_mech` | Placement (80% of quality), proximity (`<= 2 mm`), density, screw/washer (M4: `>= 5 mm`), lugs, antenna keepout, MLCC flex, vibration | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [electrical-net-table.md](assets/electrical-net-table.md), [proximity-resistance-schema.md](assets/proximity-resistance-schema.md) | `pcb_audit.py proximity/decoupling/mounting-holes/density/board-mate/assembly-limits`, lug/vib check, 2D plot |
+| **5** | `phase5_power_thermal` | Solid GND, solid/relief, thermal vias, **PDN `Z_target` / Remote Sense**, islands/necks, `T_J/R_theta`, NTC placement | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md), [07-motherboard-npi-manufacturing-ci.md](references/07-motherboard-npi-manufacturing-ci.md) | `pcb_calc.py via/trace/therm/pdn`, `pcb_audit.py trace-drop` (tracks) or `copper_solver.py` (pours), island/neck/thermal audit |
+| **6** | `phase6_routing_physics` | 5-step routing order, vialess gates, Kelvin, diff skew + package flight-time, PCIe/DDR, `input.sha256` | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [06-advanced-tricks-and-failure-analysis.md](references/06-advanced-tricks-and-failure-analysis.md), [07-motherboard-npi-manufacturing-ci.md](references/07-motherboard-npi-manufacturing-ci.md) | `pcb_calc.py kelvin/stub/skew`, `pcb_audit.py via-budget/noisy-plane`, `input.sha256`, DRC summary incl. warnings |
+| **7** | `phase7_emc_esd` | 18-category / 44-rule EMC, FCC/CISPR 32 + IEC 61000-4-x, 2-stage TVS, Y-cap/chassis, HV creepage/slots/conformal coat | [04-emc-adversarial-fab-bringup.md](references/04-emc-adversarial-fab-bringup.md), [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md), [06-advanced-tricks-and-failure-analysis.md](references/06-advanced-tricks-and-failure-analysis.md) | `pcb_calc.py emc/snubber/creepage`, `pcb_audit.py esd-ground`, EMC pre-screen, TVS & HV table |
 | **8** | `phase8_adversarial_review` | Fresh independent adversarial review (`designer != reviewer`), second-model critique, mutation tests, raw Gerber/drill | [04-emc-adversarial-fab-bringup.md](references/04-emc-adversarial-fab-bringup.md), [05-eda-pitfalls-and-tooling.md](references/05-eda-pitfalls-and-tooling.md), [08-global-sourcing-datasheets-and-research.md](references/08-global-sourcing-datasheets-and-research.md) | Reviewer log, closure proof, 2nd pass, mutation evidence |
-| **9** | `phase9_fab_package` | Refill + KiCad 9 DRC flags, ODB++/IPC-2581/IPC-D-356A, **CPL mm `--exclude-dnp`**, mask dam **>= 80–100 µm**, DFT/SPI/AOI/AXI, NPI/CI, SHA-256 manifest | [04-emc-adversarial-fab-bringup.md](references/04-emc-adversarial-fab-bringup.md), [05-eda-pitfalls-and-tooling.md](references/05-eda-pitfalls-and-tooling.md), [07-motherboard-npi-manufacturing-ci.md](references/07-motherboard-npi-manufacturing-ci.md) | `drc_audit.py drc/gerber-match/bom-cpl-match`, `assembly_prep.py cpl-fix`, `gate_state.py manifest --strict` |
+| **9** | `phase9_fab_package` | Refill + KiCad 9 DRC flags, ODB++/IPC-2581/IPC-D-356A, **CPL mm `--exclude-dnp`**, mask dam **>= 80–100 µm**, DFT/SPI/AOI/AXI, NPI/CI, SHA-256 manifest | [04-emc-adversarial-fab-bringup.md](references/04-emc-adversarial-fab-bringup.md), [05-eda-pitfalls-and-tooling.md](references/05-eda-pitfalls-and-tooling.md), [07-motherboard-npi-manufacturing-ci.md](references/07-motherboard-npi-manufacturing-ci.md) | `drc_audit.py drc/gerber-match/bom-cpl-match`, `gerber_audit.py open-vias`, `assembly_prep.py cpl-fix`, `gate_state.py manifest --strict` |
 | **10** | `phase10_bench_bringup` | Virtual board/Unicorn *(bare-HW sub-item `NA`)* + bench bring-up (1a DMM → 1b 250/500/1000 VDC → **1c Hi-Pot/PE/leakage** → **6b double-pulse/SOA** → thermal equilibrium) | [04-emc-adversarial-fab-bringup.md](references/04-emc-adversarial-fab-bringup.md), [06-advanced-tricks-and-failure-analysis.md](references/06-advanced-tricks-and-failure-analysis.md), [bench-bringup-checklist.md](assets/bench-bringup-checklist.md) | Filled bench table + `pcb_calc.py reliability/therm` + virtual board/`NA` |
 
 ## 5. Reference & Asset Map
 
 - **References (`references/`):** `01` physics/myth filter | `02` architecture/parts/schematic/sim | `03` stackup/placement/power/routing | `04` EMC/adversarial/fab/bring-up | `05` EDA pitfalls, tooling & cross-EDA map | `06` advanced tricks & failure analysis | `07` motherboard NPI/HDI/QA/CI-CD | `08` 4-region sourcing, canonical datasheets, search ladder & post-mortems.
-- **Templates (`assets/`):** `electrical-net-table.md`, `gate-report-template.md`, `netlist-intent-schema.md`, `proximity-resistance-schema.md`, `bench-bringup-checklist.md`.
+- **Templates (`assets/`):** `electrical-net-table.md`, `gate-report-template.md`, `netlist-intent-schema.md`, `proximity-resistance-schema.md`, `checks-schema.md`, `bench-bringup-checklist.md`.
 
 ## 6. Quick Commands (`<S>` = directory containing this `SKILL.md`)
 
@@ -112,12 +112,23 @@ python3 -B <S>/scripts/pcb_calc.py pdn --vdd 1.0 --ripple-pct 3.0 --i-trans 15 -
 # Schematic intent vs exported KiCad XML netlist (0 clean, 1 violation, 2 uncheckable)
 python3 -B <S>/scripts/intent_check.py design/intent.json design/gates/netlist.xml
 
+# List-free schematic screening (experimental: 0 violations is NOT a pass; coverage is printed)
+python3 -B <S>/scripts/netlist_rules.py netlist.xml --rails design/rails.json --bom release/bom.csv --mate daughter.xml J1:J2
+
 # Board-independent KiCad geometry, DRC/Gerber/BOM-CPL, and JLCPCB assembly checks
 python3 -B <S>/scripts/pcb_audit.py proximity board.kicad_pcb design/proximity.json
 python3 -B <S>/scripts/pcb_audit.py mounting-holes board.kicad_pcb --radius-mm 5.0
 python3 -B <S>/scripts/pcb_audit.py density board.kicad_pcb --grid-mm 10
 python3 -B <S>/scripts/pcb_audit.py trace-drop board.kicad_pcb design/trace-drop.json --oz 1.0 --temp-c 60
 python3 -B <S>/scripts/pcb_audit.py board-mate main.kicad_pcb daughter.kicad_pcb --dx 112 --dy 90 --pairs J1:J2,J3:J4
+python3 -B <S>/scripts/pcb_audit.py decoupling board.kicad_pcb --netlist netlist.xml --max-mm 5
+python3 -B <S>/scripts/pcb_audit.py assembly-limits board.kicad_pcb --min-board 70x70 --rail-mm 5 --fiducial-edge-mm 3.35  # use YOUR assembler's limits
+python3 -B <S>/scripts/pcb_audit.py via-budget board.kicad_pcb --critical "ESTOP|FAULT|ENABLE" --max-critical 8
+python3 -B <S>/scripts/pcb_audit.py esd-ground board.kicad_pcb --refs D1,D2,U7
+python3 -B <S>/scripts/pcb_audit.py noisy-plane board.kicad_pcb --noisy "VBUS|SW" --victims "SCK|CS|ADC"
+python3 -B <S>/scripts/copper_solver.py board.kicad_pcb design/copper.json --outer-oz 2 --inner-oz 1  # experimental, pours + vias
+python3 -B <S>/scripts/gerber_audit.py open-vias release/gerbers.zip
+python3 -B <S>/scripts/run_checks.py design/checks.json --out design/gates/checks  # all of the above in parallel -> JSON + SARIF
 python3 -B <S>/scripts/drc_audit.py drc design/gates/drc.json
 python3 -B <S>/scripts/drc_audit.py gerber-match board.kicad_pcb release/gerbers.zip
 python3 -B <S>/scripts/drc_audit.py bom-cpl-match release/bom.csv release/cpl.csv --hand-solder release/hand-solder.csv

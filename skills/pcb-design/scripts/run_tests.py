@@ -7,9 +7,11 @@ from __future__ import annotations
 import json
 import locale
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -718,6 +720,246 @@ def test_validator(d: Path) -> list[tuple[str, bool]]:
     ]
 
 
+GBR = "%TF.FileFunction,{ff}*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n%ADD10R,0.900000X0.950000*%\n%ADD11C,0.100000*%\n%TO.P,{ref},1*%\nD10*\nX5000000Y-5000000D03*\n%TD*%\nM02*\n"
+DRL = "M48\n; #@! TF.FileFunction,Plated,1,2,PTH\nFMAT,2\nMETRIC\nT1C0.300\n%\nG90\nG05\nT1\nX{x}Y-5.0\nM30\n"
+
+
+def test_gerber_audit(d: Path) -> list[tuple[str, bool]]:
+    def pack(name: str, x: str = "5.0", **over: str | None) -> str:
+        p = d / name
+        p.mkdir()
+        files = {
+            "b-F_Mask.gts": GBR.format(ff="Soldermask,Top", ref="R1"), "b-F_Paste.gtp": GBR.format(ff="Paste,Top", ref="R1"),
+            "b-F_Cu.gtl": GBR.format(ff="Copper,L1,Top", ref="R1"), "b-PTH.drl": DRL.format(x=x),
+        }
+        files.update({k.replace("_dot_", "."): v for k, v in over.items()})
+        for k, v in files.items():
+            if v is not None:
+                (p / k).write_text(v, encoding="utf-8")
+        return str(p)
+
+    def chk(rc_exp: int, needle: str, *a: str) -> bool:
+        c, o, e = run("gerber_audit.py", "open-vias", *a)
+        return c == rc_exp and needle in o + e and "Traceback" not in e
+
+    # hole pi*0.15^2*1.6 = 0.11310 mm3; solder 0.9*0.95*0.12*0.5 = 0.05130 mm3; ratio 2.20
+    opened = pack("g_open")
+    z = d / "g.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        for f in Path(opened).iterdir():
+            zf.write(f, f.name)
+    mask = "b-F_Mask.gts"
+    lpc = pack("g_lpc", **{mask: GBR.format(ff="Soldermask,Top", ref="R1").replace("%LPD*%", "%LPC*%")})
+    nopaste = pack("g_nopaste", **{"b-F_Paste.gtp": None})
+    inch = pack("g_inch", **{"b-PTH.drl": DRL.format(x="5.0").replace("METRIC", "INCH").replace("T1C0.300", "T1C0.0118").replace("X5.0Y-5.0", "X0.19685Y-0.19685")})
+    nodot = pack("g_nodot", **{"b-PTH.drl": DRL.format(x="5.0").replace("X5.0Y-5.0", "X5000Y-5000")})
+    # Two regions leave a 0.55 mm mask web over the via: covered
+    web = "".join(f"G36*\nX{a}Y-5475000D02*\nX{b}Y-5475000D01*\nX{b}Y-4525000D01*\nX{a}Y-4525000D01*\nX{a}Y-5475000D01*\nG37*\n" for a, b in ((4550000, 4725000), (5275000, 5450000)))
+    dotted = pack("g_dot", **{mask: GBR.format(ff="Soldermask,Top", ref="R1").replace("X5000000Y-5000000D03*\n", web)})
+    return [
+        ("gerber: open via in 0603 pad, ratio 2.20", chk(1, "VIOLATION R1.1 (top): 1 open + 0 edge-touching via(s) | hole/solder volume 2.20", opened)),
+        ("gerber: zip gives the same verdict", chk(1, "volume 2.20", str(z))),
+        ("gerber: via outside the pad is clean", chk(0, "violations: 0", pack("g_out", x="7.0"))),
+        ("gerber: via grazing the pad edge is only a review", chk(0, "REVIEW 1 pad(s)", pack("g_edge", x="5.55"))),
+        ("gerber: masked web over the via is clean", chk(0, "0 open + 0 edge", dotted)),
+        ("gerber: Type VII order accepted with a warning", chk(0, "IPC-4761 Type VII", opened, "--filled-capped")),
+        ("gerber: inch drill file handled", chk(1, "R1.1", inch)),
+        ("gerber: clear polarity on mask is uncheckable", chk(2, "LPC", lpc)),
+        ("gerber: missing paste layer is uncheckable", chk(2, "paste", nopaste)),
+        ("gerber: drill without decimal point is uncheckable", chk(2, "decimal", nodot)),
+    ]
+
+
+def _fp(ref: str, x: float, y: float, pads: str, lib: str = "Test:X") -> str:
+    return f'  (footprint "{lib}" (layer "F.Cu") (at {x} {y})\n    (property "Reference" "{ref}" (at 0 0))\n{pads})\n'
+
+
+def _pad(num: str, net: str, x: float = 0, y: float = 0, w: float = 1, h: float = 1, extra: str = "") -> str:
+    return f'    (pad "{num}" smd rect (at {x} {y}) (size {w} {h}) (layers "F.Cu" "F.Mask") (net "{net}"){extra})\n'
+
+
+def _zone(net: str, layer: str, *polys) -> str:
+    fills = "".join('    (filled_polygon (layer "%s") (pts %s))\n' % (layer, " ".join(f"(xy {x} {y})" for x, y in q)) for q in polys)
+    return f'  (zone (net_name "{net}") (layer "{layer}")\n    (polygon (pts (xy 0 0)))\n{fills})\n'
+
+
+def _via(net: str, x: float, y: float) -> str:
+    return f'  (via (at {x} {y}) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "{net}"))\n'
+
+
+def _rect(x0: float, y0: float, x1: float, y1: float):
+    return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+
+BOARD4 = """(kicad_pcb (version 20250114) (generator "test")
+  (layers (0 "F.Cu" signal) (4 "In1.Cu" signal "GND") (6 "In2.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (gr_rect (start 0 0) (end %s %s) (layer "Edge.Cuts"))
+"""
+
+
+def test_field_checks(d: Path) -> list[tuple[str, bool]]:
+    def pcb(name: str, body: str, w: float = 80, h: float = 80) -> str:
+        p = d / f"{name}.kicad_pcb"
+        p.write_text(BOARD4 % (w, h) + body + ")\n", encoding="utf-8")
+        return str(p)
+
+    def jw(name: str, obj) -> str:
+        p = d / name
+        p.write_text(json.dumps(obj), encoding="utf-8")
+        return str(p)
+
+    def chk(script: str, rc_exp: int, needle: str, *a: str) -> bool:
+        c, o, e = run(script, *a)
+        return c == rc_exp and needle in o + e and "Traceback" not in e
+
+    fid = "".join(_fp(f"FID{i}", x, y, _pad("1", ""), "Fiducial:Fiducial_1mm") for i, (x, y) in enumerate(((10, 10), (70, 10), (10, 70)), 1))
+    asm_ok = pcb("asm_ok", fid + _fp("R1", 40, 40, _pad("1", "A")))
+    small = pcb("asm_small", _fp("R1", 30, 30, _pad("1", "A")), 60, 68)
+    rail = pcb("asm_rail", fid + _fp("R1", 2, 40, _pad("1", "A")) + _fp("J1", 40, 78, _pad("1", "A")))
+    one_side = pcb("asm_one", fid + _fp("J1", 40, 78, _pad("1", "A")))
+    near_fid = pcb("asm_fid", fid + _fp("FID4", 2, 40, _pad("1", ""), "Fiducial:Fiducial_1mm"))
+    seg = lambda net, layer: f'  (segment (start 10 20) (end 50 20) (width 0.2) (layer "{layer}") (net "{net}"))\n'
+    many = pcb("vias", seg("/ESTOP", "F.Cu") + "".join(_via("/ESTOP", 10 + i, 20) for i in range(9)) + "".join(_via("/LED", 10 + i, 30) for i in range(9)))
+    clamp = lambda n: pcb(f"esd{n}", _fp("D1", 20, 20, _pad("1", "GND") + _pad("2", "SIG", 3)) + "".join(_via("GND", 20.9 + 0.7 * i, 20) for i in range(n)) + _via("GND", 28, 20))
+    noisy = pcb("noisy", seg("/SCK", "B.Cu") + seg("/LED", "B.Cu") + _zone("VBUS", "In2.Cu", _rect(0, 0, 40, 40)))
+    far = pcb("noisy_far", seg("/SCK", "F.Cu") + _zone("VBUS", "In2.Cu", _rect(0, 0, 40, 40)))
+    supply = ' (pinfunction "VDD") (pintype "power_in")'
+    ic = _fp("U1", 20, 20, _pad("1", "+3V3", extra=supply) + _pad("2", "GND", 3))
+    cap = lambda x: _fp("C1", x, 20, _pad("1", "+3V3") + _pad("2", "GND", 0, 2))
+
+    # 1 oz at 60 C: rho 1.724e-5*(1+0.00393*40) = 1.9950e-5 ohm*mm -> 0.57328 mOhm/sq; 50 x 5 mm strip = 10 sq = 5.733 mOhm
+    ends = _fp("J1", 9.5, 12.5, _pad("1", "P", w=1, h=5)) + _fp("J2", 60.5, 12.5, _pad("1", "P", w=1, h=5))
+    strip = pcb("strip", ends + _zone("P", "F.Cu", _rect(10, 10, 60, 15)))
+    neck = pcb("neck", ends + _zone("P", "F.Cu", _rect(10, 10, 34.75, 15), _rect(34.75, 12.3, 35.25, 12.7), _rect(35.25, 10, 60, 15)))
+    cut = pcb("cut", ends + _zone("P", "F.Cu", _rect(10, 10, 34, 15), _rect(36, 10, 60, 15)))
+    unfilled = pcb("unfilled", ends + _zone("P", "F.Cu"))
+    rule = lambda a, mv, pin="J2.1": jw(f"cu_{a}_{mv}_{pin}.json", {"rules": [{"net": "P", "a": "J1.1", "b": [pin], "current_a": a, "max_drop_mv": mv}]})
+    oz = ("--outer-oz", "1", "--inner-oz", "0.5", "--grid-mm", "0.25")
+
+    def strip_value() -> bool:
+        c, o, _ = run("copper_solver.py", strip, rule(1, 10), *oz)
+        m = re.search(r"R=([\d.]+) mOhm", o)
+        return c == 0 and bool(m) and 5.733 <= float(m[1]) <= 5.733 * 1.05  # the worse of two grids is reported on purpose
+
+    td = jw("td_pour.json", {"rules": [{"net": "P", "a": "J1.1", "b": "J2.1", "current_a": 1, "max_drop_mv": 10}]})
+    au = "pcb_audit.py"
+    good = {"name": "asm", "run": [au, "assembly-limits", asm_ok]}
+    fail = {"name": "small", "run": [au, "assembly-limits", small, "--min-board", "70x70"]}
+    lost = {"name": "lost", "run": [au, "assembly-limits", str(d / "none.kicad_pcb")]}
+    rc = lambda name, *c: jw(name, {"board": "b.kicad_pcb", "checks": list(c)})
+
+    def sarif() -> bool:
+        c, o, _ = run("run_checks.py", rc("rc_f.json", good, fail, lost), "--out", str(d / "rep"))
+        j = json.loads((d / "rep.sarif").read_text(encoding="utf-8"))
+        res = j["runs"][0]["results"]
+        return c == 1 and "1 PASS | 1 FAIL | 1 UNCHECKABLE" in o and any(r["level"] == "error" and "BOARD SIZE" in r["message"]["text"] for r in res)
+
+    return [
+        ("assembly: compliant board passes", chk(au, 0, "violations: 0", "assembly-limits", asm_ok, "--min-board", "70x70")),
+        ("assembly: undersized board and missing fiducials", chk(au, 1, "BOARD SIZE 60.0x68.0", "assembly-limits", small, "--min-board", "70x70")),
+        ("assembly: size not judged without --min-board", not chk(au, 1, "BOARD SIZE", "assembly-limits", small)),
+        ("assembly: both edge pairs blocked needs rails", chk(au, 1, "RAIL no opposite", "assembly-limits", rail)),
+        ("assembly: one free edge pair is enough", chk(au, 0, "violations: 0", "assembly-limits", one_side)),
+        ("assembly: fiducial too close to edge", chk(au, 1, "FID4 is 2.00 mm", "assembly-limits", near_fid)),
+        ("via-budget: 9 vias fail only on the critical net", chk(au, 1, "ESTOP: 9 vias over 40 mm (> 8, critical net)", "via-budget", many, "--critical", "ESTOP") and chk(au, 1, "violations: 1", "via-budget", many, "--critical", "ESTOP")),
+        ("via-budget: unmatched critical regex is uncheckable", chk(au, 2, "No net matches", "via-budget", many, "--critical", "BRAKE")),
+        ("esd-ground: one near via fails, two pass", chk(au, 1, "D1: 1 ground via(s)", "esd-ground", clamp(1), "--refs", "D1") and chk(au, 0, "violations: 0", "esd-ground", clamp(2), "--refs", "D1")),
+        ("via-budget: a pour does not exempt a critical net; rails are not signals",
+         chk(au, 1, "violations: 1", "via-budget", pcb("vias_pour", seg("/ESTOP", "F.Cu") + "".join(_via("/ESTOP", 10 + i, 20) for i in range(9)) + "".join(_via("+3V3", 10 + i, 30) for i in range(25)) + _zone("/ESTOP", "F.Cu", _rect(0, 0, 5, 5))), "--critical", "ESTOP")),
+        ("esd-ground: vias of another ground net do not count", chk(au, 1, "D1: 0 ground via(s)", "esd-ground", pcb("esd_ag", _fp("D1", 20, 20, _pad("1", "PGND")) + _via("AGND", 20.9, 20) + _via("AGND", 21.2, 20)), "--refs", "D1")),
+        ("decoupling: GNDA is a ground name", chk(au, 0, "violations: 0", "decoupling", pcb("dc_gnda", ic.replace("GND", "GNDA") + cap(17).replace("GND", "GNDA")))),
+        ("esd-ground: unknown clamp is uncheckable", chk(au, 2, "D9: not found", "esd-ground", clamp(3), "--refs", "D9")),
+        ("noisy-plane: 30 mm beside the bus pour", chk(au, 1, "SCK: 30 mm next to VBUS", "noisy-plane", noisy, "--noisy", "VBUS", "--victims", "SCK")),
+        ("noisy-plane: two layers away is clean", chk(au, 0, "violations: 0", "noisy-plane", far, "--noisy", "VBUS", "--victims", "SCK")),
+        ("noisy-plane: wrong pour name is uncheckable", chk(au, 2, "No filled pour", "noisy-plane", noisy, "--noisy", "VBAT", "--victims", "SCK")),
+        ("decoupling: 2 mm passes, 12 mm and none fail", chk(au, 0, "violations: 0", "decoupling", pcb("dc_ok", ic + cap(17))) and chk(au, 1, "nearest is C1", "decoupling", pcb("dc_far", ic + cap(33))) and chk(au, 1, "1 of 2 supply pin(s) too far, worst pin 9", "decoupling", pcb("dc_two", ic.replace(_pad("2", "GND", 3), _pad("2", "GND", 3) + _pad("9", "+3V3", 14, extra=supply)) + cap(17))) and chk(au, 1, "no capacitor", "decoupling", pcb("dc_none", ic))),
+        ("trace-drop: pour path is uncheckable, not open", chk(au, 2, "use copper_solver.py", "trace-drop", strip, td)),
+        ("copper: 10-square strip = 5.733 mOhm, never optimistic", strip_value()),
+        ("copper: short neck caught by density, not by drop", chk("copper_solver.py", 1, "density > 15", neck, rule(10, 100), *oz) and chk("copper_solver.py", 0, "OK P", strip, rule(10, 100), *oz)),
+        ("copper: split pour has no path", chk("copper_solver.py", 1, "no copper path", cut, rule(1, 10), *oz)),
+        ("copper: unfilled zone and unknown pin are uncheckable", chk("copper_solver.py", 2, "refill zones", unfilled, rule(1, 10), *oz) and chk("copper_solver.py", 2, "J9.1", strip, rule(1, 10, "J9.1"), *oz)),
+        ("run-checks: mixed verdict, JSON and SARIF", sarif()),
+        ("run-checks: uncheckable is never a pass unless allowed", chk("run_checks.py", 2, "1 UNCHECKABLE", rc("rc_u.json", good, lost)) and chk("run_checks.py", 0, "1 SKIPPED", rc("rc_s.json", good, {**lost, "allow_uncheckable": True}))),
+        ("run-checks: wrong arguments can never be allowed", chk("run_checks.py", 2, "1 ERROR", rc("rc_e.json", good, {"name": "typo", "run": [au, "assembly-limits", asm_ok, "--min-bord", "70x70"], "allow_uncheckable": True}))),
+        ("run-checks: foreign command rejected", chk("run_checks.py", 2, "must start with one of", rc("rc_x.json", {"name": "x", "run": ["../evil.py"]}))),
+    ]
+
+
+def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
+    lib = {"QP": ' <libsource part="AO3401A" description="P-Channel MOSFET"/>'}
+
+    def net(name: str, parts: dict[str, str], nets: dict[str, str]) -> str:
+        """nets: name -> 'REF.PIN[/FUNC[/TYPE]] ...'"""
+        comps = "".join(f'<comp ref="{r}"><value>{v}</value><footprint>{"Package_SO:SOIC-8" if r[0] == "Q" else "X:Y"}</footprint>{lib.get(r[:2], "")}</comp>' for r, v in parts.items())
+        body = ""
+        for n, nodes in nets.items():
+            body += f'<net name="{n}">'
+            for t in nodes.split():
+                p, *rest = t.split("/")
+                fn, ty = (rest + ["", ""])[:2]
+                fn = fn.replace("|", "/")
+                ref, pin = p.split(".")
+                body += f'<node ref="{ref}" pin="{pin}" pinfunction="{fn}" pintype="{ty or "passive"}"/>'
+            body += "</net>"
+        f = d / f"nr_{name}.xml"
+        f.write_text(f"<export><components>{comps}</components><nets>{body}</nets></export>", encoding="utf-8")
+        return str(f)
+
+    def chk(rc_exp: int, needle: str, *a: str) -> bool:
+        c, o, e = run("netlist_rules.py", *a)
+        return c == rc_exp and needle in o + e and "Traceback" not in e
+
+    rails = d / "nr_rails.json"
+    rails.write_text(json.dumps({"VBUS": [0, 60], "\\+3V3": [0, 3.6]}), encoding="utf-8")
+    bom = d / "nr_bom.csv"
+    bom.write_text("Designator,Description\nC1,2.2uF 100V X7R\n", encoding="utf-8")
+    rl = ("--rails", str(rails))
+    fet = {"Q1": "AO4292", "R1": "330", "R2": "10k", "D1": "SS510", "J1": "OUT", "U1": "DRV"}
+
+    def low_side(k: str, a: str, r2: str = "10k", **drop: bool) -> tuple[dict, dict]:
+        parts = {**fet, "R2": r2}
+        nets = {"VBUS": f"D1.{k} J1.2 U1.8/VCC/power_in", "/SW": f"Q1.5/D D1.{a} J1.1", "G": "Q1.4/G R1.2" + (" R2.1" if r2 != "none" else ""), "DRV": "R1.1 U1.1/OUT/output",
+                "GND": "Q1.1/S U1.4/GND/power_in" + (" R2.2" if r2 != "none" else "")}
+        if r2 == "none":
+            parts.pop("R2")
+        return parts, nets
+
+    ok = net("ok", *low_side("1/K", "2/A"))
+    i2c = lambda n, r="4.7k", swap=False: net(n, {"U1": "EXP", "R1": r, "R2": r}, {"+3V3": "U1.9/VDD/power_in R1.1 R2.1", "/I2C_SCL": f"R1.2 U1.{'2/SDA' if swap else '1/SCL'}", "/I2C_SDA": f"R2.2 U1.{'1/SCL' if swap else '2/SDA'}"})
+    half = net("half", {"U1": "EXP", "J1": "MB"}, {"+3V3": "U1.9/VDD/power_in J1.1", "/M_SCL": "U1.1/SCL J1.2", "/M_SDA": "U1.2/SDA J1.3"})
+    mate = lambda n, r: net(n, {"J5": "DB", "U2": "MCU", "R1": r, "R2": r}, {"+3V3": "J5.1 R1.1 R2.1 U2.1/VDD/power_in", "/SCL": "J5.2 R1.2", "/SDA": "J5.3 R2.2"})
+    four = lambda n, odd: net(n, {**{f"Q{i}": "AO4292" for i in range(1, 5)}, **{f"R{i}": "10k" for i in range(1, 5)}}, {**{f"G{i}": f"Q{i}.4/G R{i}.1" for i in range(1, 5)}, "GND": " ".join(f"Q{i}.1/S" + ("" if i == odd else f" R{i}.2") for i in range(1, 5))})
+    capn = lambda v: net(f"cap{v}".replace(" ", "_").replace(".", "p"), {"C1": v}, {"VBUS": "C1.1", "GND": "C1.2"})
+    usb = lambda v: net(f"usb{v}", {"J1": "USB-C", "R1": v, "R2": "5.1k"}, {"CC1": "J1.A5/CC1 R1.1", "CC2": "J1.B5/CC2 R2.1", "GND": "R1.2 R2.2 J1.A1/GND"})
+    reg = lambda r3, c1=True: net(f"reg{r3}{c1}", {"U3": "BUCK", "R3": r3, "R4": "10k", **({"C1": "100nF"} if c1 else {})}, {"+3V3": "R3.1", "FB": "R3.2 R4.1 U3.4/VFB/input", "GND": "R4.2 U3.1/GND/power_in", "SW": "U3.2/SW/output" + (" C1.2" if c1 else ""), "BST": "U3.6/VBST" + (" C1.1" if c1 else "")})
+    return [
+        ("rules: correct low-side switch is clean", chk(0, "0 violations", ok) and "REVIEW" not in run("netlist_rules.py", ok)[1]),
+        ("rules: coverage is stated without rails", chk(0, "voltage limits NOT checked", ok)),
+        ("rules: reversed flyback diode", chk(1, "[flyback-reversed] D1", net("fly", *low_side("2/A", "1/K")))),
+        ("rules: gate divider halves the drive", chk(1, "to 50%", net("div", *low_side("1/K", "2/A", "330")))),
+        ("rules: missing gate pull-down is a review item", chk(0, "[gate-pulldown] Q1", net("nopd", *low_side("1/K", "2/A", "none")))),
+        ("rules: supply pins reversed", chk(1, "[supply-pin] U1", net("sup", {"U1": "OPA", "U2": "REG"}, {"+3V3": "U1.4/V-/power_in U2.1/OUT/power_out", "GND": "U1.8/V+/power_in U2.2/GND/power_in"}))),
+        ("rules: I2C correct, swapped, and 1 Mohm", chk(0, "0 violations", i2c("i_ok")) and chk(1, "[i2c-swapped]", i2c("i_sw", swap=True)) and chk(1, "1000000 ohm", i2c("i_1m", "1M"))),
+        ("rules: pull-up on the mated board is followed", chk(0, "use --mate", half) and chk(0, "0 violations | 0 to review", half, "--mate", mate("m_ok", "4k7"), "J1:J5") and chk(1, "effective pull-up", half, "--mate", mate("m_bad", "1M"), "J1:J5")),
+        ("rules: odd channel out of four", chk(0, "0 violations", four("ch0", 0)) and chk(1, "[channel-differs] Q3", four("ch3", 3))),
+        ("rules: 16 V capacitor on a 60 V rail", chk(1, "60.0 V across a 16 V part", capn("2.2uF 16V"), *rl) and chk(0, "1/1 checked (100%)", capn("2.2uF 100V"), *rl)),
+        ("rules: rating read from the BOM, else uncheckable coverage", chk(0, "1/1 checked", capn("2.2uF"), *rl, "--bom", str(bom)) and chk(2, "below --min-coverage", capn("2.2uF"), *rl, "--min-coverage", "50")),
+        ("rules: TVS standoff below the rail", chk(1, "[tvs-standoff] D1", net("tvs", {"D1": "SMAJ36CA"}, {"VBUS": "D1.1", "GND": "D1.2"}), *rl)),
+        ("rules: unidirectional TVS reversed", chk(1, "[tvs-reversed] D1", net("tvsr", {"D1": "SMF6.0A"}, {"IN": "D1.2/A", "GND": "D1.1/K"}))),
+        ("rules: USB-C Rd 5.1k passes, 51k fails", chk(0, "0 violations", usb("5k1")) and chk(1, "[usb-c-cc] R1", usb("51k"))),
+        ("rules: CC open, tied together, or strapped wrong",
+         chk(1, "has no resistor", net("cc_open", {"J1": "USB-C"}, {"unconnected-(J1-CC1-PadA5)": "J1.A5/CC1"})) and chk(1, "tied together", net("cc_tied", {"J1": "USB-C", "R1": "5.1k"}, {"CC": "J1.A5/CC1 J1.B5/CC2 R1.1", "GND": "R1.2"}))
+         and chk(1, "[usb-c-cc] R1: 0R", net("cc_zero", {"J1": "USB-C", "R1": "0R"}, {"CC1": "J1.A5/CC1 R1.1", "GND": "R1.2"}))),
+        ("rules: D+/D- swap seen behind a suffix", chk(1, "[usb-swapped] J1", net("dp", {"J1": "USB-C", "U1": "ESD"}, {"USB_DM_CON": "J1.A6/D+ U1.1", "USB_DP_CON": "J1.A7/D- U1.3"}))),
+        ("rules: milliohm shunt keeps the FET low-side", chk(1, "[flyback-reversed] D1", net("shunt", {**low_side("2/A", "1/K")[0], "R9": "10m 1W"}, {**low_side("2/A", "1/K")[1], "GND": "U1.4/GND/power_in R9.2 R2.2", "SNS": "Q1.1/S R9.1"}))),
+        ("rules: UART on a multi-function pin is not I2C", chk(0, "0 violations", net("mux", {"U1": "MCU", "U2": "MOD"}, {"UART_TX": "U1.1/PB6|I2C1_SCL|USART1_TX U2.1/RX"}))),
+        ("rules: feedback 33k/10k plausible, 330k/10k not", chk(0, "about 0.77 V", reg("33k"), *rl) and chk(1, "[feedback] U3", reg("330k"), *rl)),
+        ("rules: missing bootstrap capacitor", chk(1, "[bootstrap] U3", reg("33k", False), *rl)),
+        ("rules: enable pin with only a capacitor", chk(1, "[floating-control] U1", net("en", {"U1": "MCU", "C1": "1uF"}, {"EN": "U1.3/EN/input C1.1", "GND": "C1.2 U1.1/GND/power_in"}))),
+        ("rules: non-netlist XML is uncheckable", chk(2, "UNCHECKABLE", str(Path(ok).with_name("n.xml")))),
+    ]
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -731,17 +973,14 @@ def main() -> int:
         return name, c == rc and all(x in o + e for x in must_have) and not any(x in o + e for x in must_not) and "Traceback" not in e
 
     with tempfile.TemporaryDirectory() as t, ThreadPoolExecutor(8) as pool:
-        td = Path(t)
-        results = (
-            list(pool.map(h, CALC_TESTS))
-            + test_intent(td)
-            + test_gates(td)
-            + test_drc_audit(td)
-            + test_pcb_audit(td)
-            + test_assembly_prep(td)
-            + test_datasheet_lookup(td)
-            + test_validator(td)
-        )
+        groups = (test_intent, test_gates, test_drc_audit, test_pcb_audit, test_assembly_prep, test_datasheet_lookup,
+                  test_gerber_audit, test_field_checks, test_netlist_rules, test_validator)
+        jobs = []
+        for fn in groups:  # each group gets its own folder, so groups can run side by side
+            sub = Path(t) / fn.__name__
+            sub.mkdir()
+            jobs.append(pool.submit(fn, sub))
+        results = list(map(h, CALC_TESTS)) + [r for j in jobs for r in j.result()]
     for name, ok in results:
         print("PASS  " if ok else "FAIL  ", name)
     failed = sum(not ok for _, ok in results)

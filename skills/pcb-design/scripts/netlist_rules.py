@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""List-free schematic screening on a KiCad XML netlist (stdlib only, EXPERIMENTAL heuristics).
+
+Usage: netlist_rules.py <netlist.xml> [--rails rails.json] [--bom bom.csv] [--mate other.xml J1:J1001 ...]
+
+Finds: reversed IC supply pins, reversed or missing flyback diodes, gate dividers, missing gate pull-downs,
+swapped or badly pulled-up I2C, USB-C CC resistors, swapped USB data, missing bootstrap capacitors, floating enable/reset,
+reversed clamps, one-of-N channel differences, and capacitor/TVS/feedback voltages (with --rails).
+rails.json: {"VBUS|VBAT": [0, 60], "\\\\+3V3": [0, 3.6]} = regex on the net name without sheet path -> [min, max] volts.
+
+A clean run is NOT proof: rules depend on pin names and values. Coverage is printed; keep intent_check.py as the gate.
+Exit codes: 0 no violation | 1 violation | 2 uncheckable (bad input, or --min-coverage not reached).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
+from pathlib import Path
+
+GROUND = re.compile(r"(?!GND_?(?:FLT|FAULT|SENSE|DET|OK|LOSS))(?:(?:[ADPS]|PWR_|CHASSIS_)?GND(?:A|D|PWR|REF|S)?|VSSA?)(?:$|[_\d])", re.I)
+SMALL_FET = re.compile(r"SOT-?(?:23|323|363|523|723)|SC-?70", re.I)
+SUPPLY_PIN = re.compile(r"V\+|VCC\w?|VDD\w*|VIN|VBAT|AVDD|AVCC")
+GROUND_PIN = re.compile(r"[ADP]?GND|VSS\w?|V-")
+TVS = re.compile(r"(?:SMAJ|SMBJ|SMCJ|SMDJ|P6SMB|P4SMA|SMF)(\d+(?:\.\d+)?)C?A", re.I)
+
+
+class Uncheckable(Exception):
+    pass
+
+
+def short(net: str) -> str:
+    return net.rsplit("/", 1)[-1]
+
+
+def is_ground(net: str) -> bool:
+    return bool(GROUND.match(short(net)))
+
+
+def ohms(value: str) -> float | None:
+    """Parse 4k7, 4.7k, 4,7k, 0R1, 330, 1M, 10 kOhm, and milliohms (10m, 50mR, 10m5). Returns 0.0 for jumpers."""
+    v = value.strip().replace(",", ".").replace("\u2126", "").replace("\u03a9", "")
+    mult = {"R": 1.0, "r": 1.0, "K": 1e3, "k": 1e3, "M": 1e6, "m": 1e-3, "": 1.0}  # M = mega, m = milli
+    if m := re.match(r"(\d+)([RrKkMm])(\d+)(?![\d.])", v):
+        return float(f"{m[1]}.{m[3]}") * mult[m[2]]
+    if m := re.match(r"(\d+(?:\.\d+)?)\s*([RrKkMm]?)", v):
+        return float(m[1]) * mult[m[2]]
+    return None
+
+
+class Netlist:
+    def __init__(self, path: str) -> None:
+        root = ET.parse(path).getroot()
+        self.value: dict[str, str] = {}
+        self.footprint: dict[str, str] = {}
+        self.about: dict[str, str] = {}
+        for c in root.iter("comp"):
+            self.value[c.get("ref", "")] = c.findtext("value") or ""
+            self.footprint[c.get("ref", "")] = c.findtext("footprint") or ""
+            lib = c.find("libsource")
+            self.about[c.get("ref", "")] = f"{lib.get('part', '')} {lib.get('description', '')}" if lib is not None else ""
+        self.net: dict[str, list[tuple[str, str, str, str]]] = {}
+        self.pins: dict[str, dict[str, tuple[str, str, str]]] = defaultdict(dict)
+        for n in root.iter("net"):
+            name = n.get("name") or ""
+            nodes = []
+            for d in n.iter("node"):
+                ref, pin, fn, typ = d.get("ref", ""), d.get("pin", ""), d.get("pinfunction") or "", d.get("pintype") or ""
+                nodes.append((ref, pin, fn, typ))
+                self.pins[ref][pin] = (name, fn, typ)
+            self.net[name] = nodes
+        if not self.pins or not self.value:
+            raise Uncheckable(f"no components/pins in {path} (is this a KiCad XML netlist?)")
+
+    def is_a(self, ref: str, prefix: str) -> bool:
+        return bool(re.match(prefix + r"\d", ref))
+
+    def by_function(self, ref: str, name: str) -> str | None:
+        return next((n for n, fn, _ in self.pins[ref].values() if fn == name), None)
+
+    def others(self, ref: str, net: str) -> list[str]:
+        return [n for n, _, _ in self.pins[ref].values() if n != net]
+
+    def is_supply(self, net: str) -> bool:
+        return not is_ground(net) and any(t.startswith("power") for *_, t in self.net[net])
+
+
+def check_supply_pins(d: Netlist):
+    for ref in d.value:
+        if not d.is_a(ref, "U"):
+            continue
+        for pin, (net, fn, _) in d.pins[ref].items():
+            if (SUPPLY_PIN.fullmatch(fn) and is_ground(net)) or (GROUND_PIN.fullmatch(fn) and d.is_supply(net)):
+                yield "VIOLATION", "supply-pin", ref, f"pin {pin} ({fn}) is on net {short(net)}"
+
+
+def check_fets(d: Netlist):
+    connectors = {r for r in d.value if d.is_a(r, "J") or d.is_a(r, "P")}
+    for ref in d.value:
+        if not d.is_a(ref, "Q"):
+            continue
+        g, s, dr = d.by_function(ref, "G"), d.by_function(ref, "S"), d.by_function(ref, "D")
+        if not (g and s and dr) or d.is_supply(g) or len(d.net[g]) > 9:
+            continue  # gate tied to a rail = level shifter / cascode, not a switch
+        sense = any(d.is_a(r, "R") and (v := ohms(d.value[r])) is not None and v < 0.5 and any(is_ground(x) for x in d.others(r, s)) for r, *_ in d.net[s])
+        low_side = is_ground(s) or sense
+        if not low_side or SMALL_FET.search(d.footprint[ref]):
+            continue
+        ret = lambda n: n == s or is_ground(n)
+        direct = [(ohms(d.value[r]), r) for r, *_ in d.net[g] if d.is_a(r, "R") and any(ret(x) for x in d.others(r, g))]
+        series = [(ohms(d.value[r]), r, x) for r, *_ in d.net[g] if d.is_a(r, "R") for x in d.others(r, g) if not ret(x)]
+        upstream = [r2 for _, _, x in series for r2, *_ in d.net[x] if d.is_a(r2, "R") and any(ret(y) for y in d.others(r2, x))]
+        if not direct and not upstream:
+            driven = any(d.is_a(r, "U") for n in [g] + [x for *_, x in series] for r, *_ in d.net[n])
+            yield "REVIEW", "gate-pulldown", ref, "no gate-to-source resistor" + (" (confirm the driver holds the gate low when unpowered)" if driven else "")
+        for rs, a, _ in series:
+            for rp, b in direct:
+                if rs and rp and rp / (rs + rp) < 0.7:
+                    yield "VIOLATION", "gate-divider", ref, f"{a} and {b} divide the gate drive to {100 * rp / (rs + rp):.0f}%"
+        diodes = [(r, d.by_function(r, "K"), d.by_function(r, "A")) for r, *_ in d.net[dr] if d.is_a(r, "D")]
+        for r, k, a in diodes:
+            if k == dr and a and d.is_supply(a) or (k == dr and a and any(c in connectors for c, *_ in d.net[a]) and not is_ground(a)):
+                yield "VIOLATION", "flyback-reversed", r, f"cathode on switched node {short(dr)}, anode on {short(a)}: shorts the supply when {ref} turns on"
+        half_bridge = any(d.is_a(r, "Q") and r != ref and fn == "S" for r, _, fn, _ in d.net[dr])
+        if any(r in connectors for r, *_ in d.net[dr]) and not diodes and not half_bridge:
+            yield "REVIEW", "flyback-missing", ref, f"{short(dr)} leaves the board without a flyback diode or clamp (required for inductive loads)"
+
+
+def _i2c_role(text: str) -> str | None:
+    t = re.sub(r"[^A-Z0-9]", " ", text.upper())
+    if re.search(r"\b(SCL|I2C CLK|SMBCLK)\d?\b", t):
+        return "SCL"
+    return "SDA" if re.search(r"\b(SDA|I2C DAT|SMBDAT)\d?\b", t) else None
+
+
+def check_i2c(d: Netlist, mates: list[tuple[Netlist, dict[str, str]]]):
+    nets: set[str] = set()
+    for ref in d.value:
+        for pin, (net, fn, _) in d.pins[ref].items():
+            if not re.search(r"SCL|SDA", fn) or net.startswith("unconnected") or re.search(r"SPI|SCK|MOSI|MISO", short(net), re.I) or ("/" in fn and not _i2c_role(short(net))):
+                continue
+            want, have = ("SCL" if "SCL" in fn else "SDA"), _i2c_role(short(net))
+            nets.add(net)
+            if have and want != have and not ("SCL" in fn and "SDA" in fn):
+                yield "VIOLATION", "i2c-swapped", ref, f"pin {pin} ({fn}) is on net {short(net)}"
+    nets |= {n for n in d.net if _i2c_role(short(n)) and len(d.net[n]) > 1 and not n.startswith("unconnected")}
+
+    def pulls(nl: Netlist, net: str) -> list[float]:
+        return [v for r, *_ in nl.net[net] if nl.is_a(r, "R") for x in nl.others(r, net)
+                if (nl.is_supply(x) or short(x).startswith("+")) and (v := ohms(nl.value[r])) is not None]
+
+    mate_refs = {j for _, m in mates for j in m}
+    for net in sorted(nets):
+        vals = pulls(d, net)
+        for other, mapping in mates:
+            for ref, pin, *_ in d.net[net]:
+                if ref in mapping and pin in other.pins[mapping[ref]]:
+                    vals += pulls(other, other.pins[mapping[ref]][pin][0])
+        if not vals:
+            offboard = [r for r, *_ in d.net[net] if (d.is_a(r, "J") or d.is_a(r, "P")) and r not in mate_refs]
+            if offboard:
+                yield "REVIEW", "i2c-pullup", short(net), f"no pull-up here; check the board behind {offboard[0]} (use --mate)"
+            else:
+                yield "VIOLATION", "i2c-pullup", short(net), "no pull-up resistor on this board" + (" or the mated board" if mates else "")
+            continue
+        r_eff = 1 / sum(1 / v for v in vals) if all(vals) else 0.0
+        if not 700 <= r_eff <= 12000:
+            yield "VIOLATION", "i2c-pullup", short(net), f"effective pull-up {r_eff:.0f} ohm is outside 0.7-12 kohm"
+
+
+def check_usb(d: Netlist):
+    """USB-C Rd/Rp on CC pins, and D+/D- continuity by pin function and net name."""
+    def role(text: str) -> str | None:
+        t = text.upper()
+        end = r"\d?(?:_(?:R|CON|CONN|ESD|F|C|IC|MCU))?$"
+        if re.search(r"(?:^|[^A-Z])(?:USB_?)?D(?:\+|P)" + end, t):
+            return "D+"
+        return "D-" if re.search(r"(?:^|[^A-Z])(?:USB_?)?D(?:-|N|M)" + end, t) else None
+
+    for ref in d.value:
+        cc = {fn: net for net, fn, _ in d.pins[ref].values() if fn in ("CC1", "CC2")}
+        if d.is_a(ref, "J") and len(cc) == 2 and cc["CC1"] == cc["CC2"]:
+            yield "VIOLATION", "usb-c-cc", ref, "CC1 and CC2 are tied together: each needs its own 5.1 kohm (e-marked cables fail otherwise)"
+        for pin, (net, fn, _) in d.pins[ref].items():
+            if re.fullmatch(r"CC[12]?", fn) and d.is_a(ref, "J"):
+                vals = [(ohms(d.value[r]), r, x) for r, *_ in d.net[net] if d.is_a(r, "R") for x in d.others(r, net)]
+                if any(d.is_a(r, "U") for r, *_ in d.net[net]):
+                    continue  # a port controller terminates CC
+                if not vals:
+                    yield "VIOLATION", "usb-c-cc", ref, f"pin {pin} ({fn}) has no resistor: a USB-C source will not turn on VBUS"
+                for v, r, x in vals:
+                    if v is not None and not is_ground(x) and not any(abs(v - rp) <= 0.06 * rp for rp in (56e3, 36e3, 22e3, 12e3, 10e3, 4.7e3)):
+                        yield "VIOLATION", "usb-c-cc", r, f"{d.value[r]} from {fn} to {short(x)} is neither Rd nor a standard Rp"
+                    if is_ground(x) and v is not None and not 4590 <= v <= 5610:
+                        yield "VIOLATION", "usb-c-cc", r, f"{d.value[r]} on {fn}: a sink needs Rd = 5.1 kohm on each CC pin"
+            a, b = role(fn), role(short(net))
+            if a and b and a != b:
+                yield "VIOLATION", "usb-swapped", ref, f"pin {pin} ({fn}) is on net {short(net)}"
+
+
+def check_power_parts(d: Netlist, rails: dict):
+    table = [(re.compile(f"(?:{k})$"), v) for k, v in rails.items()]
+    volts = lambda net: next((float(v[1]) for rx, v in table if rx.match(short(net))), None)
+    for ref in d.value:
+        if d.is_a(ref, "D"):
+            k, a = d.by_function(ref, "K"), d.by_function(ref, "A")
+            text = f"{d.value[ref]} {d.about[ref]}"
+            one_way = re.match(r"(?:SMAJ|SMBJ|SMCJ|SMDJ|P6SMB|P4SMA|SMF)\d+(?:\.\d+)?A", d.value[ref], re.I)
+            if k and a and is_ground(k) and not is_ground(a) and (one_way or re.search(r"\bTVS\b", text)) and not re.search(r"\dCA|bidir", text, re.I):
+                yield "VIOLATION", "tvs-reversed", ref, f"unidirectional clamp has its cathode on ground and anode on {short(a)}: conducts forward"
+        if d.is_a(ref, "Q") and re.search(r"P-?Channel|PMOS|P-?MOSFET", d.about[ref], re.I):
+            s, dr = d.by_function(ref, "S"), d.by_function(ref, "D")
+            if s and dr and d.is_supply(dr) and not d.is_supply(s):
+                yield "REVIEW", "pmos-body-diode", ref, f"drain on supply {short(dr)}: body diode always conducts (correct only for reverse-polarity protection)"
+        if not d.is_a(ref, "U"):
+            continue
+        for pin, (net, fn, typ) in d.pins[ref].items():
+            peers = [n for n in d.net[net] if n[0] != ref and not n[0].startswith("TP")]
+            if re.fullmatch(r"V?B(?:OO)?ST\d?|BOOT\d?|CB(?:OOT)?|BS", fn) and re.search(r"SW|LX|PH", " ".join(f for _, f, _ in d.pins[ref].values())):
+                if not any(d.is_a(r, "C") for r, *_ in peers):
+                    yield "VIOLATION", "bootstrap", ref, f"pin {pin} ({fn}) has no bootstrap capacitor"
+            if re.fullmatch(r"~?\{?(?:EN|ENABLE|CHIP_PU|N?RST|N?RESET|RESETN|SHDN)\}?N?", fn, re.I) and "output" not in typ and not is_ground(net) and not d.is_supply(net):
+                holds = [r for r, _, f, t in peers if r[0] in "RUQJSKD" or "output" in t]
+                if not holds:
+                    yield "VIOLATION", "floating-control", ref, f"pin {pin} ({fn}) has no pull resistor or driver" + (" (only a capacitor)" if peers else "")
+            if re.fullmatch(r"V?FB\d?|ADJ|VSENSE", fn):
+                legs = [(ohms(d.value[r]), x) for r, *_ in d.net[net] if d.is_a(r, "R") for x in d.others(r, net)]
+                low = [v for v, x in legs if is_ground(x) and v]
+                high = [(v, x) for v, x in legs if not is_ground(x) and v and volts(x)]
+                if len(low) == 1 and len(high) == 1:
+                    vref = volts(high[0][1]) / 1.09 / (1 + high[0][0] / low[0])
+                    if not 0.38 <= vref <= 2.6:
+                        yield "VIOLATION", "feedback", ref, f"divider {high[0][0]:g}/{low[0]:g} ohm needs a {vref:.2f} V reference to give {short(high[0][1])}: no common regulator has that"
+                    else:
+                        yield "REVIEW", "feedback", ref, f"divider implies V_ref about {vref:.2f} V for {short(high[0][1])}; confirm in the datasheet"
+
+
+def check_channels(d: Netlist):
+    """Among >= 3 identical transistors, flag the ones whose surroundings differ from the majority."""
+    def signature(ref: str):
+        out = []
+        for pin, (net, fn, _) in sorted(d.pins[ref].items()):
+            if is_ground(net):
+                out.append((fn or pin, "GND"))
+            elif len(d.net[net]) > 9:
+                out.append((fn or pin, "BUS"))
+            else:
+                near = []
+                for r, _, f2, _ in d.net[net]:
+                    if r == ref or r.startswith("TP"):
+                        continue
+                    near.append((re.sub(r"\d+$", "", r), d.value[r], f2 if r[0] in "QD" else ""))
+                    if d.is_a(r, "R") or d.is_a(r, "C"):
+                        near += [("via " + d.value[r], "GND" if is_ground(x) else "BUS" if len(d.net[x]) > 9 else "net", "") for x in d.others(r, net)]
+                out.append((fn or pin, tuple(sorted(near))))
+        return tuple(sorted(set(out)))
+
+    groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for ref in d.value:
+        if d.is_a(ref, "Q"):
+            groups[d.value[ref], d.footprint[ref]].append(ref)
+    for (value, _), refs in groups.items():
+        if len(refs) < 3:
+            continue
+        sig = {r: signature(r) for r in refs}
+        major, n = Counter(sig.values()).most_common(1)[0]
+        if n <= len(refs) / 2:
+            continue
+        for r in refs:
+            if sig[r] != major:
+                pins = sorted({p for p, _ in set(sig[r]) ^ set(major)})
+                yield "VIOLATION", "channel-differs", r, f"differs from {n} other {value} channels at pin(s) {', '.join(pins)}"
+
+
+def check_voltage(d: Netlist, rails: dict, bom: dict[str, str], stat: Counter):
+    table = [(re.compile(f"(?:{k})$"), v) for k, v in rails.items()]
+
+    def known(net: str):
+        if is_ground(net):
+            return 0.0, 0.0
+        return next(((float(v[0]), float(v[1])) for rx, v in table if rx.match(short(net))), None)
+
+    def divider(net: str):
+        """Voltage of an unloaded resistor divider between known rails."""
+        legs = [(ohms(d.value[r]), d.others(r, net)) for r, *_ in d.net[net] if d.is_a(r, "R")]
+        if len(legs) < 2 or any(not o or len(x) != 1 or known(x[0]) is None for o, x in legs):
+            return None
+        if any(r[0] in "LQ" or (r[0] == "U" and t not in ("input", "bidirectional")) for r, _, _, t in d.net[net]):
+            return None
+        g = sum(1 / o for o, _ in legs)
+        lo, hi = (sum(known(x[0])[i] / o for o, x in legs) / g for i in (0, 1))
+        return lo, hi
+
+    for ref in d.value:
+        if m := TVS.match(d.value[ref]):
+            for net in {n for n, _, _ in d.pins[ref].values()}:
+                v = known(net)
+                if v and v[1] > 0 and float(m[1]) < 0.9 * v[1]:
+                    yield "VIOLATION", "tvs-standoff", ref, f"{d.value[ref]} stands off {m[1]} V but {short(net)} reaches {v[1]:g} V"
+        if not d.is_a(ref, "C") or len(d.pins[ref]) != 2:
+            continue
+        stat["total"] += 1
+        a, b = [n for n, _, _ in d.pins[ref].values()]
+        va, vb = known(a) or divider(a), known(b) or divider(b)
+        rating = re.search(r"(\d+(?:[.,]\d+)?)\s*V(?:DC)?\b", d.value[ref]) or re.search(r"(?<![\d.])(\d+(?:\.\d+)?)\s*V(?:DC)?\b", bom.get(ref, ""))
+        if not va or not vb:
+            stat["net voltage unknown"] += 1
+            continue
+        if not rating:
+            stat["rating unknown"] += 1
+            continue
+        stat["checked"] += 1
+        stress, limit = max(va[1] - vb[0], vb[1] - va[0]), float(rating[1].replace(",", "."))
+        text = f"{d.value[ref]} {bom.get(ref, '')} {d.footprint[ref]}"
+        tantalum = bool(re.search(r"tant|CP_EIA", text, re.I))
+        if stress > limit:
+            yield "VIOLATION", "cap-voltage", ref, f"{stress:.1f} V across a {limit:g} V part"
+        elif stress > (0.5 if tantalum else 0.8) * limit:
+            yield "REVIEW", "cap-voltage", ref, f"{stress:.1f} V is {100 * stress / limit:.0f}% of the {limit:g} V rating ({'tantalum: keep <= 50%' if tantalum else 'keep <= 80%, and check DC-bias loss'})"
+
+
+def read_bom(path: str) -> dict[str, str]:
+    text = Path(path).read_text(encoding="utf-8-sig")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4000], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    out: dict[str, str] = {}
+    for row in csv.DictReader(text.splitlines(), dialect=dialect):
+        key = next((k for k in row if k and re.fullmatch(r"designators?|refs?|references?", k.strip(), re.I)), None)
+        if not key:
+            raise Uncheckable("BOM has no Designator/Reference column")
+        for r in re.split(r"[,\s]+", row[key] or ""):
+            if r:
+                out[r] = " ".join(v for k, v in row.items() if k and k != key and isinstance(v, str))
+    return out
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("netlist")
+    ap.add_argument("--rails", help="JSON: net-name regex -> [min, max] volts; enables voltage checks")
+    ap.add_argument("--bom", help="CSV with a Designator column; ratings such as '50V' are read from the other columns")
+    ap.add_argument("--mate", nargs="+", action="append", default=[], metavar=("XML", "THIS:OTHER"), help="Mated board netlist and connector pairs")
+    ap.add_argument("--min-coverage", type=float, default=0.0, help="Return 2 if fewer than this %% of capacitors could be checked")
+    args = ap.parse_args()
+    try:
+        d = Netlist(args.netlist)
+        mates = []
+        for m in args.mate:
+            if len(m) < 2 or any(":" not in p for p in m[1:]):
+                raise Uncheckable("--mate needs: other.xml THIS_REF:OTHER_REF [...]")
+            mates.append((Netlist(m[0]), dict(p.split(":", 1) for p in m[1:])))
+        rails = json.loads(Path(args.rails).read_text(encoding="utf-8")) if args.rails else {}
+        if args.rails and (not isinstance(rails, dict) or not rails or any(not isinstance(v, list) or len(v) != 2 for v in rails.values())):
+            raise Uncheckable("rails.json must map a regex to [min, max]")
+        stat: Counter = Counter()
+        found = [*check_supply_pins(d), *check_fets(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
+        if rails:
+            found += check_voltage(d, rails, read_bom(args.bom) if args.bom else {}, stat)
+    except (Uncheckable, OSError, ValueError, re.error, ET.ParseError) as exc:
+        print(f"UNCHECKABLE: {exc}")
+        return 2
+    for level, rule, ref, text in sorted(set(found), key=lambda f: (f[0] != "VIOLATION", f[1], f[2])):
+        print(f"{level} [{rule}] {ref}: {text}")
+    bad = sum(f[0] == "VIOLATION" for f in set(found))
+    pct = 100.0 * stat["checked"] / stat["total"] if stat["total"] else 0.0
+    if rails:
+        gaps = ", ".join(f"{k}: {v}" for k, v in stat.items() if k not in ("total", "checked"))
+        print(f"COVERAGE capacitors: {stat['checked']}/{stat['total']} checked ({pct:.0f}%){' | ' + gaps if gaps else ''}")
+    else:
+        print("COVERAGE capacitors: 0% (no --rails given; voltage limits NOT checked)")
+    print(f"NETLIST RULES (screening, not proof): {len(d.value)} parts | {bad} violations | {len(set(found)) - bad} to review")
+    if bad:
+        return 1
+    if args.min_coverage > pct:
+        print(f"UNCHECKABLE: capacitor coverage {pct:.0f}% is below --min-coverage {args.min_coverage:g}%")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -14,6 +14,7 @@ import json
 import math
 import re
 import sys
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,7 @@ class Pad:
     net: str
     attr: str
     pinfunction: str = ""
+    pintype: str = ""
 
 
 @dataclass
@@ -429,13 +431,13 @@ def _parse_outer_zone(blk: str, nets: dict[int, str], outer: tuple[str, str]) ->
     return ZonePour(layers=z_layers, net=net_name, polygons=polys), has_net, bool(net_name)
 
 
-def load_board(path: Path, load_outer_zones: bool = False) -> Board:
+def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool = False) -> Board:
     text = path.read_text(encoding="utf-8")
     if "(kicad_pcb" not in text[:200]:
         raise ValueError(f"Does not appear to be a KiCad PCB file: {path}")
 
     wanted = {"layers", "net", "footprint", "segment", "arc", "via", "gr_line", "gr_arc", "gr_rect", "gr_poly"}
-    if load_outer_zones:
+    if load_outer_zones or all_zone_layers:
         wanted.add("zone")
     copper_layers: list[str] = []
     nets: dict[int, str] = {}
@@ -452,7 +454,8 @@ def load_board(path: Path, load_outer_zones: bool = False) -> Board:
     outer = ("F.Cu", "B.Cu")
     for tag, blk in iter_top_blocks(text, wanted):
         if tag == "zone":
-            zp, has_n, res_n = _parse_outer_zone(blk, nets, outer)
+            zone_layers = tuple(copper_layers) if all_zone_layers and copper_layers else outer
+            zp, has_n, res_n = _parse_outer_zone(blk, nets, zone_layers)
             if zp is not None:
                 zones.append(zp)
                 if has_n:
@@ -594,6 +597,8 @@ def load_board(path: Path, load_outer_zones: bool = False) -> Board:
             pnet = _child(pn, "net")
             pfunc_n = _child(pn, "pinfunction")
             pfunc = str(pfunc_n[1]) if pfunc_n and len(pfunc_n) >= 2 else ""
+            ptype_n = _child(pn, "pintype")
+            ptype = str(ptype_n[1]) if ptype_n and len(ptype_n) >= 2 else ""
             px = _f(pan[1]) if pan and len(pan) >= 3 else 0.0
             py = _f(pan[2]) if pan and len(pan) >= 3 else 0.0
             pdeg = _f(pan[3]) if pan and len(pan) >= 4 else deg
@@ -609,7 +614,7 @@ def load_board(path: Path, load_outer_zones: bool = False) -> Board:
             wx, wy = _pad_world_xy(fx, fy, deg, px, py)
             fp.pads.append(Pad(
                 ref=ref, num=pnum, wx=wx, wy=wy, sx=sx, sy=sy,
-                angle_deg=pdeg, layers=lset, net=net_name, attr=pattr, pinfunction=pfunc,
+                angle_deg=pdeg, layers=lset, net=net_name, attr=pattr, pinfunction=pfunc, pintype=ptype,
             ))
         footprints[ref] = fp
 
@@ -982,10 +987,11 @@ def cmd_trace_drop(args: argparse.Namespace) -> int:
     if args.oz <= 0 or (args.inner_oz is not None and args.inner_oz <= 0) or args.temp_c < -273.15 or args.via_mohm < 0:
         return _err("oz > 0, inner-oz > 0, temp_c >= -273.15, and via_mohm >= 0 are required.")
     try:
-        board = load_board(pcb_p)
+        board = load_board(pcb_p, all_zone_layers=True)
         raw = json.loads(rules_p.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as exc:
         return _err(str(exc))
+    pour_nets = {z.net for z in board.zones if z.polygons}
     if board.copper_net_nodes > 0 and board.resolved_copper_nets == 0:
         return _err("Copper net nodes exist, but zero net names could be resolved (check KiCad format).")
     rules = raw.get("rules") if isinstance(raw, dict) else raw
@@ -1013,7 +1019,10 @@ def cmd_trace_drop(args: argparse.Namespace) -> int:
             continue
         res = _solve_net_path(board, net, pa, pb, rho, t_outer_mm, t_inner_mm, via_ohm)
         if res is None:
-            print(f"OPEN/MISSING {net} {pa} -> {pb}: no continuous copper path found")
+            if net in pour_nets:
+                print(f"UNCHECKABLE {net} {pa} -> {pb}: no trace-only path; this net has a copper pour, which trace-drop does not model -> use copper_solver.py")
+            else:
+                print(f"OPEN/MISSING {net} {pa} -> {pb}: no continuous copper path found")
             missing += 1
             continue
         r_ohm, min_w, length_mm, n_via, used_inner = res
@@ -1092,6 +1101,245 @@ def cmd_board_mate(args: argparse.Namespace) -> int:
     return 1 if fails else (2 if missing else 0)
 
 
+GROUND_RE = re.compile(r"(?!GND_?(?:FLT|FAULT|SENSE|DET|OK|LOSS))(?:(?:[ADPS]|PWR_|CHASSIS_)?GND(?:A|D|PWR|REF|S)?|VSSA?)(?:$|[_\d])", re.I)
+
+
+def _short(net: str) -> str:
+    return net.rsplit("/", 1)[-1]
+
+
+def _is_ground(net: str) -> bool:
+    return bool(GROUND_RE.match(_short(net)))
+
+
+def _in_poly(pts: list[tuple[float, float]], x: float, y: float) -> bool:
+    inside = False
+    j = len(pts) - 1
+    for i in range(len(pts)):
+        (ax, ay), (bx, by) = pts[i], pts[j]
+        if (ay > y) != (by > y) and x < (bx - ax) * (y - ay) / (by - ay) + ax:
+            inside = not inside
+        j = i
+    return inside
+
+
+def _load_checked(raw_path: str, need_nets: bool = True, **kw: bool) -> Board | str:
+    p = Path(raw_path)
+    if not p.is_file():
+        return f"PCB file not found: {raw_path}"
+    try:
+        board = load_board(p, **kw)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return str(exc)
+    if need_nets and board.copper_net_nodes > 0 and board.resolved_copper_nets == 0:
+        return "Copper net nodes exist, but zero net names could be resolved (check KiCad format)."
+    return board
+
+
+def cmd_assembly_limits(args: argparse.Namespace) -> int:
+    """Board size, handling rail, fiducials, and break-line MLCC distance vs. the chosen assembler's limits."""
+    board = _load_checked(args.board, need_nets=False)
+    if isinstance(board, str):
+        return _err(board)
+    if len(board.edge_points) < 2:
+        return _err("No Edge.Cuts outline found.")
+    x0, x1 = min(p[0] for p in board.edge_points), max(p[0] for p in board.edge_points)
+    y0, y1 = min(p[1] for p in board.edge_points), max(p[1] for p in board.edge_points)
+    w, h = x1 - x0, y1 - y0
+    bad: list[str] = []
+    if args.min_board:
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)", args.min_board)
+        if not m:
+            return _err("--min-board must look like 70x70 (mm).")
+        lo, hi = sorted((float(m[1]), float(m[2])))
+        if min(w, h) < lo or max(w, h) < hi:
+            bad.append(f"BOARD SIZE {w:.1f}x{h:.1f} mm is below the assembler minimum {args.min_board} mm -> panelize or enlarge")
+
+    # Rails normally sit on two opposite edges; report each edge pair separately and pass if either pair is free.
+    fids = [f for f in board.footprints.values() if f.ref.upper().startswith("FID") or "fiducial" in f.lib_id.lower()]
+    pads = [(f.ref, p) for f in board.footprints.values() for p in f.pads if f not in fids and not f.ref.startswith(args.hole_prefix)]
+    near = {"left/right": set(), "top/bottom": set()}
+    for ref, p in pads:
+        a = math.radians(p.angle_deg)
+        hx = (abs(p.sx * math.cos(a)) + abs(p.sy * math.sin(a))) / 2
+        hy = (abs(p.sx * math.sin(a)) + abs(p.sy * math.cos(a))) / 2
+        if min(p.wx - x0, x1 - p.wx) - hx < args.rail_mm:
+            near["left/right"].add(ref)
+        if min(p.wy - y0, y1 - p.wy) - hy < args.rail_mm:
+            near["top/bottom"].add(ref)
+    if all(near.values()):
+        txt = "; ".join(f"{k}: {len(v)} part(s) {', '.join(sorted(v)[:4])}" for k, v in near.items())
+        bad.append(f"RAIL no opposite edge pair is clear by {args.rail_mm:g} mm ({txt}) -> add break-away rails")
+    edge = lambda x, y: min(x - x0, x1 - x, y - y0, y1 - y)
+    if len(fids) < args.min_fiducials:
+        bad.append(f"FIDUCIAL {len(fids)} found, {args.min_fiducials} required (on board or rail)")
+    for f in fids:
+        if edge(f.fx, f.fy) < args.fiducial_edge_mm:
+            bad.append(f"FIDUCIAL {f.ref} is {edge(f.fx, f.fy):.2f} mm from the edge (< {args.fiducial_edge_mm:g} mm)")
+    for ln in bad:
+        print("VIOLATION " + ln)
+    big = sorted(
+        (edge(f.fx, f.fy), f.ref) for f in board.footprints.values()
+        if f.ref.startswith("C") and re.search(r"_(0805|1206|1210|1812|2220)_", f.lib_id) and edge(f.fx, f.fy) < args.mlcc_edge_mm
+    )
+    if big:
+        print(f"REVIEW MLCC within {args.mlcc_edge_mm:g} mm of an edge (cracks if that edge is a break line): " + ", ".join(f"{r} {d:.1f}" for d, r in big[:10]))
+    print(f"ASSEMBLY LIMITS: board {w:.1f}x{h:.1f} mm | {len(fids)} fiducials | violations: {len(bad)}")
+    return 1 if bad else 0
+
+
+def cmd_via_budget(args: argparse.Namespace) -> int:
+    """Count layer changes per signal net; autorouters with a cheap via cost scatter them over critical nets."""
+    board = _load_checked(args.board, all_zone_layers=True)
+    if isinstance(board, str):
+        return _err(board)
+    try:
+        crit = re.compile(args.critical, re.I)
+    except re.error as exc:
+        return _err(f"Bad --critical regex: {exc}")
+    poured = {z.net for z in board.zones}
+    count: dict[str, int] = defaultdict(int)
+    length: dict[str, float] = defaultdict(float)
+    for v in board.vias:
+        count[v.net] += 1
+    for s in board.segments:
+        length[s.net] += math.hypot(s.x2 - s.x1, s.y2 - s.y1)
+    # Poured nets and rails may use many vias on purpose, but a net named critical is never exempt.
+    rail = re.compile(r"\+|V(?:CC|DD|BUS|BAT|IN|OUT|SYS|M)(?:$|[_\d])", re.I)
+    every = [n for n in set(count) | set(length) if n and not _is_ground(n)]
+    critical = [n for n in every if crit.search(_short(n))]
+    nets = [n for n in every if n in critical or (n not in poured and not rail.match(_short(n)))]
+    if not critical:
+        return _err(f"No net matches --critical {args.critical!r}; name the board's safety/fault nets.")
+    bad = 0
+    for n in sorted(nets, key=lambda q: -count[q]):
+        limit = args.max_critical if n in critical else args.max_other
+        if count[n] > limit:
+            bad += 1
+            print(f"VIOLATION {_short(n)}: {count[n]} vias over {length[n]:.0f} mm (> {limit}{', critical net' if n in critical else ''})")
+    print(f"VIA BUDGET: {len(nets)} signal nets ({len(critical)} critical) | violations: {bad}")
+    return 1 if bad else 0
+
+
+def cmd_esd_ground(args: argparse.Namespace) -> int:
+    """Every surge/ESD clamp needs several ground vias close to its ground pad."""
+    board = _load_checked(args.board)
+    if isinstance(board, str):
+        return _err(board)
+    refs = [r.strip() for r in args.refs.split(",") if r.strip()]
+    gv = [v for v in board.vias if _is_ground(v.net)]
+    bad = missing = 0
+    for ref in refs:
+        fp = board.footprints.get(ref)
+        gnd = [p for p in fp.pads if _is_ground(p.net)] if fp else []
+        if not gnd:
+            print(f"MISSING {ref}: " + ("no ground pad" if fp else "not found on board"))
+            missing += 1
+            continue
+        if any(len([x for x in p.layers if x.endswith(".Cu")]) > 1 for p in gnd):
+            continue  # through-hole ground pin already reaches the planes
+        n = sum(any(v.net == p.net and _pt_rot_rect_dist(v.x, v.y, p) <= args.radius_mm for p in gnd) for v in gv)
+        if n < args.min_vias:
+            bad += 1
+            print(f"VIOLATION {ref}: {n} ground via(s) within {args.radius_mm:g} mm of its ground pad (< {args.min_vias})")
+    print(f"ESD GROUND: {len(refs)} clamps | violations: {bad} | uncheckable: {missing} | proximity on the same net only: confirm wide copper from pad to vias")
+    return 1 if bad else (2 if missing else 0)
+
+
+def cmd_decoupling(args: argparse.Namespace) -> int:
+    """List-free: every IC supply pin needs a capacitor to ground on the same net nearby."""
+    board = _load_checked(args.board)
+    if isinstance(board, str):
+        return _err(board)
+    caps = []
+    for fp in board.footprints.values():
+        if re.match(r"C\d", fp.ref) and any(_is_ground(p.net) for p in fp.pads):
+            caps += [p for p in fp.pads if p.net and not _is_ground(p.net)]
+    types: dict[tuple[str, str], str] = {}
+    if args.netlist:
+        try:
+            root = ET.parse(args.netlist).getroot()
+        except (OSError, ET.ParseError) as exc:
+            return _err(f"Netlist: {exc}")
+        types = {(d.get("ref", ""), d.get("pin", "")): d.get("pintype") or "" for d in root.iter("node")}
+    checked = bad = 0
+    for fp in sorted(board.footprints.values(), key=lambda f: f.ref):
+        if not re.match(r"(U|IC)\d", fp.ref):
+            continue
+        pins: dict[str, list[Pad]] = defaultdict(list)
+        for p in fp.pads:
+            if (types.get((fp.ref, p.num)) or p.pintype).startswith("power_in") and p.net and not _is_ground(p.net):
+                pins[p.net].append(p)
+        for net, pads in pins.items():
+            checked += 1
+            mine = [c for c in caps if c.net == net]
+            if not mine:
+                bad += 1
+                print(f"VIOLATION {fp.ref} {_short(net)}: no capacitor to ground on this net")
+                continue
+            far = []
+            for p in pads:  # judge every supply pin: one served pin must not hide the others
+                gap, ref = min((max(0.0, min(_pt_rot_rect_dist(c.wx, c.wy, p) - min(c.sx, c.sy) / 2, _pt_rot_rect_dist(p.wx, p.wy, c) - min(p.sx, p.sy) / 2)), c.ref) for c in mine)
+                if gap > args.max_mm:
+                    far.append((gap, p.num, ref))
+            if far:
+                bad += 1
+                gap, pin, ref = max(far)
+                print(f"VIOLATION {fp.ref} {_short(net)}: {len(far)} of {len(pads)} supply pin(s) too far, worst pin {pin}: nearest is {ref} at {gap:.1f} mm (> {args.max_mm:g} mm)")
+    if not checked:
+        return _err("No IC pad has pin type 'power_in' (pass --netlist netlist.xml, or update the PCB from the schematic).")
+    print(f"DECOUPLING: {checked} supply net(s) at ICs | violations: {bad} | straight-line distance only: check loop and vias by eye")
+    return 1 if bad else 0
+
+
+def cmd_noisy_plane(args: argparse.Namespace) -> int:
+    """Length of fast/sensitive nets routed on the layer next to a switching or raw-battery pour."""
+    board = _load_checked(args.board, all_zone_layers=True)
+    if isinstance(board, str):
+        return _err(board)
+    try:
+        noisy, victim = re.compile(f"(?:{args.noisy})$", re.I), re.compile(args.victims, re.I)
+    except re.error as exc:
+        return _err(f"Bad regex: {exc}")
+    order = board.copper_layers
+    # KiCad may list B.Cu before inner layers; rebuild the physical order.
+    inner = sorted((x for x in order if x.startswith("In")), key=lambda q: int(re.sub(r"\D", "", q)))
+    order = (["F.Cu"] if "F.Cu" in order else []) + inner + (["B.Cu"] if "B.Cu" in order else [])
+    pours = []
+    for z in board.zones:
+        if z.net and noisy.match(_short(z.net)):
+            for lyr, pts in z.polygons:
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                pours.append((order.index(lyr), min(xs), max(xs), min(ys), max(ys), pts, _short(z.net)))
+    if not pours:
+        return _err(f"No filled pour matches --noisy {args.noisy!r} (refill zones, or fix the net name).")
+    hit: dict[str, float] = defaultdict(float)
+    where: dict[str, set[str]] = defaultdict(set)
+    seen = 0
+    for s in board.segments:
+        if not s.net or not victim.search(_short(s.net)) or s.layer not in order:
+            continue
+        seen += 1
+        k = order.index(s.layer)
+        ln = math.hypot(s.x2 - s.x1, s.y2 - s.y1)
+        n = max(1, math.ceil(ln / 0.5))
+        for i in range(n):
+            t = (i + 0.5) / n
+            x, y = s.x1 + (s.x2 - s.x1) * t, s.y1 + (s.y2 - s.y1) * t
+            for lk, ax, bx, ay, by, pts, name in pours:
+                if abs(lk - k) == 1 and ax <= x <= bx and ay <= y <= by and _in_poly(pts, x, y):
+                    hit[s.net] += ln / n
+                    where[s.net].add(name)
+                    break
+    if not seen:
+        return _err(f"No routed net matches --victims {args.victims!r}.")
+    bad = [n for n in sorted(hit, key=lambda q: -hit[q]) if hit[n] > args.max_mm]
+    for n in bad:
+        print(f"VIOLATION {_short(n)}: {hit[n]:.0f} mm next to {', '.join(sorted(where[n]))} pour on the adjacent layer (> {args.max_mm:g} mm)")
+    print(f"NOISY PLANE: {seen} victim segments | violations: {len(bad)}")
+    return 1 if bad else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -1123,6 +1371,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_r.add_argument("--temp-c", type=float, default=60.0, help="Copper temperature (default 60 C)")
     p_r.add_argument("--via-mohm", type=float, default=1.1, help="Single-via resistance (default 1.1 mOhm)")
     p_r.set_defaults(func=cmd_trace_drop)
+
+    p_a = sub.add_parser("assembly-limits", help="Board size, rails, fiducials, and edge MLCCs vs. your assembler's published limits.")
+    p_a.add_argument("board", help=".kicad_pcb")
+    p_a.add_argument("--min-board", default="", help="Assembler minimum board/panel size, e.g. 70x70 (mm); omitted = not checked")
+    p_a.add_argument("--rail-mm", type=float, default=5.0, help="Component-free handling rail (default 5.0 mm)")
+    p_a.add_argument("--min-fiducials", type=int, default=3, help="Required fiducials (default 3)")
+    p_a.add_argument("--fiducial-edge-mm", type=float, default=3.35, help="Fiducial center to edge (default 3.35 mm)")
+    p_a.add_argument("--mlcc-edge-mm", type=float, default=5.0, help="Report 0805+ MLCCs closer than this to an edge")
+    p_a.add_argument("--hole-prefix", default="H", help="Mounting hole ref prefix to ignore (default H)")
+    p_a.set_defaults(func=cmd_assembly_limits)
+
+    p_b = sub.add_parser("via-budget", help="Vias per signal net, with a tighter budget for safety/fault nets.")
+    p_b.add_argument("board", help=".kicad_pcb")
+    p_b.add_argument("--critical", required=True, help="Regex for safety, fault, and enable nets, e.g. 'ESTOP|FAULT|_EN$'")
+    p_b.add_argument("--max-critical", type=int, default=8, help="Via limit on critical nets (default 8)")
+    p_b.add_argument("--max-other", type=int, default=14, help="Via limit on other signal nets (default 14)")
+    p_b.set_defaults(func=cmd_via_budget)
+
+    p_g = sub.add_parser("esd-ground", help="Ground vias next to each TVS/ESD clamp.")
+    p_g.add_argument("board", help=".kicad_pcb")
+    p_g.add_argument("--refs", required=True, help="Clamp references, e.g. D1,D2,U7")
+    p_g.add_argument("--radius-mm", type=float, default=1.2, help="Via center to ground-pad edge (default 1.2 mm)")
+    p_g.add_argument("--min-vias", type=int, default=2, help="Required ground vias (default 2)")
+    p_g.set_defaults(func=cmd_esd_ground)
+
+    p_c = sub.add_parser("decoupling", help="Nearest ground-referenced capacitor to every IC supply pin (no rule list needed).")
+    p_c.add_argument("board", help=".kicad_pcb")
+    p_c.add_argument("--netlist", help="KiCad XML netlist, used for pin types when the PCB lacks them")
+    p_c.add_argument("--max-mm", type=float, default=5.0, help="Pad-to-pad limit (default 5 mm screening; aim for <= 2 mm)")
+    p_c.set_defaults(func=cmd_decoupling)
+
+    p_n = sub.add_parser("noisy-plane", help="Fast nets routed next to a switching or raw-battery pour.")
+    p_n.add_argument("board", help=".kicad_pcb")
+    p_n.add_argument("--noisy", required=True, help="Regex for noisy pour nets, e.g. 'VBUS|SW\\d*'")
+    p_n.add_argument("--victims", required=True, help="Regex for fast/sensitive nets, e.g. 'SCK|CS|ADC'")
+    p_n.add_argument("--max-mm", type=float, default=10.0, help="Allowed length (default 10 mm)")
+    p_n.set_defaults(func=cmd_noisy_plane)
 
     p_k = sub.add_parser("board-mate", help="Verify connector pin alignment between main and daughterboard.")
     p_k.add_argument("main", help="Main .kicad_pcb")

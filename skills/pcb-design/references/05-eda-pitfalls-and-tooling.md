@@ -27,6 +27,9 @@ Lessons distilled from real production repositories and automated EDA runs:
 - **KiCad 11 IPC API transition:** *(Version-dependent roadmap note; verify against your installed release notes.)* Ecosystem MCP servers are transitioning away from SWIG `pcbnew` toward the official **IPC API + `kicad-cli`** stack. Prefer IPC API + `kicad-cli` for new automation.
 - **MCP audit caveats:** *(Verify against your installed version.)* Some MCP decoupling audits check connectivity only (`pcb_distance_checked: false`), returning `INCOMPLETE` when distance proof is missing; some release-evidence helpers treat missing fields as zero — always verify schematic-to-PCB parity independently.
 
+- **List-free rules are screening, not a gate:** `scripts/netlist_rules.py` produced no false violation on three real boards (679 parts), but caught only **2 of 22** faults that an independent reviewer chose blind. It sees names and topology (reversed parts, swapped buses, odd-one-out channels); it cannot see wrong *values* such as a 10× smaller inductor, an undersized fuse, or a bad RC. Those need `intent.json`, `pcb_calc.py`, the datasheet, and an independent reviewer reading the raw netlist.
+- **Part-name lists go stale:** an ESD, package, or bus-name regex silently misses the next vendor's part. Prefer pin types and topology; print what was *not* recognized.
+
 ### 1B. Hardware-as-Code Principles
 - **Single source of truth & determinism:** Generate schematic, intent assertions, BOM, and placement from one authoritative definition; sort pad lists deterministically before passing them to routers so schematic reordering never perturbs routing.
 - **Single-command parallel verification:** Run independent checks concurrently (`& ... wait`) targeting 15–60 s turnaround; optimize slow tools with caching or compiled helpers instead of reducing test coverage.
@@ -37,12 +40,16 @@ Lessons distilled from real production repositories and automated EDA runs:
 
 ## 2. Bundled Scripts & Open-Source Ecosystem
 
-- **Self-contained portable scripts bundled in `scripts/` (9 tools, Python 3.10+ stdlib only, zero mandatory third-party deps):**
+- **Self-contained portable scripts bundled in `scripts/` (13 tools, Python 3.10+ stdlib only, zero mandatory third-party deps):**
   - `scripts/gate_state.py` — 11-phase gate state machine, evidence integrity, and SHA-256 release manifests.
   - `scripts/pcb_calc.py` — 15 deterministic physics, EMC, safety, PDN, SI, and lifetime calculators.
   - `scripts/intent_check.py` — Schematic intent assertions vs. KiCad XML netlist (structured list or flat pin map).
   - `scripts/drc_audit.py` — KiCad DRC/ERC critical-warning summarizer, `gerber-match`, and 1:1 `bom-cpl-match`.
-  - `scripts/pcb_audit.py` — Zero-`pcbnew` streaming `.kicad_pcb` auditor: `proximity`, `mounting-holes`, `density`, `trace-drop`, and `board-mate`.
+  - `scripts/pcb_audit.py` — Zero-`pcbnew` streaming `.kicad_pcb` auditor: `proximity`, `decoupling`, `mounting-holes`, `density`, `trace-drop`, `board-mate`, `assembly-limits`, `via-budget`, `esd-ground`, and `noisy-plane`.
+  - `scripts/gerber_audit.py` — Released Gerber X2 + Excellon audit: unmasked vias in soldered pads with hole/solder volume ratio.
+  - `scripts/netlist_rules.py` — *Experimental* list-free schematic screening with printed coverage.
+  - `scripts/copper_solver.py` — *Experimental* DC solution of pours, tracks, and vias: drop, worst via share, local current density, grid error band.
+  - `scripts/run_checks.py` — Runs a JSON list of these checks in parallel and writes one verdict, JSON, and SARIF (`assets/checks-schema.md`).
   - `scripts/assembly_prep.py` — JLCPCB `cpl-fix` (top/bottom rotation & centroid offset, inch trap guard, orientation audit CSV) and `lcsc-check` (unofficial web-catalog JSON endpoint or `--mock-json`).
   - `scripts/datasheet_lookup.py` — Offline canonical OCM datasheet/errata/PCN URL builder & extensible regional search-query generator (`urls` and `bom-plan` with `--country` / `--extra-site`).
   - `scripts/validate_skill.py` — Agent Skills package integrity, symlink, link-parser, and Python syntax validator.
