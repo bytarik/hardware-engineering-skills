@@ -3,6 +3,7 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python: 3.10+ stdlib](https://img.shields.io/badge/python-3.10%2B%20stdlib--only-green.svg)
 ![Spec: Agent Skills](https://img.shields.io/badge/spec-agentskills.io-orange.svg)
+[![CI](https://github.com/bytarik/hardware-engineering-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/bytarik/hardware-engineering-skills/actions/workflows/ci.yml)
 
 Deterministic, standards-grounded **Agent Skills** for end-to-end electronic hardware design, verification, manufacturing release, and commercial product engineering. Compatible with the [Agent Skills specification](https://agentskills.io) across **Claude Code**, **OpenAI Codex**, **Gemini / Antigravity**, and any compatible CLI/IDE agent harness.
 
@@ -23,7 +24,14 @@ Every included Python script runs on **Python 3.10+ standard library only** (zer
 npx skills add bytarik/hardware-engineering-skills
 ```
 
-### Option 2: Clone & Symlink Manually
+### Option 2: Claude Code Plugin Marketplace
+
+```bash
+/plugin marketplace add bytarik/hardware-engineering-skills
+/plugin install hardware-engineering-skills@hardware-engineering-skills
+```
+
+### Option 3: Clone & Symlink Manually
 
 ```bash
 git clone https://github.com/bytarik/hardware-engineering-skills.git ~/hardware-engineering-skills

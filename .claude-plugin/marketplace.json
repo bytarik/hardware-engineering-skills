@@ -1,0 +1,26 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "hardware-engineering-skills",
+  "owner": {
+    "name": "bytarik"
+  },
+  "metadata": {
+    "description": "Deterministic, standards-grounded Agent Skills for end-to-end PCB/PCBA design, verification, manufacturing release, and commercial electronic hardware product engineering.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "hardware-engineering-skills",
+      "source": "./",
+      "description": "Deterministic 11-phase PCB/PCBA engineering and 6-gate commercial hardware product lifecycle skills with 14 stdlib-only Python calculators, auditors, and verification tools.",
+      "version": "1.0.0",
+      "author": {
+        "name": "bytarik"
+      },
+      "skills": [
+        "./skills/pcb-design",
+        "./skills/hardware-product-engineering"
+      ]
+    }
+  ]
+}

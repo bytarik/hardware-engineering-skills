@@ -1,0 +1,23 @@
+{
+  "name": "hardware-engineering-skills",
+  "version": "1.0.0",
+  "description": "Deterministic 11-phase PCB/PCBA engineering and 6-gate commercial hardware product lifecycle skills with 14 stdlib-only Python calculators, auditors, and verification tools.",
+  "author": {
+    "name": "bytarik",
+    "url": "https://github.com/bytarik"
+  },
+  "repository": "https://github.com/bytarik/hardware-engineering-skills",
+  "license": "MIT",
+  "keywords": [
+    "agent-skills",
+    "pcb-design",
+    "kicad",
+    "electronics",
+    "hardware-engineering",
+    "dfm",
+    "emc",
+    "bom",
+    "unit-economics",
+    "embedded-firmware"
+  ]
+}
