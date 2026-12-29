@@ -8,6 +8,7 @@
   },
   "repository": "https://github.com/bytarik/hardware-engineering-skills",
   "license": "MIT",
+  "icon": "./.claude-plugin/icon.png",
   "keywords": [
     "agent-skills",
     "pcb-design",
