@@ -6,6 +6,7 @@
 {
   "board": "board.kicad_pcb",
   "checks": [
+    { "name": "blocks", "run": ["block_check.py", "check", "design/blocks.json", "design/gates/netlist.xml", "--board", "board.kicad_pcb", "--write-copper", "design/copper.json"] },
     { "name": "intent", "run": ["intent_check.py", "design/intent.json", "design/gates/netlist.xml"] },
     { "name": "netlist-screening", "run": ["netlist_rules.py", "design/gates/netlist.xml", "--rails", "design/rails.json", "--bom", "release/bom.csv", "--min-coverage", "60"] },
     { "name": "decoupling", "run": ["pcb_audit.py", "decoupling", "board.kicad_pcb", "--netlist", "design/gates/netlist.xml"] },

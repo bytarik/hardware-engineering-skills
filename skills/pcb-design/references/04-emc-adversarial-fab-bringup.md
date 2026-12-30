@@ -44,6 +44,7 @@ The designer cannot approve their own work; the assumption that created a defect
   - Sequence: start with a **full-system view** (goals, schematic, code, measurements, pass/fail criteria — catches cross-layer mismatches), then **narrow quantitative questions** (formula, result, limit, verdict). Embed source files programmatically instead of paraphrasing.
   - Close every objection with math, `ngspice`, or primary datasheet citations; either side may withdraw a claim.
   - **A second model inherits your mistakes:** it will build a confident, well-calculated case on a wrong input. A reviewer once ranked "CAN port has no ESD protection" as the most dangerous finding because our own rule did not recognize two protector part numbers. Hand over raw netlist lines, not conclusions; label tool findings as unverified; re-check the premise before the reasoning.
+  - **Ask for evidence, not opinions:** accept an objection only with the line or part it concerns and a calculation; reviewers also quote textbook numbers from memory. Give raw data and the difference to the previous revision, not your verdict, and review code and physics in separate rounds.
   - **State the context exactly:** an inverted signal polarity or a wrong rail maximum in the brief produces a page of false defects.
 - **C. Tool Blindness & Mutation Testing:**
   - **Known faults measure plumbing; blind faults measure detection.** Let a reviewer who has not seen the rules pick faults on a board that did not shape them, run once, and publish that raw score. Results after adding rules for those same faults no longer count as blind.
@@ -52,6 +53,15 @@ The designer cannot approve their own work; the assumption that created a defect
   - **Inject an intentional defect into every green custom check or test** and prove it fails. When adding a regression test, prove the pre-fix code fails it.
   - **Verify raw fabrication outputs, not 3D renders:** Holes exist only in drill files; pads exist only in copper Gerbers.
   - **Visually inspect plots part-by-part:** Distant TVS diodes and traces crossing antenna keepouts are often caught immediately by eye.
+- **D. Verify Calculations from Several Sides:** Repeating the same formula in a second tool proves nothing. Pick checks that can disagree.
+  - **Section first, then the whole:** check every block alone, then solve the board as one circuit. Conservation is the cheapest independent check: power in must equal loads plus losses, and a gap means a block is missing, looped, or counted twice.
+  - **Test an estimate on data it was not tuned with:** a regulator loss formula looked plausible but was half the measured loss at `72 V` input. After adding the missing `V²` term from one datasheet curve, a second regulator's curve still showed it up to 20% low, so it now carries a stated margin.
+  - **Simulate until it is settled:** output ripple read during start-up ringing came out five times too high. Check that two later time windows give the same number.
+  - **Use a faulty and a corrected revision as a test pair:** a useful check finds the known faults in the first and is quiet on the second. A finding that disappears on a finer grid was noise.
+  - **Look for silent passes:** a zero limit, a reversed range, an empty list, a skipped group, or a result that is computed but never printed must end as `UNCHECKABLE`, not as clean.
+  - **Remove each guard once:** if no test fails, the test does not protect it (`run_tests.py --mutate`).
+  - **A new check starts as experimental.** Its first version usually carries several real errors while its own tests are green, because rule, test, and expected value come from the same mind. It becomes a gate only after an adversarial review ("find an input that wrongly passes") and a blind round on faults someone else picked. Track one number: the share of blind faults caught on the first run.
+  - **Stop at uncertainty:** the common cause behind most false results is filling a gap with something plausible to reach green. Missing input ends the calculation, an unverified number is labelled as an estimate, and a claim never says more than its evidence.
 
 ---
 

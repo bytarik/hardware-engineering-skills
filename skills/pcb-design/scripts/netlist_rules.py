@@ -98,6 +98,15 @@ def check_supply_pins(d: Netlist):
                 yield "VIOLATION", "supply-pin", ref, f"pin {pin} ({fn}) is on net {short(net)}"
 
 
+def check_single_pins(d: Netlist):
+    """A drawn net that reaches only one pin: the part it was meant for is missing or the wire ends early."""
+    for net, nodes in d.net.items():
+        if len({(r, p) for r, p, *_ in nodes}) == 1 and not net.lower().startswith("unconnected") and not nodes[0][3].endswith("no_connect"):
+            ref, pin, fn, typ = nodes[0]
+            if d.is_a(ref, "U"):
+                yield ("VIOLATION" if typ.startswith(("input", "passive", "power_in")) else "REVIEW"), "single-pin", ref, f"pin {pin} ({fn}) is the only pin on net {short(net)}: a part is missing, or mark the pin as unconnected"
+
+
 def check_fets(d: Netlist):
     connectors = {r for r in d.value if d.is_a(r, "J") or d.is_a(r, "P")}
     for ref in d.value:
@@ -353,6 +362,8 @@ def main() -> int:
     args = ap.parse_args()
     try:
         d = Netlist(args.netlist)
+        if not any(re.match(r"(U|IC|Q|D|J|C)\d", r) for r in d.value):
+            raise Uncheckable("no IC, transistor, diode, connector, or capacitor in the netlist; no rule applies")
         mates = []
         for m in args.mate:
             if len(m) < 2 or any(":" not in p for p in m[1:]):
@@ -362,7 +373,7 @@ def main() -> int:
         if args.rails and (not isinstance(rails, dict) or not rails or any(not isinstance(v, list) or len(v) != 2 for v in rails.values())):
             raise Uncheckable("rails.json must map a regex to [min, max]")
         stat: Counter = Counter()
-        found = [*check_supply_pins(d), *check_fets(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
+        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
         if rails:
             found += check_voltage(d, rails, read_bom(args.bom) if args.bom else {}, stat)
     except (Uncheckable, OSError, ValueError, re.error, ET.ParseError) as exc:

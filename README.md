@@ -95,6 +95,7 @@ Risk-based routing keeps simple tasks fast (**Mode A**: `<= 2 layers, <= 30 V DC
 | `gerber_audit.py` | Finds unmasked vias inside soldered pads in the released Gerber X2 + Excellon package and rates them by hole/solder volume |
 | `netlist_rules.py` | *Experimental* list-free schematic screening (reversed parts, swapped buses, USB-C CC, voltage limits) with printed coverage. Blind score so far: 2 of 22 faults, so it never replaces `intent_check.py` |
 | `copper_solver.py` | *Experimental* DC solver for pours, tracks, and vias: voltage drop, worst via share, and local current density with a grid error band |
+| `block_check.py` | Block workbook: datasheet limits, current tree, regulator/switch/bridge/filter/clamp calculations, and copper paths found from the netlist; reports whatever nobody calculated |
 | `run_checks.py` | Runs a JSON list of checks in parallel and writes one verdict plus JSON and SARIF reports |
 | `assembly_prep.py` | JLCPCB `cpl-fix` (rotation/centroid offset, orientation audit CSV, inch-scale trap rejection) and `lcsc-check` (live API or `--mock-json`) |
 | `datasheet_lookup.py` | Offline canonical OCM datasheet/errata/PCN URL builder & 4-region distributor/search-query generator (`urls` and `bom-plan`) |

@@ -37,7 +37,7 @@ Do not run all 11 phases on every task; select the mode based on objective risk 
 
 1. **Never route on default DRC rules:** Lock a fab-named stackup and design rule file (`.kicad_dru` / EasyEDA / Altium) before drawing a single trace.
 2. **`ERC/DRC = 0` is not proof of success:** Do not pass a gate without netlist intent assertions (`must_connect` / `must_not_connect` / `must_be_open`), proximity, current, thermal, and physics checks.
-3. **Never calculate in your head:** Use `scripts/pcb_calc.py` or `ngspice` for vias, traces, Kelvin error, corner tolerances, crystals, snubbers, creepage, buck converters, filters, skew, PDN, thermals, and Ott EMC.
+3. **Never calculate in your head:** Use `scripts/pcb_calc.py` or `ngspice` for vias, traces, Kelvin error, corner tolerances, crystals, snubbers, creepage, buck converters, filters, skew, PDN, thermals, and Ott EMC. Boards with a regulator, power switch, or motor stage keep one block workbook (`design/blocks.json`, `scripts/block_check.py`): a part, block, or current path that nobody calculated is reported, not assumed fine.
 4. **No evidence means `INCOMPLETE`:** Never assign `PASS` with fabricated pinouts, LCSC codes, or empty files (`gate_state.py` enforces evidence files and reviewers).
 5. **Test the measurement tool too:** Inject an intentional fault into every green custom check or test to prove it catches failures. Faults you already know when writing a rule only prove the rule runs; score a check on faults someone else picked, and report its **coverage** next to every "0 violations". Rely on raw Gerber/drill/ODB++/IPC-D-356A rather than 3D renders.
 6. **Changes mark downstream gates `BLOCKED`:** Never order boards without running `gate_state.py invalidate` and refreshing `release-manifest.json` SHA-256 hashes.
@@ -60,11 +60,23 @@ At the start of Mode B and C sessions:
 
 Load only the references needed for the active phase. Copy [gate-report-template.md](assets/gate-report-template.md) to `design/gates/phase-NN.md` for each gate.
 
+**Engineering order inside Phases 1–6** (each step uses the result of the one before; go back when a number changes):
+1. **Parts:** read the datasheet limits of every power and protection part, with the source table.
+2. **Blocks:** split the schematic into input protection, regulators, switches, motor stages, clamps, and loads. Every active part belongs to one block.
+3. **Inside each block:** check pin wiring, feedback, and support parts against the datasheet's reference circuit (`intent_check.py`, `netlist_rules.py`).
+4. **Currents:** add the loads from the bottom up, continuous and peak. Input current is worst at the lowest input voltage. In a buck, ripple, saturation, switching loss, and minimum on-time are worst at the highest; in a boost, buck-boost, or flyback, inductor and switch current are worst at the lowest. Work both corners.
+5. **Calculate each block:** ripple and peak current → current-limit and saturation margin → loss and `T_J` → resonance and stability → noise → clamping and short-circuit energy → single faults. Loss feeds back into input current, so repeat until the numbers settle.
+6. **Calculate the whole:** solve all blocks together at the lowest and highest input; power in must equal loads plus losses, and every rail must stay in range.
+7. **Verify before layout from another side:** confirm the results that decide the design by a method that shares no formula with the first (simulation, datasheet curve, bench).
+8. **Copper:** give every current path and its ground return the width, vias, and area it needs, then judge the routed board against the same numbers.
+
+`scripts/block_check.py` demands the limits of step 1, runs steps 2, 4, and 6 and the closed-form part of step 5, and rejects tracks and vias that are certainly too small for step 8. Only buck and linear regulators are calculated. Pours go to `copper_solver.py`; ground return, other converter types, step 3, and step 7 stay with you.
+
 | Phase | Gate ID | Objective | Read for This Phase | Required Evidence & Tools |
 |---|---|---|---|---|
 | **0** | `phase0_requirements` | Requirements, safety/regulatory (IEC 62368-1 / 61800-5-1, export control), power sequencing, net table | [02-architecture-parts-schematic-simulation.md](references/02-architecture-parts-schematic-simulation.md), [electrical-net-table.md](assets/electrical-net-table.md) | Filled net table, V/I/altitude/CTI/EMC market, export-control snapshot |
 | **1** | `phase1_parts` | Part selection, stock (`>= 3x`), EOL/NRND, EAS@I, reverse-polarity/precharge/I²t/BMS, errata, 4-region cost & AVL | [02-architecture-parts-schematic-simulation.md](references/02-architecture-parts-schematic-simulation.md), [08-global-sourcing-datasheets-and-research.md](references/08-global-sourcing-datasheets-and-research.md) | `datasheet_lookup.py`, distributor quotes (`assembly_prep.py lcsc-check` when assembling at JLCPCB/LCSC) |
-| **2** | `phase2_schematic_sim` | Left-to-right schematic, `EN->PGOOD->nRESET`, regulator stability, `intent.json`, `ngspice` + single-fault + USB surge | [02-architecture-parts-schematic-simulation.md](references/02-architecture-parts-schematic-simulation.md), [06-advanced-tricks-and-failure-analysis.md](references/06-advanced-tricks-and-failure-analysis.md), [netlist-intent-schema.md](assets/netlist-intent-schema.md) | `intent_check.py` (rc=0), `netlist_rules.py` (screening only), `pcb_calc.py divider/crystal/buck/filter`, `ngspice` log |
+| **2** | `phase2_schematic_sim` | Left-to-right schematic, `EN->PGOOD->nRESET`, regulator stability, `intent.json`, `ngspice` + single-fault + USB surge | [02-architecture-parts-schematic-simulation.md](references/02-architecture-parts-schematic-simulation.md), [06-advanced-tricks-and-failure-analysis.md](references/06-advanced-tricks-and-failure-analysis.md), [netlist-intent-schema.md](assets/netlist-intent-schema.md) | `block_check.py`, `intent_check.py` (rc=0), `netlist_rules.py` (screening only), `pcb_calc.py divider/crystal/buck/filter`, `ngspice` log |
 | **3** | `phase3_stackup_rules` | Fab-named stackup (`7628`/`2116`/`3313`), inner/outer Cu, BGA/HDI/IPC-4761 Type VII, IPC-6012 Class 2/3, rule lock | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md), [07-motherboard-npi-manufacturing-ci.md](references/07-motherboard-npi-manufacturing-ci.md) | Stackup + locked rule file (`.kicad_dru`/EasyEDA/Altium), sentinel rule test |
 | **4** | `phase4_placement_mech` | Placement (80% of quality), proximity (`<= 2 mm`), density, screw/washer (M4: `>= 5 mm`), lugs, antenna keepout, MLCC flex, vibration | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [electrical-net-table.md](assets/electrical-net-table.md), [proximity-resistance-schema.md](assets/proximity-resistance-schema.md) | `pcb_audit.py proximity/decoupling/mounting-holes/density/board-mate/assembly-limits`, lug/vib check, 2D plot |
 | **5** | `phase5_power_thermal` | Solid GND, solid/relief, thermal vias, **PDN `Z_target` / Remote Sense**, islands/necks, `T_J/R_theta`, NTC placement | [03-stackup-placement-power-routing.md](references/03-stackup-placement-power-routing.md), [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md), [07-motherboard-npi-manufacturing-ci.md](references/07-motherboard-npi-manufacturing-ci.md) | `pcb_calc.py via/trace/therm/pdn`, `pcb_audit.py trace-drop` (tracks) or `copper_solver.py` (pours), island/neck/thermal audit |
@@ -77,7 +89,7 @@ Load only the references needed for the active phase. Copy [gate-report-template
 ## 5. Reference & Asset Map
 
 - **References (`references/`):** `01` physics/myth filter | `02` architecture/parts/schematic/sim | `03` stackup/placement/power/routing | `04` EMC/adversarial/fab/bring-up | `05` EDA pitfalls, tooling & cross-EDA map | `06` advanced tricks & failure analysis | `07` motherboard NPI/HDI/QA/CI-CD | `08` 4-region sourcing, canonical datasheets, search ladder & post-mortems.
-- **Templates (`assets/`):** `electrical-net-table.md`, `gate-report-template.md`, `netlist-intent-schema.md`, `proximity-resistance-schema.md`, `checks-schema.md`, `bench-bringup-checklist.md`.
+- **Templates (`assets/`):** `electrical-net-table.md`, `gate-report-template.md`, `netlist-intent-schema.md`, `proximity-resistance-schema.md`, `checks-schema.md`, `blocks-schema.md`, `bench-bringup-checklist.md`.
 
 ## 6. Quick Commands (`<S>` = directory containing this `SKILL.md`)
 
@@ -108,6 +120,10 @@ python3 -B <S>/scripts/pcb_calc.py buck --vin 24 --vout 5 --iout 3 --fsw-khz 500
 python3 -B <S>/scripts/pcb_calc.py filter --mode lc --l-uh 4.7 --c-uf 22 --r-ohm 0.05 --vin 24 --pin-w 15
 python3 -B <S>/scripts/pcb_calc.py skew --dk-eff 3.8 --skew-ps 25
 python3 -B <S>/scripts/pcb_calc.py pdn --vdd 1.0 --ripple-pct 3.0 --i-trans 15 --f-max-mhz 100
+
+# Block workbook: part limits -> blocks -> current tree -> calculations -> copper paths (schema: assets/blocks-schema.md)
+python3 -B <S>/scripts/block_check.py draft design/gates/netlist.xml --out design/blocks.json  # then fill every null from the datasheet
+python3 -B <S>/scripts/block_check.py check design/blocks.json design/gates/netlist.xml --board board.kicad_pcb --write-copper design/copper.json
 
 # Schematic intent vs exported KiCad XML netlist (0 clean, 1 violation, 2 uncheckable)
 python3 -B <S>/scripts/intent_check.py design/intent.json design/gates/netlist.xml
@@ -141,6 +157,7 @@ python3 -B <S>/scripts/datasheet_lookup.py bom-plan release/bom.csv --top 25 --c
 
 # After modifying this skill: regression tests + package validation
 python3 -B <S>/scripts/run_tests.py
+python3 -B <S>/scripts/run_tests.py --mutate block_check.py --limit 40  # breaks the script on purpose; every survivor is a line no test protects
 ```
 
 ## 7. Invalidation Summary (Suffix-Closed)

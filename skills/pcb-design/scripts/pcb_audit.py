@@ -866,6 +866,8 @@ def cmd_density(args: argparse.Namespace) -> int:
         print(f"  DENSE CELL ({x0 + i*g:.1f}, {y0 + j*g:.1f}): {pct:.0f}% ({part_cnt[j][i]} parts)")
 
     fail = bool(outside or board.bad_arcs or (args.strict and hot_cells))
+    if not fail and not any(fp.pads for fp in board.footprints.values()):
+        return _err("No footprint with pads on the board; only the outline was checked.")
     return 1 if fail else 0
 
 
@@ -1228,6 +1230,8 @@ def cmd_esd_ground(args: argparse.Namespace) -> int:
     if isinstance(board, str):
         return _err(board)
     refs = [r.strip() for r in args.refs.split(",") if r.strip()]
+    if not refs:
+        return _err("--refs is empty; name the board's clamps.")
     gv = [v for v in board.vias if _is_ground(v.net)]
     bad = missing = 0
     for ref in refs:

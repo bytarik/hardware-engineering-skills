@@ -572,6 +572,9 @@ def cmd_verify_evidence(args: argparse.Namespace) -> int:
         for line in bad:
             print(f"  - {line}", file=sys.stderr)
         return 1
+    if not checked:
+        print("UNCHECKABLE: no evidence file is recorded yet; nothing was verified.")
+        return 2
     print(f"EVIDENCE CLEAN: {checked} file(s) verified.")
     return 0
 
