@@ -10,6 +10,8 @@
     { "name": "netlist-screening", "run": ["netlist_rules.py", "design/gates/netlist.xml", "--rails", "design/rails.json", "--bom", "release/bom.csv", "--min-coverage", "60"] },
     { "name": "decoupling", "run": ["pcb_audit.py", "decoupling", "board.kicad_pcb", "--netlist", "design/gates/netlist.xml"] },
     { "name": "assembly", "run": ["pcb_audit.py", "assembly-limits", "board.kicad_pcb", "--min-board", "70x70"] },
+    { "name": "return-path", "run": ["pcb_audit.py", "return-path", "board.kicad_pcb", "--nets", "CLK|SCK|USB|PWM"] },
+    { "name": "re-route", "run": ["pcb_audit.py", "layout-diff", "design/accepted.kicad_pcb", "board.kicad_pcb", "--nets", "SW|GATE|SENSE"] },
     { "name": "open-vias", "run": ["gerber_audit.py", "open-vias", "release/gerbers.zip"] },
     { "name": "copper", "run": ["copper_solver.py", "board.kicad_pcb", "design/copper.json", "--outer-oz", "1", "--inner-oz", "0.5"], "allow_uncheckable": true }
   ]

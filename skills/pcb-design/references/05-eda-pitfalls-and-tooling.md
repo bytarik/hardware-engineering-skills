@@ -20,6 +20,8 @@ Lessons distilled from real production repositories and automated EDA runs:
 - **`pcbnew` `ZONE()` and `FootprintLoad`:** Default `ZONE()` clearance (0.5 mm) can fragment pours. `FootprintLoad` can hang on `kimathLogOverflow` dialogs in some libraries; parse `.kicad_mod` as plain text in automation.
 - **Library polarity mismatches:** Verify KiCad `BAV99` (pin 1 labeled `"K"` vs. vendor anode) and `XT60`/`XT30` (pad 1 may be `"−"`).
 - **Freerouting / autorouters:** Some autorouters ignore copper zones and plow foreign traces through power pours. Tools that write their minimum achieved clearance back into project rules can grade their own homework — keep approved rule files locked separately.
+- **"Floating copper" counts:** Testing whether a via *center* lies inside a pour island reports false islands, because many islands touch a via or through-hole pad only at its edge (one audit listed 27 islands; all 27 were connected). Test shape contact, and let the EDA tool's own connectivity decide before stitching or deleting copper.
+- **Checkers see different faults:** On a small set of seeded faults, a copper solver caught thinned power paths and lost current vias that schematic-aware tools missed, while those tools caught swapped I2C lines and missing capacitors. Run both kinds; neither result proves the other unnecessary.
 - **Tool-blindness ("read-the-wrong-thing") examples:**
   - Cached 3D models showing nonexistent 8.477 mm TH leads on an SMD-converted footprint while the drill file had zero holes.
   - Bounding-box calculators reporting 20 discrete gold square pads (**21.93 mm²**) as 61.0 mm².
@@ -45,7 +47,7 @@ Lessons distilled from real production repositories and automated EDA runs:
   - `scripts/pcb_calc.py` — 15 deterministic physics, EMC, safety, PDN, SI, and lifetime calculators.
   - `scripts/intent_check.py` — Schematic intent assertions vs. KiCad XML netlist (structured list or flat pin map).
   - `scripts/drc_audit.py` — KiCad DRC/ERC critical-warning summarizer, `gerber-match`, and 1:1 `bom-cpl-match`.
-  - `scripts/pcb_audit.py` — Zero-`pcbnew` streaming `.kicad_pcb` auditor: `proximity`, `decoupling`, `mounting-holes`, `density`, `trace-drop`, `board-mate`, `assembly-limits`, `via-budget`, `esd-ground`, and `noisy-plane`.
+  - `scripts/pcb_audit.py` — Zero-`pcbnew` streaming `.kicad_pcb` auditor: `proximity`, `decoupling`, `mounting-holes`, `density`, `trace-drop`, `board-mate`, `assembly-limits`, `via-budget`, `esd-ground`, `noisy-plane`, `return-path`, and `layout-diff`.
   - `scripts/gerber_audit.py` — Released Gerber X2 + Excellon audit: unmasked vias in soldered pads with hole/solder volume ratio.
   - `scripts/netlist_rules.py` — *Experimental* list-free schematic screening with printed coverage.
   - `scripts/copper_solver.py` — *Experimental* DC solution of pours, tracks, and vias: drop, worst via share, local current density, grid error band.

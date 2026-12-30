@@ -854,7 +854,41 @@ def test_field_checks(d: Path) -> list[tuple[str, bool]]:
         res = j["runs"][0]["results"]
         return c == 1 and "1 PASS | 1 FAIL | 1 UNCHECKABLE" in o and any(r["level"] == "error" and "BOARD SIZE" in r["message"]["text"] for r in res)
 
+    # Plane split by a 2 mm slot at x = 39-41; the bridge starts `down` mm below the track, so the detour is 2 x down.
+    split = lambda name, down, layer="F.Cu", tail="": pcb(name, seg("/SCK", layer) + _zone("GND", "In1.Cu", _rect(0, 0, 39, 80), _rect(41, 0, 80, 80), _rect(39, 20 + down, 41, 80)) + tail)
+    ends2 = _fp("U1", 10, 20, _pad("1", "SW")) + _fp("L1", 50, 20, _pad("1", "SW"))
+    tr = lambda x1, x2, w, y=20, net="SW": f'  (segment (start {x1} {y}) (end {x2} {y}) (width {w}) (layer "F.Cu") (net "{net}"))\n'
+    wide = pcb("ld_old", ends2 + tr(10, 50, 0.5))
+    thin = pcb("ld_thin", ends2 + tr(10, 29, 0.5) + tr(29, 31, 0.18) + tr(31, 50, 0.5))
+    spur = pcb("ld_spur", ends2 + tr(10, 50, 0.5) + tr(30, 31, 0.18))
+    open_ = pcb("ld_open", ends2 + tr(10, 29, 0.5) + tr(31, 50, 0.5))
+    longer = pcb("ld_long", ends2 + tr(10, 50, 0.5) + "".join(_via("SW", 20 + i, 20) for i in range(3)))
+    small_pad = lambda t: t.replace('(size 1 1)', '(size 0.25 1)')
+    fine_old, fine_new = pcb("ld_fo", small_pad(ends2) + tr(10, 50, 0.3)), pcb("ld_fn", small_pad(ends2) + tr(10, 12, 0.18) + tr(12, 50, 0.3))
+    pour = _zone("SW", "B.Cu", _rect(0, 0, 5, 5))
     return [
+        ("return-path: 8 mm down and back = 16 mm detour, gate only for named nets",
+         chk(au, 1, "crosses a 2.", "return-path", split("rp8", 8), "--nets", "SCK") and chk(au, 1, "detours 16 mm", "return-path", split("rp8", 8), "--nets", "SCK") and chk(au, 0, "REVIEW SCK F.Cu", "return-path", split("rp8", 8))),
+        ("return-path: 2 mm detour passes, but not with a 2 mm limit", chk(au, 0, "violations: 0", "return-path", split("rp1", 1), "--nets", "SCK") and chk(au, 1, "violations: 1", "return-path", split("rp1", 1), "--nets", "SCK", "--max-extra-mm", "1.5")),
+        ("return-path: track two layers from the plane is not a pass", chk(au, 2, "without a ground plane", "return-path", split("rpb", 8, "B.Cu", seg("/SCK2", "F.Cu").replace("20)", "70)")), "--nets", "SCK")),
+        ("return-path: a pour full of tracks is not a plane", chk(au, 2, "No solid ground plane", "return-path", pcb("rpn", seg("/SCK", "F.Cu") + _zone("GND", "F.Cu", _rect(0, 0, 80, 80))))),
+        ("layout-diff: identical layouts are clean", chk(au, 0, "violations: 0 | to review: 0", "layout-diff", wide, wide, "--nets", "SW")),
+        ("layout-diff: new 0.18 mm neck in a 0.5 mm path", chk(au, 1, "narrowest copper L1.1 to U1.1 went 0.50 -> 0.18", "layout-diff", wide, thin, "--nets", "SW") and chk(au, 0, "REVIEW SW: narrowest", "layout-diff", wide, thin)),
+        ("layout-diff: thin side spur is not a neck", chk(au, 0, "violations: 0 | to review: 0", "layout-diff", wide, spur, "--nets", "SW")),
+        ("layout-diff: taper into a 0.25 mm pad is only listed", chk(au, 0, "fine-pitch pad", "layout-diff", fine_old, fine_new, "--nets", "SW")),
+        ("return-path: slanted 0.14 mm slit is not jumped diagonally",
+         chk(au, 1, "detours > 20 mm", "return-path", pcb("rpd", seg("/SCK", "F.Cu") + _zone("GND", "In1.Cu", [(0, 0), (50.1, 0), (0, 50.1)], [(50.3, 0), (80, 0), (80, 80), (0, 80), (0, 50.3)])), "--nets", "SCK")),
+        ("return-path: branched track is judged by its worst crossing",
+         chk(au, 1, "detours > 20 mm", "return-path", pcb("rpt", "".join(f'  (segment (start {a} {b}) (end {c} {e}) (width 0.2) (layer "F.Cu") (net "/SCK"))\n' for a, b, c, e in ((35, 30, 39.5, 30), (39.5, 30, 39.5, 50), (39.5, 50, 35, 50), (39.5, 40, 45, 40))) + _zone("GND", "In1.Cu", _rect(0, 0, 39, 80), _rect(41, 0, 80, 80))), "--nets", "SCK")),
+        ("return-path: thin L-shaped board still has its plane",
+         chk(au, 0, "planes In1.Cu", "return-path", pcb("rpl", seg("/SCK", "F.Cu").replace("20)", "5)") + _zone("GND", "In1.Cu", _rect(0, 0, 80, 8), _rect(0, 8, 8, 80))), "--nets", "SCK")),
+        ("layout-diff: leaving direct pad-to-pad contact is a note, not a neck",
+         chk(au, 0, "direct pad/via contact -> 0.50", "layout-diff", pcb("ld_t0", _fp("U1", 20, 20, _pad("1", "SW", w=2, h=2)) + _fp("C1", 20.5, 20, _pad("1", "SW", w=2, h=2))), pcb("ld_t1", _fp("U1", 20, 20, _pad("1", "SW", w=2, h=2)) + _fp("C1", 24, 20, _pad("1", "SW", w=2, h=2)) + tr(20, 24, 0.5)), "--nets", "SW")),
+        ("layout-diff: a long thin track is not a taper", chk(au, 1, "38.0 mm of track that thin", "layout-diff", fine_old, pcb("ld_flong", small_pad(ends2) + tr(10, 48, 0.18) + tr(48, 50, 0.3)), "--nets", "SW")),
+        ("layout-diff: tracks that cross without a common end are joined", chk(au, 0, "violations: 0", "layout-diff", wide, pcb("ld_x", ends2 + tr(10, 30, 0.5) + tr(30, 50, 0.5, 21) + '  (segment (start 28 18.6) (end 32 22.6) (width 0.5) (layer "F.Cu") (net "SW"))\n' + '  (segment (start 49 19) (end 49 23) (width 0.5) (layer "F.Cu") (net "SW"))\n' + tr(48, 50, 0.5)), "--nets", "SW")),
+        ("return-path: a limit above 20 mm is honoured", chk(au, 0, "violations: 0", "return-path", split("rp12", 12), "--nets", "SCK", "--max-extra-mm", "25") and chk(au, 1, "violations: 1", "return-path", split("rp12", 12), "--nets", "SCK", "--max-extra-mm", "23")),
+        ("layout-diff: opened track fails when named; extra vias are listed", chk(au, 1, "joined by tracks before", "layout-diff", wide, open_, "--nets", "SW") and chk(au, 0, "REVIEW SW: L1.1 and U1.1 were joined", "layout-diff", wide, open_) and chk(au, 0, "vias 0 -> 3", "layout-diff", wide, longer)),
+        ("layout-diff: a poured named net is not a pass", chk(au, 2, "poured or renamed", "layout-diff", wide, pcb("ld_pour", ends2 + tr(10, 50, 0.5) + pour), "--nets", "SW") and chk(au, 0, "thinnest track went 0.50 -> 0.18", "layout-diff", wide, pcb("ld_pthin", ends2 + tr(10, 50, 0.18) + pour))),
         ("assembly: compliant board passes", chk(au, 0, "violations: 0", "assembly-limits", asm_ok, "--min-board", "70x70")),
         ("assembly: undersized board and missing fiducials", chk(au, 1, "BOARD SIZE 60.0x68.0", "assembly-limits", small, "--min-board", "70x70")),
         ("assembly: size not judged without --min-board", not chk(au, 1, "BOARD SIZE", "assembly-limits", small)),

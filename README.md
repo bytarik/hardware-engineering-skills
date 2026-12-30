@@ -91,7 +91,7 @@ Risk-based routing keeps simple tasks fast (**Mode A**: `<= 2 layers, <= 30 V DC
 | `pcb_calc.py` | 15 deterministic calculators: `via`, `trace`, `kelvin`, `emc`, `divider`, `crystal`, `stub`, `snubber`, `reliability`, `creepage`, `therm`, `buck`, `filter`, `skew`, `pdn` |
 | `intent_check.py` | Verifies KiCad XML netlists against `must_connect` / `must_not_connect` / `must_be_open` intent assertions or flat pin maps |
 | `drc_audit.py` | Summarizes KiCad DRC/ERC JSON (never trusting raw exit code 5), runs PCB-vs-Gerber line-by-line matching (`gerber-match`), and checks 1:1 `bom-cpl-match` |
-| `pcb_audit.py` | Zero-`pcbnew` streaming `.kicad_pcb` auditor: `proximity`, `mounting-holes`, `density` (including inverted inner-corner arcs), `trace-drop` (Dijkstra), `board-mate`, `decoupling`, `assembly-limits`, `via-budget`, `esd-ground`, and `noisy-plane` |
+| `pcb_audit.py` | Zero-`pcbnew` streaming `.kicad_pcb` auditor: `proximity`, `mounting-holes`, `density` (including inverted inner-corner arcs), `trace-drop` (Dijkstra), `board-mate`, `decoupling`, `assembly-limits`, `via-budget`, `esd-ground`, `noisy-plane`, `return-path`, and `layout-diff` (what a re-route silently changed) |
 | `gerber_audit.py` | Finds unmasked vias inside soldered pads in the released Gerber X2 + Excellon package and rates them by hole/solder volume |
 | `netlist_rules.py` | *Experimental* list-free schematic screening (reversed parts, swapped buses, USB-C CC, voltage limits) with printed coverage. Blind score so far: 2 of 22 faults, so it never replaces `intent_check.py` |
 | `copper_solver.py` | *Experimental* DC solver for pours, tracks, and vias: voltage drop, worst via share, and local current density with a grid error band |

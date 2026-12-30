@@ -3,7 +3,8 @@
 
 Uses Python 3.10+ standard library only. Streams past large (zone ...) blocks so
 13 MB+ boards scan in around one second.
-Subcommands: proximity, mounting-holes, density, trace-drop, board-mate.
+Subcommands: proximity, mounting-holes, density, trace-drop, board-mate, assembly-limits, via-budget, esd-ground,
+decoupling, noisy-plane, return-path, layout-diff.
 Exit codes: 0 clean | 1 violation | 2 uncheckable (missing pin, corrupt file, disconnected net).
 """
 from __future__ import annotations
@@ -1301,10 +1302,7 @@ def cmd_noisy_plane(args: argparse.Namespace) -> int:
         noisy, victim = re.compile(f"(?:{args.noisy})$", re.I), re.compile(args.victims, re.I)
     except re.error as exc:
         return _err(f"Bad regex: {exc}")
-    order = board.copper_layers
-    # KiCad may list B.Cu before inner layers; rebuild the physical order.
-    inner = sorted((x for x in order if x.startswith("In")), key=lambda q: int(re.sub(r"\D", "", q)))
-    order = (["F.Cu"] if "F.Cu" in order else []) + inner + (["B.Cu"] if "B.Cu" in order else [])
+    order = _stack_order(board)
     pours = []
     for z in board.zones:
         if z.net and noisy.match(_short(z.net)):
@@ -1337,6 +1335,342 @@ def cmd_noisy_plane(args: argparse.Namespace) -> int:
     for n in bad:
         print(f"VIOLATION {_short(n)}: {hit[n]:.0f} mm next to {', '.join(sorted(where[n]))} pour on the adjacent layer (> {args.max_mm:g} mm)")
     print(f"NOISY PLANE: {seen} victim segments | violations: {len(bad)}")
+    return 1 if bad else 0
+
+
+def _stack_order(board: Board) -> list[str]:
+    """Physical copper order; KiCad may list B.Cu before the inner layers."""
+    inner = sorted((x for x in board.copper_layers if x.startswith("In")), key=lambda q: int(re.sub(r"\D", "", q)))
+    return ["F.Cu"] + inner + ["B.Cu"]
+
+
+def _raster(polys: list[list[tuple[float, float]]], x0: float, y0: float, nx: int, ny: int, g: float) -> list[bytearray]:
+    """Scanline-fill polygons into rows of 0/1 cells."""
+    rows = [bytearray(nx) for _ in range(ny)]
+    for pts in polys:
+        cross: dict[int, list[float]] = defaultdict(list)
+        for i in range(len(pts)):
+            (ax, ay), (bx, by) = pts[i], pts[i - 1]
+            if ay == by:
+                continue
+            if ay > by:
+                ax, ay, bx, by = bx, by, ax, ay
+            slope = (bx - ax) / (by - ay)
+            for j in range(max(0, math.ceil((ay - y0) / g - 0.5)), min(ny - 1, math.ceil((by - y0) / g - 0.5) - 1) + 1):
+                cross[j].append(ax + (y0 + (j + 0.5) * g - ay) * slope)
+        for j, xs in cross.items():
+            xs.sort()
+            for a, b in zip(xs[::2], xs[1::2]):
+                i0, i1 = max(0, math.ceil((a - x0) / g - 0.5)), min(nx - 1, math.ceil((b - x0) / g - 0.5) - 1)
+                if i1 >= i0:
+                    rows[j][i0:i1 + 1] = b"\1" * (i1 - i0 + 1)
+    return rows
+
+
+NEAR8 = [(i, j, math.hypot(i, j)) for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j]
+
+
+def _plane_detour(plane: list[bytearray], a: tuple[int, int], b: tuple[int, int], limit: float) -> float:
+    """Shortest path in cells from a to b inside the plane (A*); inf when longer than limit."""
+    ny, nx = len(plane), len(plane[0])
+    best = {a: 0.0}
+    heap = [(math.dist(a, b), 0.0, a)]
+    while heap:
+        _, c, s = heapq.heappop(heap)
+        if s == b:
+            return c
+        if c > best[s]:
+            continue
+        for i, j, w in NEAR8:
+            t = (s[0] + i, s[1] + j)
+            if 0 <= t[0] < nx and 0 <= t[1] < ny and plane[t[1]][t[0]]:
+                if i and j and not plane[s[1]][t[0]] and not plane[t[1]][s[0]]:
+                    continue  # both side cells are empty: this diagonal step would jump over a slanted slit
+                z = c + w
+                if z < best.get(t, math.inf) and z + math.dist(t, b) <= limit:
+                    best[t] = z
+                    heapq.heappush(heap, (z + math.dist(t, b), z, t))
+    return math.inf
+
+
+def _ground_polys(board: Board) -> dict[str, list[list[tuple[float, float]]]]:
+    polys: dict[str, list[list[tuple[float, float]]]] = defaultdict(list)
+    for z in board.zones:
+        if _is_ground(z.net):
+            for lyr, pts in z.polygons:
+                polys[lyr].append(pts)
+    return polys
+
+
+def _touching_groups(cells: set[tuple[int, int]]) -> Iterator[set[tuple[int, int]]]:
+    """Split a cell set into 8-connected groups (consumes the set)."""
+    while cells:
+        stack = [cells.pop()]
+        group = set(stack)
+        while stack:
+            a = stack.pop()
+            for i, j, _ in NEAR8:
+                t = (a[0] + i, a[1] + j)
+                if t in cells:
+                    cells.discard(t)
+                    group.add(t)
+                    stack.append(t)
+        yield group
+
+
+def _plane_gaps(
+    tracks: dict[tuple[str, str], list[Segment]],
+    refs: dict[tuple[str, str], list[str]],
+    polys: dict[str, list[list[tuple[float, float]]]],
+    box: tuple[float, float, float, float],
+    g: float,
+    max_extra: float,
+) -> dict[tuple[str, str], list[tuple[float, float, float, float, str]]]:
+    """Per (net, layer): crossings whose way around the plane gap is too long, as (extra, gap, x, y, plane)."""
+    x0, y0, x1, y1 = box
+    nx, ny = int((x1 - x0) / g) + 1, int((y1 - y0) / g) + 1
+    grid = {lyr: _raster(polys[lyr], x0, y0, nx, ny, g) for lyr in {r for v in refs.values() for r in v}}
+    reach = max(20.0, 2 * max_extra) / g  # search radius for the way around a gap
+    out = {}
+    for key, layers in refs.items():
+        path = set()
+        for s in tracks[key]:
+            n = max(1, math.ceil(math.hypot(s.x2 - s.x1, s.y2 - s.y1) / (g / 2)))
+            for i in range(n + 1):
+                path.add((math.floor((s.x1 + (s.x2 - s.x1) * i / n - x0) / g), math.floor((s.y1 + (s.y2 - s.y1) * i / n - y0) / g)))
+        options = []
+        for ref in layers:
+            plane = grid[ref]
+            void = {c for c in path if not (0 <= c[0] < nx and 0 <= c[1] < ny and plane[c[1]][c[0]])}
+            solid = path - void
+            hits = []
+            for hole in _touching_groups(void):
+                rim = {(a[0] + i, a[1] + j) for a in hole for i, j, _ in NEAR8} & solid
+                sides = list(_touching_groups(rim))  # each group is one place where the track enters or leaves the gap
+                worst = None  # a branched track may cross to several sides; judge the worst crossing
+                for m, one in enumerate(sides):
+                    for two in sides[:m]:
+                        gap, a, b = min((math.dist(p, q), p, q) for p in one for q in two)
+                        way = _plane_detour(plane, a, b, gap + reach)
+                        if worst is None or way - gap > worst[0] - worst[1]:
+                            worst = (way, gap, a)
+                if worst and (worst[0] - worst[1]) * g > max_extra:  # None: the track ends inside the gap (its own via or pad)
+                    way, gap, a = worst
+                    hits.append(((way - gap) * g, gap * g, a[0] * g + x0, a[1] * g + y0, ref))
+            options.append(hits)
+        out[key] = min(options, key=len)
+    return out
+
+
+def cmd_return_path(args: argparse.Namespace) -> int:
+    """Signals that cross a gap in the adjacent ground plane and force the return current around it."""
+    board = _load_checked(args.board, all_zone_layers=True)
+    if isinstance(board, str):
+        return _err(board)
+    if len(board.edge_points) < 2:
+        return _err("No Edge.Cuts outline found.")
+    if args.grid_mm <= 0:
+        return _err("--grid-mm must be positive.")
+    try:
+        want = re.compile(args.nets or ".", re.I)
+    except re.error as exc:
+        return _err(f"Bad --nets regex: {exc}")
+    tag = "VIOLATION" if args.nets else "REVIEW"  # a slow button net may cross a gap; only nets named by the designer are a gate
+    xs, ys = [p[0] for p in board.edge_points], [p[1] for p in board.edge_points]
+    box = (min(xs), min(ys), max(xs), max(ys))
+    order, polys = _stack_order(board), _ground_polys(board)
+    routed: dict[str, float] = defaultdict(float)
+    for s in board.segments:
+        if not _is_ground(s.net):
+            routed[s.layer] += math.hypot(s.x2 - s.x1, s.y2 - s.y1)
+    if args.planes:
+        planes = [x.strip() for x in args.planes.split(",") if x.strip()]
+        if any(p not in polys for p in planes):
+            return _err(f"--planes: no filled ground pour on {', '.join(p for p in planes if p not in polys)} (refill zones?).")
+    else:  # a real plane is mostly copper and carries almost no signal routing; a leftover pour between tracks is not one
+        g = 0.5  # coverage needs no fine grid
+        nx, ny = int((box[2] - box[0]) / g) + 1, int((box[3] - box[1]) / g) + 1
+        every = [0] * ny  # cells poured on any layer: board area that also fits L-shaped outlines
+        for lyr in order:
+            rows = _raster([pts for z in board.zones for q, pts in z.polygons if q == lyr], box[0], box[1], nx, ny, g)
+            every = [a | int.from_bytes(row, "big") for a, row in zip(every, rows)]
+        need = max(0.5 * sum(a.bit_count() for a in every), 0.1 * nx * ny)
+        total = sum(routed.values()) or 1.0
+        planes = [p for p in order if p in polys and routed[p] <= 0.02 * total and sum(map(sum, _raster(polys[p], box[0], box[1], nx, ny, g))) >= need]
+    if not planes:
+        return _err("No solid ground plane found (>= 50% ground copper, almost no tracks). Name one with --planes, or review return paths by eye.")
+
+    poured = {z.net for z in board.zones}
+    tracks: dict[tuple[str, str], list[Segment]] = defaultdict(list)
+    for s in board.segments:
+        if s.net and s.net not in poured and not _is_ground(s.net) and s.layer in order and want.search(_short(s.net)):
+            tracks[s.net, s.layer].append(s)
+    if not tracks:
+        return _err(f"No routed signal net matches --nets {args.nets or '.'!r}.")
+    refs, skipped = {}, defaultdict(int)
+    for net, lyr in tracks:
+        k = order.index(lyr)
+        near = [order[q] for q in (k - 1, k + 1) if 0 <= q < len(order) and order[q] in planes]
+        if near:
+            refs[net, lyr] = near
+        else:
+            skipped[lyr] += 1
+    first = _plane_gaps(tracks, refs, polys, box, args.grid_mm, args.max_extra_mm)
+    # A coarse cell can cut a thin but real copper bridge, so every finding must repeat on a grid twice as fine.
+    again = _plane_gaps(tracks, {k: refs[k] for k, v in first.items() if v}, polys, box, args.grid_mm / 2, args.max_extra_mm)
+    found = sorted(((*hit, _short(net), lyr) for (net, lyr), hits in again.items() for hit in hits), reverse=True)
+    far = max(20.0, 2 * args.max_extra_mm)
+    for extra, gap, x, y, ref, name, lyr in found:
+        print(f"{tag} {name} {lyr}: crosses a {gap:.1f} mm gap in {ref} near ({x:.1f}, {y:.1f}); return current detours {f'> {far:.0f}' if extra == math.inf else f'{extra:.0f}'} mm")
+    for lyr, n in sorted(skipped.items()):
+        print(f"REVIEW {n} net(s) on {lyr} were NOT checked: no solid ground plane next to that layer")
+    if not refs:
+        return _err("No selected net runs next to a solid ground plane.")
+    print(f"RETURN PATH: planes {', '.join(planes)} | {len(refs)} net-layer routes checked, {sum(skipped.values())} not | {'violations' if args.nets else 'to review'}: {len(found)} | vias that change planes are not checked")
+    if found and args.nets:
+        return 1
+    if skipped and args.nets:
+        return _err("Some of the named nets run on a layer without a ground plane next to it; review their return path by eye.")
+    return 0
+
+
+def _cross(s: Segment, t: Segment) -> bool:
+    """True when two track centerlines cross."""
+    def side(ax: float, ay: float, bx: float, by: float, x: float, y: float) -> float:
+        return (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+    return (side(s.x1, s.y1, s.x2, s.y2, t.x1, t.y1) * side(s.x1, s.y1, s.x2, s.y2, t.x2, t.y2) < 0
+            and side(t.x1, t.y1, t.x2, t.y2, s.x1, s.y1) * side(t.x1, t.y1, t.x2, t.y2, s.x2, s.y2) < 0)
+
+
+def _net_necks(board: Board, net: str, segs: list[Segment], vias: list[Via], pads: list[Pad]) -> dict[tuple[str, str], float]:
+    """Widest track width that still connects each pair of pads (maximum-bottleneck path); pads and vias count as wide."""
+    parent: dict[Any, Any] = {}
+
+    def find(a: Any) -> Any:
+        while parent.setdefault(a, a) != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    names: dict[Any, set[str]] = defaultdict(set)
+    for i, p in enumerate(pads):
+        names[find(("p", i))].add(f"{p.ref}.{p.num}")
+    for i in range(len(vias)):
+        find(("v", i))
+    necks: dict[tuple[str, str], float] = {}
+
+    def join(a: Any, b: Any, width: float) -> None:
+        a, b = find(a), find(b)
+        if a == b:
+            return
+        for x in names[a]:
+            for y in names[b]:
+                if x != y:
+                    key = (x, y) if x < y else (y, x)
+                    necks[key] = max(necks.get(key, 0.0), width)
+        parent[b] = a
+        names[a] |= names.pop(b, set())
+
+    for i, p in enumerate(pads):
+        for j, q in enumerate(pads[:i]):
+            if p.layers & q.layers and (_pt_rot_rect_dist(p.wx, p.wy, q) <= 0 or _pt_rot_rect_dist(q.wx, q.wy, p) <= 0):
+                join(("p", j), ("p", i), 99.0)
+        for j, v in enumerate(vias):
+            if _pt_rot_rect_dist(v.x, v.y, p) <= v.size / 2 and p.layers & set(_via_layer_set(v, board.copper_layers)):
+                join(("p", i), ("v", j), 99.0)
+    done: list[tuple[int, Segment]] = []
+    for i, s in sorted(enumerate(segs), key=lambda q: -q[1].width):
+        me = ("s", i)
+        find(me)
+        for j, t in done:
+            if s.layer != t.layer:
+                continue
+            # joined when centerlines cross or one ends inside the other track, not when the edges merely touch
+            if _cross(s, t) or min(_pt_seg_dist(s.x1, s.y1, t.x1, t.y1, t.x2, t.y2)[0], _pt_seg_dist(s.x2, s.y2, t.x1, t.y1, t.x2, t.y2)[0]) <= t.width / 2 or min(
+                _pt_seg_dist(t.x1, t.y1, s.x1, s.y1, s.x2, s.y2)[0], _pt_seg_dist(t.x2, t.y2, s.x1, s.y1, s.x2, s.y2)[0]) <= s.width / 2:
+                join(("s", j), me, s.width)
+        for j, v in enumerate(vias):
+            if s.layer in _via_layer_set(v, board.copper_layers) and _pt_seg_dist(v.x, v.y, s.x1, s.y1, s.x2, s.y2)[0] <= v.size / 2:
+                join(("v", j), me, s.width)
+        n = max(1, math.ceil(math.hypot(s.x2 - s.x1, s.y2 - s.y1) / 0.1))
+        for j, p in enumerate(pads):
+            if s.layer in p.layers and _pt_seg_dist(p.wx, p.wy, s.x1, s.y1, s.x2, s.y2)[0] <= math.hypot(p.sx, p.sy) / 2:
+                if any(_pt_rot_rect_dist(s.x1 + (s.x2 - s.x1) * m / n, s.y1 + (s.y2 - s.y1) * m / n, p) <= 0.025 for m in range(n + 1)):
+                    join(("p", j), me, s.width)
+        done.append((i, s))
+    return necks
+
+
+def cmd_layout_diff(args: argparse.Namespace) -> int:
+    """What a re-route silently changed on nets that exist in both layouts: narrower necks, longer tracks, extra vias."""
+    try:
+        want = re.compile(args.nets or ".", re.I)
+    except re.error as exc:
+        return _err(f"Bad --nets regex: {exc}")
+    sides = []
+    for raw in (args.old, args.new):
+        board = _load_checked(raw, all_zone_layers=True)
+        if isinstance(board, str):
+            return _err(f"{raw}: {board}")
+        segs: dict[str, list[Segment]] = defaultdict(list)
+        vias: dict[str, list[Via]] = defaultdict(list)
+        pads: dict[str, list[Pad]] = defaultdict(list)
+        for s in board.segments:
+            segs[s.net].append(s)
+        for v in board.vias:
+            vias[v.net].append(v)
+        for fp in board.footprints.values():
+            for p in fp.pads:
+                if p.net and not _is_ground(p.net) and not p.net.startswith("unconnected-") and want.search(_short(p.net)):
+                    pads[p.net].append(p)
+        sides.append((board, segs, vias, pads, {z.net for z in board.zones}))
+    old, new = sides
+    common = sorted(n for n in old[3] if n in new[3] and (old[1][n] or new[1][n] or n in old[4] or n in new[4]))
+    if not common:
+        return _err("No routed net with the same name in both boards.")
+    gone = sorted(_short(n) for n in old[3] if n not in new[3])
+    if gone:
+        print(f"REVIEW {len(gone)} net(s) no longer exist under the same name: {', '.join(gone[:5])}")
+    bad = notes = poured = 0
+    for net in common:
+        name = _short(net)
+        if net in old[4] or net in new[4]:
+            poured += 1
+            ta, tb = (min((q.width for q in side[1][net]), default=0.0) for side in (old, new))
+            if ta and tb and tb < ta * (1 - args.neck_pct / 100):
+                notes += 1
+                print(f"REVIEW {name}: thinnest track went {ta:.2f} -> {tb:.2f} mm (poured net; re-run copper_solver.py)")
+        else:
+            a, b = (_net_necks(q[0], net, q[1][net], q[2][net], q[3][net]) for q in (old, new))
+            size = {f"{p.ref}.{p.num}": min(p.sx, p.sy) for p in new[3][net]}
+            drop = {k: b[k] / a[k] for k in a if k in b and b[k] < a[k] * (1 - args.neck_pct / 100)}
+            if drop:
+                # a short taper into a fine-pitch pad is normal practice, so it never fails the check
+                thin = sum(math.hypot(q.x2 - q.x1, q.y2 - q.y1) for q in new[1][net] if q.width <= max(b[k] for k in drop) + 1e-9)
+                real = {k: v for k, v in drop.items() if a[k] < 99 and (thin > 5.0 or b[k] < 0.6 * min(size.get(q, 9.0) for q in k))}
+                was = lambda k: f"{a[k]:.2f}" if a[k] < 99 else "direct pad/via contact"  # no old track width to compare with
+                pool = real or drop
+                low = min(pool.values())
+                pairs = sorted((k for k in pool if pool[k] <= low + 1e-9), key=lambda k: (-sum(q[0] in "LQUJ" for q in k), k))
+                gate = bool(real) and bool(args.nets)
+                bad += gate
+                notes += not gate
+                more = f" and {len(pairs) - 1} more pad pair(s)" if len(pairs) > 1 else ""
+                print(f"{'VIOLATION' if gate else 'REVIEW'} {name}: narrowest copper {pairs[0][0]} to {pairs[0][1]}{more} went {was(pairs[0])} -> {b[pairs[0]]:.2f} mm, {thin:.1f} mm of track that thin" + ("" if real or a[pairs[0]] >= 99 else " (may be a taper into a fine-pitch pad)"))
+            lost = [k for k in a if k not in b and all(q in size for q in k)]
+            if lost:
+                bad += bool(args.nets)
+                notes += not args.nets
+                print(f"{'VIOLATION' if args.nets else 'REVIEW'} {name}: {lost[0][0]} and {lost[0][1]} were joined by tracks before and are not now")
+        la, lb = (sum(math.hypot(s.x2 - s.x1, s.y2 - s.y1) for s in q[1][net]) for q in (old, new))
+        va, vb = len(old[2][net]), len(new[2][net])
+        grew = lb > la * (1 + args.length_pct / 100) and lb - la > 5.0
+        if grew or vb >= va + 3:
+            notes += 1
+            print(f"REVIEW {name}: track {la:.0f} -> {lb:.0f} mm, vias {va} -> {vb}")
+    print(f"LAYOUT DIFF: {len(common)} common nets | violations: {bad} | to review: {notes} | {poured} poured net(s): re-run copper_solver.py with the same rules")
+    if not bad and args.nets and (gone or poured):
+        return _err("Some of the named nets are poured or renamed, so their neck was not compared.")
     return 1 if bad else 0
 
 
@@ -1408,6 +1742,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_n.add_argument("--victims", required=True, help="Regex for fast/sensitive nets, e.g. 'SCK|CS|ADC'")
     p_n.add_argument("--max-mm", type=float, default=10.0, help="Allowed length (default 10 mm)")
     p_n.set_defaults(func=cmd_noisy_plane)
+
+    p_t = sub.add_parser("return-path", help="Signals crossing a gap in the adjacent ground plane.")
+    p_t.add_argument("board", help=".kicad_pcb with filled zones")
+    p_t.add_argument("--nets", default="", help="Regex of fast/critical nets that must pass; without it every net is only listed for review")
+    p_t.add_argument("--planes", default="", help="Plane layers, e.g. In1.Cu (default: found automatically)")
+    p_t.add_argument("--max-extra-mm", type=float, default=6.0, help="Allowed extra return path (default 6 mm; use 2-3 for fast edges)")
+    p_t.add_argument("--grid-mm", type=float, default=0.2, help="Raster size (default 0.2 mm)")
+    p_t.set_defaults(func=cmd_return_path)
+
+    p_f = sub.add_parser("layout-diff", help="Before/after a re-route: narrower necks, longer tracks, extra vias per net.")
+    p_f.add_argument("old", help="Last accepted .kicad_pcb")
+    p_f.add_argument("new", help="Re-routed .kicad_pcb")
+    p_f.add_argument("--nets", default="", help="Regex of nets whose neck must not shrink; without it changes are only listed for review")
+    p_f.add_argument("--neck-pct", type=float, default=20.0, help="Allowed neck shrink in percent (default 20)")
+    p_f.add_argument("--length-pct", type=float, default=20.0, help="Track growth worth a review note (default 20)")
+    p_f.set_defaults(func=cmd_layout_diff)
 
     p_k = sub.add_parser("board-mate", help="Verify connector pin alignment between main and daughterboard.")
     p_k.add_argument("main", help="Main .kicad_pcb")
