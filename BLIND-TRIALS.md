@@ -5,7 +5,7 @@ How well does `board_graph.py` find design faults that its author did not choose
 ## Method
 
 - **Boards:** two real designs. *Vehicle*: 18-56 V battery, two 25 A motor bridges, three regulators, CAN, brake chopper, several hundred parts. *Sensor*: USB 5 V, one buck regulator, radio module, radar, infrared transmitter. They are private, so parts are described here instead of named.
-- **Pickers:** two different AI models, each in a fresh session. They got a parts, net, and track list and the request to pick ten realistic design faults per board. They were not told that a tool exists or what it looks at.
+- **Pickers:** two different AI models (A and B, see the table), each in a fresh session. They got a parts, net, and track list and the request to pick ten realistic design faults per board. They were not told that a tool exists or what it looks at.
 - **Order:** the code was frozen (SHA-256) and the scoring rule written before any fault was seen. Each fault was applied alone and the run compared with the untouched board.
 - **Found** means a new `VIOLATION` on the right part for the right physical reason. A `REVIEW` line or a `MISSING` does not count.
 - **Scoring** was checked line by line by the second model; its corrections lowered round 1 from 20 to 19 and round 3 from 15 to 14 (right alarm, wrong reason).
@@ -18,15 +18,25 @@ How well does `board_graph.py` find design faults that its author did not choose
 | 1 | A and B | 19 (49 %) | 0 | 5 | 15 | 39 |
 | 2 | A and B | 26 (68 %) | 1 | 4 | 7 | 38 |
 | 3 | B | 14 (74 %) | 0 | 1 | 4 | 19 |
+| 4, **another board** | B | 8 (40 %) | 1 | 0 | 11 | 20 |
+| 5, same board as 4 | B | 17 (85 %) | 1 | 0 | 2 | 20 |
+
+**Rounds 4 and 5** use the 24 V field controller described [below](#a-new-board-designed-with-the-skill) (144 parts, four layers). Its description was written by the agent that designed it, not by the authors of the tool. Round 4 is the most honest number on this page: on a new board with somebody else's description, fewer than half of the faults were found. Most misses had one cause. What the designer had calculated by hand (input thresholds, measuring ranges, a current limit set by a resistor, ripple injection) was in a text file, so no check repeated it when a part changed. Since then such calculations are stored as [`formulas`](skills/pcb-design/assets/board-graph-schema.md#the-designers-own-numbers-formulas), next to supply ranges, bus addresses, and reset levels.
+
+For round 5 the description was completed from the datasheets (24 formulas, 10 supply ranges) by someone who had seen the faults of round 4, and the picker, a fresh session, chose mostly the same kinds again: 14 of its 20 were of kinds round 4 had contained, and one more had come up in a review. Of the 5 kinds that round 4 had not contained, it found **3**; with five faults, one more or less is 20 %. So the step from 40 % to 85 % has three causes that cannot be told apart: new rules, a more complete description, and a picker who likes the same faults. In round 5 the placement check of capacitors ran too, in round 4 it did not; no fault of round 5 depended on it.
 
 The untouched boards produced no false violation in any round. One violation on the vehicle board is real: the current-limit resistor of a power switch was chosen from the typical curve (1.16 A planned, 1.09 A guaranteed).
 
 Between the rounds the gaps were closed and limits from the datasheets were added to the two board descriptions, so a fault of a kind seen before is easier. Counting only kinds of faults that round 1 did not contain, round 2 found **7 of 11**. In round 3, 16 of the 19 faults were of kinds seen before, and **1 of the 3** new kinds was found. Round 3 was not planned: a second run of picker B was opened only after the rules of round 2 were finished, which makes it a fair test of them, but a small one.
 
-## What was missed in the last two rounds
+## What was missed since round 2
 
 | Fault | Round | Why |
 |---|---|---|
+| Freewheel diode of an output the wrong way round; 5 V protection diode on an RS-485 line that goes to 12 V | 5 | Both parts stood in a block "not calculated, because ...". Rules added after the round |
+| One via left for a 4.5 A rail | 4, 5 | `MISSING`: the copper solver finds no connection and says so; DRC reports the open net |
+| Gate Zener diode removed; input FET with 315 mOhm in a `series` block; typed current limit beside its resistor; ADC input above its supply; 5 V chip on 3.3 V; address clash on I2C; digital-input threshold; measuring shunt; ripple capacitor; pull-up instead of pull-down on a driver enable | 4 | Silent in round 4. Each has a rule or a formula now |
+| Input capacitor of the regulator moved 25 mm away | 4 | Silent in the board graph. A loop of more than 30 mm is a `REVIEW` now, and `pcb_audit.py decoupling` measures the distance |
 | Comparator inputs swapped; brake threshold moved below the battery voltage | 2; 3 | No rule knows the intended polarity. A threshold is checked only when `trip_v` and `trips` are given for the pin, and they were not |
 | Ripple-injection capacitor of a constant-on-time regulator removed | 3 | Loop stability is not calculated; it is listed as an open question |
 | AC-coupling capacitor of a gate drive far too small; its DC-restore diode removed | 2; 3 | Transient gate drive is not modelled |
@@ -70,7 +80,7 @@ One board by one agent is an example, not a measurement.
 
 ## Limits of this test
 
-- Two boards, 96 counted faults, and pickers that are AI models rather than engineers with field returns. The same model families were used while developing the checks, so they may share blind spots.
+- Three boards, 136 counted faults, and pickers that are AI models rather than engineers with field returns. The same model families were used while developing the checks, so they may share blind spots.
 - The board descriptions were filled in carefully. With empty limits the tool answers `MISSING`, not a verdict.
 - A later version is not automatically better: repeat the test after changing rules, with new faults.
 

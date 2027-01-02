@@ -3231,7 +3231,7 @@ def test_graph_design(d: Path) -> list[tuple[str, bool]]:
     import board_graph as bg
 
     parts = {"J1": "IN", "J2": "OUT", "U1": "STM32", "U2": "XCVR", "U3": "TMP1075", "U4": "ADS1115", "U5": "TPS2553", "Q1": "PMOS", "D2": "BZT52C12", "R1": "47k", "R2": "4.7k", "R3": "4.7k", "R4": "68k 1%", "R5": "10k",
-             "R6": "100k", "R7": "10k", "R8": "1k", "C1": "100nF", "L1": "33uH", "Q5": None}
+             "R6": "100k", "R7": "10k", "R8": "1k", "C1": "100nF", "L1": "33uH", "Q5": None, "D7": None}
     nets = {"VB": "J1.1 Q1.2:D", "V24": "Q1.3:S J2.1 R6.1 D2.1:K L1.1", "GND": "J1.2 J2.2 U1.9:VSS:power_in U2.9:GND:power_in U3.9:GND:power_in U4.9:GND:power_in U5.9:GND:power_in R1.2 R4.2 R5.2 R7.2 U4.4:ADDR C1.2 U3.6:A1",
             "V3": "U1.1:VDD:power_in U2.1:VCC:power_in U3.1:VCC:power_in U4.1:VDD:power_in R2.1 R3.1 U3.5:A0", "G": "Q1.1:G R1.1 D2.2:A", "SDA": "U1.2:PB7 U3.2:SDA U4.2:SDA R2.2", "SCL": "U1.3:PB6 U3.3:SCL U4.3:SCL R3.2",
             "DE": "U1.4:PA1:bidirectional U2.2:DE:input R5.1", "ADC": "U1.5:PA2:bidirectional R6.2 R7.1 R8.1", "V5": "U5.1:IN:power_in J2.3", "SENS": "U5.6:OUT:power_out J2.4", "LIM": "U5.5:ILIM R4.1", "X": "C1.1 R8.2", "Y": "L1.2"}
@@ -3278,6 +3278,9 @@ def test_graph_design(d: Path) -> list[tuple[str, bool]]:
     behind = {"DE": "U1.4:PA1:bidirectional R8.1", "GT": "R8.2 R5.1 Q5.1:G", "GND": nets["GND"] + " Q5.2:S", "ADC": "U1.5:PA2:bidirectional R6.2 R7.1", "X": "C1.1", "QD": "Q5.3:D J2.8"}
     gate_line = {"GT": {"reset": {"level": "low", "boot": "pull-up"}}, "V3": [4.9, 5.0]}
     gate_parts = {"R8": "100", "R5": "6.8k", "Q5": "NFET"}
+    wheel = lambda first, second, net="V24": {net: nets[net] + f" D7.{first}", "GND": nets["GND"] + f" D7.{second}"}
+    tvs = lambda vrwm, volts: c8(rewire={"BUS": "J2.9 D7.1:K", "GND": nets["GND"] + " D7.2:A"}, change={"D7": "PESD"}, nets={"BUS": volts} if volts else {}, nodes={"D7": {"limits": {"vrwm": vrwm}}})
+    p_gate = lambda rail: {rail: nets[rail] + " R8.1", "PG": "R8.2 Q1.4:G2 J2.11", "ADC": "U1.5:PA2:bidirectional R6.2 R7.1", "X": "C1.1"}
     two_rails = {"V5": nets["V5"] + " U1.8:VBUS:power_in", "V3": nets["V3"] + " U1.10:VDD:power_in"}
     up = {"GND": nets["GND"].replace(" R5.2", ""), "V3": nets["V3"] + " R5.2"}
     a0 = {"V3": nets["V3"].replace(" U3.5:A0", ""), "GND": nets["GND"] + " U3.5:A0"}
@@ -3324,7 +3327,7 @@ def test_graph_design(d: Path) -> list[tuple[str, bool]]:
           and [n for n, v in s["nets"].items() if "reset" in v] == ["DE"] and s["formulas"][0]["expr"] == "R4")(json.loads((d / "dd.json").read_text(encoding="utf-8"))))(board(rewire={"SDB": "U1.6:PB0 J2.5", "SDC": "U1.7:PB1 J2.6"}))),
         ("graph design: a formula of 120 operations over 4096 corners takes no more than a few seconds",
          (lambda t0, f: near(f.span()[1], 1.01 * 4000 * 122, 0.001) and time.monotonic() - t0 < 20)(time.monotonic(), design.Formula("+".join(f"R{k}" for k in range(20, 32)) + "+R20" * 110, board(change={f"R{k}": "4k" for k in range(20, 32)}, rewire={"Z": " ".join(f"R{k}.1" for k in range(20, 32))})))),
-        ("graph design: limits that are no numbers are refused, a limit of zero is not missed by rounding", any_of(c8(formulas=[{"expr": "R1", "max": float("nan")}]), "UNCHECKABLE", "finite") and any_of(form("R1 - R1", max=0), "INFO formula-ok") and any_of(form("R1 / 1e9", max=0), "VIOLATION formula")),
+        ("graph design: limits that are no numbers are refused, a limit of zero is not missed by rounding", any_of(c8(formulas=[{"expr": "R1", "max": float("nan")}]), "UNCHECKABLE", "finite") and any_of(form("R1 - R1", max=0), "INFO formula-ok") and any_of(form("0.1 + 0.2 - 0.3 + 0 * R1", max=0), "INFO formula-ok") and any_of(form("C1 * 1e-5", max=0), "VIOLATION formula") and any_of(form("R1 / 1e9", max=0), "VIOLATION formula")),
         ("graph design: on a 1.8 V controller 1.71 V is high, on a 5 V one 2.66 V is not, and 0.75 V is not low at 1.8 V",
          any_of(c8(nets={"V3": [1.71, 1.89], "DE": {"reset": "high"}}, rewire=up), "INFO reset-state-ok") and any_of(c8(nets={"V3": [4.9, 5.1], "DE": {"reset": {"level": "high", "boot": "pull-down"}}}, rewire=up, change={"R5": "22k"}), "VIOLATION reset-state", "70 % of 5.1 V")
          and any_of(c8(nets={"V3": [1.8, 1.8], "DE": {"reset": {"level": "low", "boot": "pull-up"}}}, change={"R5": "18k"}), "VIOLATION reset-state", "30 % of 1.8 V")),
@@ -3348,12 +3351,35 @@ def test_graph_design(d: Path) -> list[tuple[str, bool]]:
         ("graph design: hot below cold is impossible, a broken formula settles no limit, and a dual FET needs its gate limit too",
          any_of(c8(nodes={"Q1": {"limits": {"i_max_a": 50, "r_mohm": 315, "rds_hot_mohm": 17, "vgs_max": 20}}}), "MISSING two-resistances") and any_of(c8(formulas=[{"expr": "R4"}]), "MISSING limit-resistor")
          and any_of(c8(nodes={"Q1": {"limits": {"i_max_a": 50}}}, rewire={"G": nets["G"].replace("Q1.1:G", "Q1.1:G1")}), "MISSING gate-limit")),
-        ("graph design: Zener voltages are read from common part numbers", [design.zener_volts(bg.ComponentNode(ref="D1", value=v, footprint="", sheet="", about="")) for v in ("BZT52C12", "BZT52C5V1", "BZX84C15", "MMSZ5", "SS34", "1N4148W")] == [12.0, 5.1, 15.0, 5.0, None, None]),
+        ("graph design: a diode from a driven output to ground the wrong way round is a short, the right way round it is not",
+         any_of(c8(rewire=wheel("2:A", "1:K"), change={"D7": "S310"}), "VIOLATION diode-to-ground", "D7", "V24") and not any_of(c8(rewire=wheel("1:K", "2:A"), change={"D7": "S310"}), "diode-to-ground") and not any_of(c8(rewire=wheel("2:A", "1:K", "DE"), change={"D7": "S310"}), "diode-to-ground")),
+        ("graph design: a 5 V protection diode on a line that reaches 12 V is a violation, on a line of unknown voltage an open point, inside a clamp block it is judged there",
+         any_of(tvs(5.0, [-7, 12]), "VIOLATION line-clamp", "D7", "12 V") and not any_of(tvs(24.0, [-7, 12]), "line-clamp") and any_of(tvs(5.0, None), "MISSING line-clamp", "v_range") and any_of(tvs(5.0, [-7, 3]), "VIOLATION line-clamp", "7 V")),
+        ("graph design: an address pin tied to SDA or to another rail picks its own line of the map",
+         any_of(c8(nodes={"U3": {"i2c_addr": "0x4A"}, "U4": addr["U4"]}, rewire={"GND": nets["GND"].replace(" U4.4:ADDR", ""), "SDA": nets["SDA"] + " U4.4:ADDR"}), "VIOLATION i2c-address", "0x4A") and any_of(c8(nodes={"U3": {"i2c_addr": "0x49"}, "U4": addr["U4"]}, rewire={"GND": nets["GND"].replace(" U4.4:ADDR", ""), "V3": nets["V3"] + " U4.4:ADDR"}), "VIOLATION i2c-address", "0x49")),
+        ("graph design: a P-channel gate is off only near its source, and the logic levels of a receiver replace the rule of thumb",
+         any_of(c8(nets={"PG": {"reset": "high"}}, rewire=p_gate("V3")), "VIOLATION reset-state", "near its source") and any_of(c8(nets={"PG": {"reset": "high"}}, rewire=p_gate("V24")), "INFO reset-state-ok", "18.00 to 30.00")
+         and any_of(c8(nets={"PG": {"reset": "high"}}, rewire={**p_gate("V24"), "GND": nets["GND"] + " R5.1", "DE": "U1.4:PA1:bidirectional U2.2:DE:input", "PG": "R8.2 Q1.4:G2 R5.2"}, change={"R5": "3k"}), "VIOLATION reset-state", "13.50 to 22.50")
+         and any_of(c8(nets={"DE": {"reset": {"level": "low", "boot": "pull-up"}}}, change={"R5": "9.1k"}, nodes={"U2": {"pin_specs": {"DE": {"role": "cmos_in", "logic": {"vdd": 3.3, "vil_max": 0.99, "vih_min": 2.31, "vol_max": 0.4, "voh_min": 2.9}}}}}), "INFO reset-state-ok")
+         and any_of(c8(nets={"DE": {"reset": {"level": "low", "boot": "pull-up"}}}, change={"R5": "9.1k"}), "VIOLATION reset-state")),
+        ("graph design: with one pin on each of two supplies the lower one counts for a port pin, and the analogue one for an analogue pin",
+         any_of(c8(change={"R6": "47k"}, rewire={"V5": nets["V5"] + " U1.8:VBUS:power_in"}), "VIOLATION pin-above-supply", "3.4 V supply") and not any_of(c8(rewire={"V5": nets["V5"] + " U4.8:AVDD:power_in U4.5:AIN0"}), "pin-above-supply")),
+        ("graph design: a strap pin of the chip itself, also a two-way one, does not hide its pull-down", any_of(c8(nodes={"U3": {"i2c_addr": {"base": "0x68", "pins": {"AD0": 1}}}, "U4": {"i2c_addr": "0x68"}}, rewire={"V3": nets["V3"].replace(" U3.5:A0", ""), "AD": "U3.5:AD0/SDO:bidirectional R8.1", "GND": nets["GND"] + " R8.2", "ADC": "U1.5:PA2:bidirectional R6.2 R7.1", "X": "C1.1"}), "VIOLATION i2c-address", "0x68")),
+        ("graph design: an address rule of the wrong shape is refused and stops nothing else", all(any_of(c8(nodes={"U3": {"i2c_addr": x}}), "UNCHECKABLE i2c-address") and any_of(c8(nodes={"U3": {"i2c_addr": x}}), "no-formulas") for x in ({"pin": "ADDR", "map": None}, {"pin": "A0", "map": ["0x48"]}, {"base": "0x48", "pins": ["A0"]}, [1], "x"))),
+        ("graph design: a reversed diode is found although its forward voltage is given; an LED and a two-way protection diode are none",
+         any_of(c8(rewire=wheel("2:A", "1:K"), change={"D7": "S310"}, nodes={"D7": {"limits": {"vf_v": 0.55}}}), "VIOLATION diode-to-ground") and not any(any_of(c8(rewire=wheel("2:A", "1:K"), change={"D7": v}), "diode-to-ground") for v in ("SMBJ33CA", "LED green", "LED_0805", "red"))
+         and all(any_of(c8(rewire=wheel("2:A", "1:K"), change={"D7": v}), "VIOLATION diode-to-ground") for v in ("S310 Molded", "S310 hermetically sealed", "S310 controlled avalanche", "S310 powered rail"))
+         and not any_of(c8(rewire=wheel("2:A", "1:K"), change={"D7": "PESD"}, nodes={"D7": {"limits": {"vrwm": 33}}}), "diode-to-ground")),
+        ("graph design: the outside FETs of a converter need their gate limit, FETs in no block are listed once",
+         any_of(c8(change={"Q5": "NFET"}, rewire={"QG": "Q5.1:G J2.12", "QS": "Q5.2:S J2.13"}), "REVIEW gate-limit-unknown", "Q5") and any_of(c8(change={"Q5": "NFET"}, rewire={"QG": "Q5.1:G J2.12", "QS": "Q5.2:S J2.13"}, blocks_extra=[{"name": "bk", "type": "buck", "ic": "U5", "in": "V24", "out": "V5", "high": "Q5"}]), "MISSING gate-limit bk", "Q5")),
+        ("graph design: a chip with one of two limits is counted once", "supplies judged=1 of 5" in design.check_c8_design(board(nodes={"U2": {"limits": {"vin_min": 2.7}}})).coverage),
+        ("graph design: a gate on a declared second ground sees the whole supply too", any_of(whole(change={"D2": None, "R1": None}, rewire={"RET": "Q1.1:G J2.14"}, grounds=["RET"]), "VIOLATION gate-drive", "gate on ground")),
+        ("graph design: Zener voltages are read from common part numbers", [design.zener_volts(bg.ComponentNode(ref="D1", value=v, footprint="", sheet="", about="")) for v in ("BZT52C12", "BZT52C5V1", "BZX84C15", "MMSZ5", "SS34", "1N4148W", "BZT52C6 2%", "BZT52C12 5%", "BZT52C5V1 5%", "BZT52-C12 0.35W")] == [12.0, 5.1, 15.0, 5.0, None, None, 6.0, 12.0, 5.1, 12.0]),
         ("graph design: a FET in a series block may name its resistance either way, and the larger one heats it",
          (lambda g: g.nodes["Q1"].limits["r_mohm"] == 315 and any("two-resistances" in f.rule and "17" in f.text for f in design.check_c8_design(g).findings))(board(nodes={"Q1": {"limits": {"i_max_a": 50, "r_mohm": 17, "rds_hot_mohm": 315, "vgs_max": 20}}}))
          and not any_of(c8(nodes={"Q1": {"limits": {"i_max_a": 50, "rds_hot_mohm": 315, "vgs_max": 20}}}), "two-resistances")
          and board(nodes={"Q1": {"limits": {"i_max_a": 50, "rds_hot_mohm": 315, "vgs_max": 20}}}).nodes["Q1"].limits["r_mohm"] == 315
-         and (lambda g: g.nodes["Q1"].limits["r_mohm"] == 1.2 and not any("two-resistances" in f.rule for f in design.check_c8_design(g).findings))(board(nodes={"Q1": {"limits": {"i_max_a": 50, "r_mohm": 1.2, "rds_hot_mohm": 1.5, "vgs_max": 20}}}))),
+         and (lambda g: g.nodes["Q1"].limits["r_mohm"] == 1.2 and not any("two-resistances" in f.rule for f in design.check_c8_design(g).findings))(board(nodes={"Q1": {"limits": {"i_max_a": 50, "r_mohm": 1.2, "rds_hot_mohm": 2.8, "vgs_max": 20}}}))),
     ]
 
 

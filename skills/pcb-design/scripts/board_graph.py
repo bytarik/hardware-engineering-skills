@@ -509,7 +509,7 @@ class BoardGraph:
                 wrong.append(f"nodes.{ref}.limits: r_mohm and rds_hot_mohm must be numbers")
             elif lim.get("rds_hot_mohm"):
                 self.raw_r_mohm[ref] = lim.get("r_mohm")
-                if float(lim["rds_hot_mohm"]) > 1.6 * float(lim.get("r_mohm") or 0.0):  # more than heat explains: one of them is from another part
+                if float(lim["rds_hot_mohm"]) > 2.5 * float(lim.get("r_mohm") or 0.0):  # more than heat explains, also for high-voltage types: one of them is from another part
                     lim["r_mohm"] = float(lim["rds_hot_mohm"])
         if wrong:  # all of them at once, so one pass over the file fixes them
             raise Uncheckable("; ".join(wrong))
@@ -1155,7 +1155,7 @@ def note_if_nothing_checked(g: BoardGraph, add, check_id: str, what: str) -> Non
 
 
 def check_open_questions(g: BoardGraph, target_block: str | None = None) -> CheckSummary:
-    """List what C1-C7 cannot calculate and what was given instead. A file only shows that someone looked: REVIEW."""
+    """List what C1-C8 cannot calculate and what was given instead. A file only shows that someone looked: REVIEW."""
     findings: list[Finding] = []
     add = lambda lv, sc, rule, txt: findings.append(Finding("open_questions", lv, sc, rule, txt))
 
@@ -1180,7 +1180,7 @@ def check_open_questions(g: BoardGraph, target_block: str | None = None) -> Chec
     if target_block is None:
         for topic, what in BOARD_QUESTIONS.items():
             ask("board", topic, (g.spec.get("evidence") or {}).get(topic), what)
-    return _summarize("open_questions", "Open Questions (not calculated by C1-C7)", findings, f"{len(findings)} question(s)")
+    return _summarize("open_questions", "Open Questions (not calculated by C1-C8)", findings, f"{len(findings)} question(s)")
 
 
 # ---------------------------------------------------------------------------

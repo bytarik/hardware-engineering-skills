@@ -52,15 +52,17 @@ Swap `R3` and `R4`, make `R6` 15 ohm, and it returns 0. (`ngspice` comes with Ki
 
 ## How well does it find faults?
 
-Measured blind. People who write a checker always find the faults they thought of, so two different AI models, in fresh sessions that were told nothing about the tool, picked realistic design faults for two real boards. The code was frozen by hash before each round and the faults were applied one at a time.
+Measured blind. People who write a checker always find the faults they thought of, so AI models in fresh sessions that were told nothing about the tool (two different ones in rounds 1 and 2, one of them from round 3 on) picked realistic design faults for three boards. The code was frozen by hash before each round and the faults were applied one at a time.
 
-| Round | Faults found | False violations on the two untouched boards |
+| Round | Faults found | False violations on the untouched boards |
 |---|---|---|
 | 1 | 19 of 39 (49 %) | 0 |
 | 2, after closing the gaps of round 1 | 26 of 38 (68 %) | 0 * |
 | 3, after closing the gaps of round 2 | 14 of 19 (74 %) | 0 * |
+| 4, **a new board**, described by somebody else | 8 of 20 (40 %) | 0 |
+| 5, same board, after closing the gaps of round 4; its limits and formulas were added by someone who had seen them | 17 of 20 (85 %) | 0 |
 
-Read these with care. The boards stayed the same and pickers like the same faults, so later rounds repeat kinds the tool had learned. On kinds it had never seen it found 7 of 11 in round 2 and 1 of 3 in round 3. The tool still misses faults, and a clean result is not a guarantee. It does not judge comparator polarity, AC-coupling values, or control-loop stability, and it is only as good as the datasheet values it is given. A missing datasheet limit, a power part nobody calculated, and an unanswered question return `MISSING` and exit code 2, never a pass; things it could only judge in part are listed as `REVIEW`. Method, every fault, and every miss: [BLIND-TRIALS.md](BLIND-TRIALS.md).
+Read these with care. The boards stayed the same and pickers like the same faults, so later rounds repeat kinds the tool had learned. On kinds that no earlier round on the same board had contained it found 7 of 11 in round 2, 1 of 3 in round 3, and 3 of 5 in round 5; these are small numbers. Expect something like round 4 on your first try, and more with every limit and formula you enter. The tool still misses faults, and a clean result is not a guarantee. It does not judge comparator polarity, AC-coupling values, or control-loop stability, and it is only as good as the datasheet values it is given. A missing datasheet limit, a power part nobody calculated, and an unanswered question return `MISSING` and exit code 2, never a pass; things it could only judge in part are listed as `REVIEW`. Method, every fault, and every miss: [BLIND-TRIALS.md](BLIND-TRIALS.md).
 
 These scores belong to the code that was frozen for each round; what was added since has not been through a new blind round. A comparison with the faults that users of a public board reported, hits and misses, is in [BLIND-TRIALS.md](BLIND-TRIALS.md#a-public-board-against-its-own-history).
 
@@ -115,7 +117,7 @@ All commands: [09-commands.md](skills/pcb-design/references/09-commands.md).
 | `gerber_audit.py` | Finds unmasked vias inside soldered pads in the released Gerber X2 + Excellon package and rates them by hole/solder volume |
 | `netlist_rules.py` | Finds wiring mistakes with no input but the netlist: reversed diodes and FETs, swapped buses, USB-C CC, bootstrap, floating enable pins, and voltage limits. Prints its coverage. It sees wiring, not values or heat, so it does not replace `intent_check.py` |
 | `copper_solver.py` | Current flow in pours, tracks, and vias: voltage drop, the hardest-working via, and local current density, with a grid error band |
-| `board_graph.py` (+ `bg_checks.py`, `bg_physics.py`, `bg_postlayout.py`) | Solves the whole board from netlist, datasheet limits, and layout: rail voltages and currents, part stress, pin levels and back-feed, ripple, temperature, copper, voltage spacing, and single faults. Cross-checked with `ngspice`. [What goes in](skills/pcb-design/assets/board-graph-schema.md) |
+| `board_graph.py` (+ `bg_checks.py`, `bg_design.py`, `bg_physics.py`, `bg_postlayout.py`) | Solves the whole board from netlist, datasheet limits, and layout: rail voltages and currents, part stress, pin levels and back-feed, ripple, temperature, copper, voltage spacing, and single faults. Repeats your own hand calculations, stored as formulas, whenever a part changes. Cross-checked with `ngspice`. [What goes in](skills/pcb-design/assets/board-graph-schema.md) |
 | `run_checks.py` | Checks a project folder without a config, strict DRC included, or runs a JSON list of checks; one verdict plus JSON and SARIF reports |
 | `assembly_prep.py` | JLCPCB `cpl-fix` (rotation/centroid offset, orientation audit CSV, inch-scale trap rejection) and `lcsc-check` (live API or `--mock-json`) |
 | `datasheet_lookup.py` | Offline canonical OCM datasheet/errata/PCN URL builder & 4-region distributor/search-query generator (`urls` and `bom-plan`) |

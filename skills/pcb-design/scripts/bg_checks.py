@@ -222,7 +222,7 @@ def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) ->
         p_type = vr[0] > 0.0  # a source on a supply rail is a P-channel high side; on ground an N-channel low side
         if p_type and (cn.kind == "mosfet_n" or re.search(r"(?<![A-Za-z])N-?CH(?!IP)|NMOS", f"{cn.about} {cn.sym}", re.I)):
             continue  # an N-channel high side needs a charge pump or driver, not a pull-down
-        if g.nets[gate].is_gnd:
+        if g.is_gnd_net(gate):
             if p_type and lim.get("vgs_max") is not None and vr[1] > float(lim["vgs_max"]):
                 add("VIOLATION", scope, "gate-drive", f"{ref} has its gate on ground and its source at {vr[1]:g} V, limit {float(lim['vgs_max']):g} V")
             continue

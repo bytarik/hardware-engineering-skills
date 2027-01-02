@@ -14,7 +14,7 @@ import re
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
-from netlist_rules import GROUND, PORT_PIN, Netlist, Uncheckable, _i2c_role, ohms, short, switching_pins
+from netlist_rules import GROUND, PORT_PIN, TVS, Netlist, Uncheckable, _i2c_role, ohms, short, switching_pins
 
 if TYPE_CHECKING:
     from board_graph import BoardGraph, CheckSummary, ComponentNode
@@ -43,7 +43,7 @@ def zener_volts(cn: ComponentNode) -> float | None:
         return None
     if cn.limits.get("vz_v"):
         return float(cn.limits["vz_v"])
-    m = re.search(r"(?:BZ[A-Z]\d{2}|BZ[A-Z]{2}\d{2}|MM[A-Z]*Z|DDZ)[-_]?[BC]?(\d{1,2})(?:V(\d))?(?!\d)", cn.value.upper().replace(" ", ""))
+    m = re.search(r"(?:BZ[A-Z]\d{2}|BZ[A-Z]{2}\d{2}|MM[A-Z]*Z|DDZ)[-_ ]?[BC]?(\d{1,2})(?:V(\d))?(?![\d.])", cn.value.upper())
     return float(f"{m[1]}.{m[2] or 0}") if m else None
 
 
@@ -181,7 +181,7 @@ def check_formulas(g: BoardGraph, add) -> tuple[int, set[str]]:
         used |= set(f.ranges)
         unit = f" {row['unit']}" if row.get("unit") else ""
         text = f"{row['expr']} = {lo:.4g} to {hi:.4g}{unit}, wanted " + (f"{low:g} to {high:g}" if None not in (low, high) else f"at least {low:g}" if high is None else f"at most {high:g}") + unit
-        tiny = 1e-9 * max(abs(lo), abs(hi))  # rounding of the last digit is no violation
+        tiny = max(1e-9 * max(abs(lo), abs(hi)), 1e-15)  # rounding of the last digit is no violation
         if (low is not None and lo < low - tiny) or (high is not None and hi > high + tiny):
             add("VIOLATION", name, "formula", text)
         else:
@@ -196,8 +196,9 @@ def _feeds(g: BoardGraph, cn: ComponentNode) -> list[str]:
 
 
 def check_supplies(g: BoardGraph, add) -> tuple[int, int]:
-    """Supply range of chips that no regulator block judges."""
+    """Supply range of chips that no regulator block judges; returns how many were judged, and out of how many."""
     judged, blank = 0, []
+    half = 0
     regulators = {str(b.get("ic")) for b in g.blocks if b.get("type") in ("buck", "boost", "linear")}
     chips = [cn for _, cn in sorted(g.nodes.items()) if re.match(r"(U|IC|PS)\d", cn.ref) and cn.ref not in regulators]
     for cn in chips:
@@ -210,6 +211,7 @@ def check_supplies(g: BoardGraph, add) -> tuple[int, int]:
             continue
         judged += 1
         if len(need) < 2:
+            half += 1
             blank.append(f"{cn.ref} (no {'vin_max' if need[0][0] == 0 else 'vin_min'})")
         for side, limit in need:
             volts = g.nets[feeds[0]].v_range[side]
@@ -217,7 +219,7 @@ def check_supplies(g: BoardGraph, add) -> tuple[int, int]:
                 add("VIOLATION", "board", "supply-range", f"{cn.ref} ({cn.value}) is fed from {g.sheet_short(feeds[0])}, which {'falls to' if side == 0 else 'reaches'} {volts:g} V; it works {'from' if side == 0 else 'up to'} {limit:g} V")
     if blank:
         add("REVIEW", "board", "supply-not-judged", f"{len(blank)} chip(s) have no vin_min and vin_max, or several supplies, so nobody compared their supply with the datasheet: {', '.join(blank[:12])}" + (f" and {len(blank) - 12} more" if len(blank) > 12 else ""))
-    return judged, len(blank)
+    return judged, judged + len(blank) - half
 
 
 def _steady(g: BoardGraph, net: str) -> bool:
@@ -225,16 +227,16 @@ def _steady(g: BoardGraph, net: str) -> bool:
     return bool(g.nets[net].v_range) and g.nets[net].v_range[0] > 0.0
 
 
-def _level(g: BoardGraph, net: str) -> str:
-    """The rail a strap pin is tied to, directly or through one resistor; 'GND' for any ground. A net that something else drives is no strap."""
+def _level(g: BoardGraph, net: str, own: str) -> str:
+    """The rail a strap pin is tied to, directly or through one resistor; 'GND' for any ground. A net that a part other than `own` drives is no strap."""
     if g.is_gnd_net(net):
         return "GND"
-    if _steady(g, net) or g.nets[net].is_supply:
+    if _steady(g, net) or g.nets[net].is_supply or _i2c_role(short(net)):  # a bus line has a pull-up and is no strap
         return net
-    if any(not g.nodes[t.ref].is_a("R") and not g.nodes[t.ref].is_a("TP") and not g.nodes[t.ref].is_a("C") and t.kicad_type.startswith(("output", "bidirectional", "tri_state", "open_")) for t in g.nets[net].terminals):
+    if any(t.ref != own and not g.nodes[t.ref].is_a("R") and not g.nodes[t.ref].is_a("TP") and not g.nodes[t.ref].is_a("C") and t.kicad_type.startswith(("output", "bidirectional", "tri_state", "open_")) for t in g.nets[net].terminals):
         return net
     far = {n for t in g.nets[net].terminals if g.nodes[t.ref].is_a("R") for n in g.nodes[t.ref].other_nets(net)}
-    return _level(g, next(iter(far))) if len(far) == 1 and (g.is_gnd_net(next(iter(far))) or _steady(g, next(iter(far)))) else net
+    return _level(g, next(iter(far)), own) if len(far) == 1 and (g.is_gnd_net(next(iter(far))) or _steady(g, next(iter(far))) or g.nets[next(iter(far))].is_supply) else net
 
 
 def i2c_address(g: BoardGraph, cn: ComponentNode, rule: Any) -> int:
@@ -242,14 +244,14 @@ def i2c_address(g: BoardGraph, cn: ComponentNode, rule: Any) -> int:
     num = lambda x: int(str(x), 0)
     if not isinstance(rule, dict):
         return num(rule)
-    if set(rule) not in ({"pin", "map"}, {"base", "pins"}, {"base"}):
+    if not isinstance(rule.get("map", {}), dict) or not isinstance(rule.get("pins", {}), dict) or set(rule) not in ({"pin", "map"}, {"base", "pins"}, {"base"}):
         raise Uncheckable('i2c_addr must be an address, {"base", "pins"}, or {"pin", "map"}')
-    at = {name.upper(): p.net for p in cn.pins.values() for name in re.split(r"[/ ]", p.fn)} | {p.fn.upper(): p.net for p in cn.pins.values()} | {p.pin: p.net for p in cn.pins.values()}
+    at = {name.upper(): p.net for p in cn.pins.values() for name in re.split(r"[/ ]", p.fn)} | {p.fn.upper(): p.net for p in cn.pins.values()} | {p.pin.upper(): p.net for p in cn.pins.values()}
 
     def wired(pin: str) -> str:
         if (net := at.get(str(pin).upper())) is None:
             raise Uncheckable(f"has no pin {pin}")
-        return _level(g, net)
+        return _level(g, net, cn.ref)
 
     def names(key: str, here: str) -> bool:
         if GROUND.match(key):
@@ -310,7 +312,7 @@ def check_i2c_addresses(g: BoardGraph, add) -> int:
 
 
 def _held(g: BoardGraph, net: str, pull: tuple[str, float] | None) -> tuple[set[str], tuple[float, float] | None]:
-    """Nets joined to `net` through series resistors, and the level of `net` when only resistors hold it; `pull` adds 25 kohm to a voltage on one net."""
+    """Nets joined to `net` through series resistors, and the level of `net` when only resistors hold it, with every rail at its lowest and at its highest; `pull` adds 25 kohm to a voltage on one net."""
     from bg_checks import _gauss_solve
     group, todo, links, ends = [net], [net], [], []
     while todo:
@@ -351,19 +353,20 @@ def _held(g: BoardGraph, net: str, pull: tuple[str, float] | None) -> tuple[set[
         if (volts := _gauss_solve(a, b)) is None:
             return set(group), None
         out.append(volts[0])
-    return set(group), (min(out), max(out))
+    return set(group), (out[0], out[1])
 
 
-def _wanted_level(g: BoardGraph, group: set[str], net: str, level: str, io: float) -> tuple[float, str]:
-    """Highest 'low' or lowest 'high' that the receivers on the line accept, and why."""
+def _wanted_level(g: BoardGraph, group: set[str], level: str, io: float) -> tuple[tuple[float, float], str]:
+    """Highest 'low' or lowest 'high' that the receivers on the line accept, with the rails at their lowest and at their highest, and why."""
     from bg_checks import _logic_thresholds, _pin_spec_for
-    need = [(min(0.8, 0.3 * io), f"30 % of {io:g} V") if level == "low" else (0.7 * io, f"70 % of {io:g} V")]
+    twice = lambda x: (float(x), float(x))
+    need = [(twice(min(0.8, 0.3 * io)), f"30 % of {io:g} V") if level == "low" else (twice(0.7 * io), f"70 % of {io:g} V")]
     for t in (t for n in group for t in g.nets[n].terminals):
         cn = g.nodes[t.ref]
-        if cn.is_a("Q") and level == "high" and re.fullmatch(r"(G|GATE)_?\d?", t.fn, re.I) and (src := cn.pin_net(r"S\d?|SOURCE")) and _steady(g, src):
-            need.append((g.nets[src].v_range[1] - 0.8, f"{t.ref} blocks only near its source, {g.sheet_short(src)}"))
+        if cn.is_a("Q") and level == "high" and (m := re.fullmatch(r"(?:G|GATE)_?(\d?)", t.fn, re.I)) and (src := cn.pin_net(rf"(S|SOURCE)_?{m[1]}") or cn.pin_net(r"S\d?|SOURCE")) and _steady(g, src):
+            need.append((tuple(v - 0.8 for v in g.nets[src].v_range), f"{t.ref} blocks only near its source, {g.sheet_short(src)}"))
         elif (fam := _logic_thresholds(g, _pin_spec_for(cn, t).get("logic"))) and not PORT_PIN.fullmatch(re.split(r"[/ ]", t.fn)[0]):
-            need.append((float(fam["vil_max" if level == "low" else "vih_min"]), f"logic levels of {t.ref}.{t.pin}"))
+            need.append((twice(fam["vil_max" if level == "low" else "vih_min"]), f"logic levels of {t.ref}.{t.pin}"))
     given = need[1:]  # a level from a datasheet replaces the rule of thumb
     return (min if level == "low" else max)(given or need, key=lambda x: x[0])
 
@@ -389,19 +392,20 @@ def check_reset_state(g: BoardGraph, add) -> int:
         port, io = next(((n, _own_rail(g, g.nodes[t.ref])) for n in sorted(group, key=lambda n: n != net) for t in g.nets[n].terminals if PORT_PIN.fullmatch(re.split(r"[/ ]", t.fn)[0])), (net, None))
         if io is None:
             io = g.assume(f"{raw}:io-3v3", f"the controller that drives {raw} runs at 3.3 V (no rail with a v_range found at it)") or 3.3
-        limit, why = _wanted_level(g, group, net, level, io)
-        good = lambda at: at[1] <= limit if level == "low" else at[0] >= limit
+        limits, why = _wanted_level(g, group, level, io)
+        good = lambda at: all(v <= x + 1e-9 if level == "low" else v >= x - 1e-9 for v, x in zip(at, limits))  # a gate and its source move together
+        bound = f"{limits[0]:.2f}" if limits[0] == limits[1] else f"{limits[0]:.2f} to {limits[1]:.2f}"
         say = f"{raw} must be {level} before the firmware runs"
         if idle is None:
             add("REVIEW" if by else "VIOLATION", "board", "reset-state", f"{raw} is held {level} by {by}, not by a resistor on the board" if by else f"{say}, and no resistor holds it there while the controller is in reset")
         elif not good(idle):
-            add("VIOLATION", "board", "reset-state", f"{say} and its resistors put it at {idle[0]:.2f} to {idle[1]:.2f} V; {level} means {'at most' if level == 'low' else 'at least'} {limit:.2f} V ({why})")
+            add("VIOLATION", "board", "reset-state", f"{say} and its resistors put it at {idle[0]:.2f} to {idle[1]:.2f} V; {level} means {'at most' if level == 'low' else 'at least'} {bound} V ({why})")
         if boot in ("low", "high") and boot != level:
             add("VIOLATION", "board", "reset-state", f"{say}, and the boot ROM drives it {boot}: no resistor can hold it, use another pin")
         elif boot in ("pull-up", "pull-down"):
             at = _held(g, net, (port, io if boot == "pull-up" else 0.0))[1]
             if at and not good(at):
-                add("VIOLATION", "board", "reset-state", f"{say} and sits at {at[0]:.2f} to {at[1]:.2f} V against the {boot} of the boot ROM (25 kohm); {level} means {'at most' if level == 'low' else 'at least'} {limit:.2f} V ({why})")
+                add("VIOLATION", "board", "reset-state", f"{say} and sits at {at[0]:.2f} to {at[1]:.2f} V against the {boot} of the boot ROM (25 kohm); {level} means {'at most' if level == 'low' else 'at least'} {bound} V ({why})")
             elif at and idle and good(idle):
                 add("INFO", "board", "reset-state-ok", f"{say} and sits at {at[0]:.2f} to {at[1]:.2f} V against the {boot} of the boot ROM")
         elif idle and good(idle):
@@ -424,9 +428,11 @@ def draft_design(g: BoardGraph) -> tuple[dict[str, Any], list[str], list[dict[st
 
 def check_loose_limits(g: BoardGraph, add, used: set[str]) -> None:
     """Limits that depend on a part nobody connected to them, and FETs whose gate limit is unknown."""
+    placed: set[str] = set()
     for b in g.blocks:
         bridge = [str(r) for k in ("high", "low") for r in [b.get(k)] if r] + [str(r) for k in ("high_fets", "low_fets") for r in b.get(k) or []]
-        refs = g.twins(b) if b.get("type") in ("series", "switch") else [str(b.get("ic"))] if b.get("type") in ("buck", "boost", "linear") else bridge
+        refs = g.twins(b) if b.get("type") in ("series", "switch") else ([str(b["ic"])] if b.get("ic") and b.get("type") in ("buck", "boost", "linear") else []) + bridge
+        placed |= set(refs)
         for ref in (r for r in refs if r in g.nodes):
             cn = g.nodes[ref]
             if (net := cn.pin_net(ILIM_PIN)) and not g.is_gnd_net(net) and not cn.limits.get("i_max_from_r"):
@@ -434,27 +440,33 @@ def check_loose_limits(g: BoardGraph, add, used: set[str]) -> None:
                 if free := [r for r in setters if r not in used]:
                     add("MISSING", b["name"], "limit-resistor", f"{free[0]} ({g.nodes[free[0]].value}) sets the current limit of {ref}, and the limit in the file is a typed number: give limits.i_max_from_r or a formula that uses {free[0]}")
             r_mohm, rds = g.raw_r_mohm.get(ref), cn.limits.get("rds_hot_mohm")
-            if b["type"] == "series" and r_mohm and rds and not float(r_mohm) <= 1.05 * float(rds) <= 1.05 * 1.6 * float(r_mohm):
-                add("MISSING", b["name"], "two-resistances", f"{ref} has r_mohm {float(r_mohm):g} and rds_hot_mohm {float(rds):g}, and heat makes the second 1.0 to 1.6 times the first: one is from another part. The larger one was used")
+            if b["type"] == "series" and r_mohm and rds and not 0.95 * float(r_mohm) <= float(rds) <= 2.5 * float(r_mohm):
+                add("MISSING", b["name"], "two-resistances", f"{ref} has r_mohm {float(r_mohm):g} and rds_hot_mohm {float(rds):g}, and heat makes the second 1 to 2.5 times the first: one is from another part. The larger one was used")
             gate = cn.pin_net(r"(G|GATE)_?\d?") if cn.is_a("Q") else None
             if gate and cn.limits.get("vgs_max") is None:
                 add("MISSING", b["name"], "gate-limit", f"{ref} ({cn.value}): no vgs_max, so its gate voltage is not judged")
+    if rest := [r for r, cn in sorted(g.nodes.items()) if r not in placed and cn.is_a("Q") and cn.pin_net(r"(G|GATE)_?\d?") and cn.limits.get("vgs_max") is None]:
+        add("REVIEW", "board", "gate-limit-unknown", f"{len(rest)} FET(s) outside the power blocks have no vgs_max, so their gate voltage is not judged: {', '.join(rest[:12])}" + (f" and {len(rest) - 12} more" if len(rest) > 12 else ""))
 
 
-def _own_rail(g: BoardGraph, cn: ComponentNode) -> float | None:
-    """Highest voltage of the rail that most supply pins of a chip are on: its I/O supply, not a VBUS or backup pin."""
-    count = Counter(p.net for p in cn.pins.values() if p.kicad_type.startswith("power_in") and g.nets[p.net].v_range and not g.is_gnd_net(p.net))
-    return g.nets[max(count, key=lambda n: (count[n], g.nets[n].v_range[1]))].v_range[1] if count else None
+def _own_rail(g: BoardGraph, cn: ComponentNode, analogue: bool = False) -> float | None:
+    """Highest voltage of the supply that the signal pins of a chip belong to: the pin named for it, else the rail with most supply pins, else the lowest."""
+    feeds = [p for p in cn.pins.values() if p.kicad_type.startswith("power_in") and g.nets[p.net].v_range and not g.is_gnd_net(p.net)]
+    named = [p for p in feeds if re.match(r"AVDD|VDDA|AVCC|VCCA|VA\b" if analogue else r"VDD_?IO|VIO|IOVDD|DVDD|VCC_?IO", p.fn, re.I)]
+    count = Counter(p.net for p in named or feeds)
+    return g.nets[max(count, key=lambda n: (count[n], -g.nets[n].v_range[1]))].v_range[1] if count else None
 
 
 def check_measuring_pins(g: BoardGraph, add) -> None:
     """Controller and converter inputs that the circuit takes above the supply of the chip or below ground."""
     corners = (getattr(g, "solution", None) or {}).get("corners") or {}
     for ref, cn in sorted(g.nodes.items()):
-        if not re.match(r"(U|IC)\d", ref) or (rail := _own_rail(g, cn)) is None:
+        if not re.match(r"(U|IC)\d", ref):
             continue
         for p in cn.pins.values():
             first = re.split(r"[/ ]", p.fn)[0]
+            if (rail := _own_rail(g, cn, analogue=not PORT_PIN.fullmatch(first))) is None:
+                break
             if not (PORT_PIN.fullmatch(first) or re.fullmatch(r"A?IN\d*[PN+-]|AIN\d*|AN\d+|CH\d+|ADC\d?(_?(IN|CH)?\d*)", first, re.I)) or p.fn in cn.pin_specs or p.pin in cn.pin_specs or g.is_gnd_net(p.net):
                 continue
             seen = list(g.nets[p.net].v_range or ()) + [c["mna_volts"][p.net] for c in corners.values() if p.net in c["mna_volts"]]
@@ -464,6 +476,29 @@ def check_measuring_pins(g: BoardGraph, add) -> None:
                 add("VIOLATION", "board", "pin-above-supply", f"{ref}.{p.pin} ({p.fn}) on {g.sheet_short(p.net)} is taken to {min(seen):.2f} V, below ground")
 
 
+def check_line_diodes(g: BoardGraph, add) -> None:
+    """Diodes that no block calculates: one that shorts a driven net to ground, and protection diodes too low for their line."""
+    leds = {str(r) for b in g.blocks if b.get("type") == "led" for r in b.get("parts") or []}
+    clamps = {str(r) for b in g.blocks if b.get("type") == "clamp" for r in [b.get("part")]}
+    for ref, cn in sorted(g.nodes.items()):
+        if not cn.is_a("D"):
+            continue
+        about = f"{cn.value} {cn.about} {cn.footprint} {cn.sym}"
+        blocks_both_ways = cn.limits.get("vrwm") is not None or TVS.match(cn.value) or re.search(r"TVS|BIDIR|ESD", about, re.I)  # reversed one-way types are found by tvs-reversed
+        light = ref in leds or re.search(r"(?<![A-Za-z])(LEDs?|green|red|yellow|blue|white)(?![A-Za-z])", about, re.I)
+        anode, cathode = cn.pin_net(r"A|ANODE"), cn.pin_net(r"K|CATHODE")
+        if anode and cathode and g.is_gnd_net(cathode) and not g.is_gnd_net(anode) and g.nets[anode].v_range and (top := g.nets[anode].v_range[1]) > 2.0 and not light and not blocks_both_ways:
+            add("VIOLATION", "board", "diode-to-ground", f"{ref} ({cn.value}) has its anode on {g.sheet_short(anode)}, which reaches {top:g} V, and its cathode on ground: it conducts as soon as that net is driven")
+        if ref in clamps or cn.limits.get("vrwm") is None:
+            continue
+        for net in sorted({p.net for p in cn.pins.values() if not g.is_gnd_net(p.net)}):
+            span = g.nets[net].v_range
+            if span is None:
+                add("MISSING", "board", "line-clamp", f"{ref} ({cn.value}) protects {g.sheet_short(net)}, whose voltage is not given: nets.{g.sheet_short(net)}.v_range, with the common-mode range on a bus")
+            elif (top := max(abs(span[0]), abs(span[1]))) > float(cn.limits["vrwm"]):
+                add("VIOLATION", "board", "line-clamp", f"{ref} ({cn.value}) stands off {float(cn.limits['vrwm']):g} V on {g.sheet_short(net)}, which goes to {top:g} V in normal use: it clamps the signal")
+
+
 def check_c8_design(g: BoardGraph, target_block: str | None = None) -> CheckSummary:
     """Whole-board questions; with --block only the limits of that block are looked at."""
     from board_graph import Finding, _summarize
@@ -471,11 +506,12 @@ def check_c8_design(g: BoardGraph, target_block: str | None = None) -> CheckSumm
     names = {b.get("name") for b in g.blocks}
     add = lambda lv, sc, rule, txt: findings.append(Finding("c8_design", lv, sc, rule, txt)) if target_block in (None, sc) or (sc not in names and target_block is None) else None
     formulas, used = check_formulas(g, add)
-    judged, blank = check_supplies(g, add)
+    judged, chips = check_supplies(g, add)
     buses = check_i2c_addresses(g, add)
     resets = check_reset_state(g, add)
     check_loose_limits(g, add, used)
     check_measuring_pins(g, add)
+    check_line_diodes(g, add)
     if not g.spec.get("formulas"):
         add("REVIEW", "board", "no-formulas", "no hand calculation is stored: thresholds, current loops, timing, and limits set by a resistor are not repeated when a part changes (see 'formulas' in board-graph-schema.md)")
-    return _summarize("c8_design", "C8 Designer's Formulas, Supplies, Addresses & Reset Levels", findings, f"formulas={formulas}, supplies judged={judged} of {judged + blank}, i2c addresses={buses}, reset levels={resets}")
+    return _summarize("c8_design", "C8 Designer's Formulas, Supplies, Addresses & Reset Levels", findings, f"formulas={formulas}, supplies judged={judged} of {chips}, i2c addresses={buses}, reset levels={resets}")
