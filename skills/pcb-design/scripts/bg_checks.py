@@ -401,7 +401,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
             role = ps.get("role", "")
             if ps:
                 checked_pins += 1
-            if not role and cn.is_a("U") and t.kicad_type.lower() in ("passive", "unspecified", "") and not dumb(t.ref):
+            if not role and cn.is_a("U") and t.kicad_type.lower() in ("passive", "unspecified", "") and not dumb(t.ref) and not re.search(r"\bESD\b|\bTVS\b|USBLC|SRV05|TPD\dE|PRTR", f"{cn.value} {cn.about}", re.I):
                 unknown = True  # an optocoupler or a symbol without pin types may be the driver
             if not cn.is_a("(U|C|TP|D|Q)"):  # a resistor, plug, button, crystal, coil, or a part of unknown kind may set the level
                 has_passive = True

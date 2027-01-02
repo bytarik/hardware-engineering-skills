@@ -1462,6 +1462,32 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         go("board_graph.py", "draft", net, "--out", str(d / "bead.json"))
         return [b["type"] for b in json.loads((d / "bead.json").read_text(encoding="utf-8"))["blocks"]].count("series") == 1
 
+    def marks() -> bool:
+        from project_scan import read_mark
+        seen = []
+        for head, value in (('(rev "1")', "10k"), ('(rev "2") (date "x")', "10k"), ('(rev "2")', "12k"), ('(rev "1") (comment 1 "2 oz copper")', "10k"), ('(rev "1") (comment 1 "1 oz copper")', "10k")):
+            (d / "rev.kicad_sch").write_text(f'(kicad_sch (title_block {head}) (symbol (value "{value}")))', encoding="utf-8")
+            seen.append(read_mark(d / "rev.kicad_sch"))
+        return seen[0] == seen[1] and len(set(seen)) == 4
+
+    def lent_right() -> bool:
+        """U1 is a controller on one sheet; another sheet, drawn once and used twice, has the template reference U1 and a symbol without identity."""
+        pcb = Path(board("lent-two/b", *nameless))
+        mcu, amp = ('(symbol "L:%s" (symbol "x_1_1" (pin power_in line (name "%s") (number "1")) (pin passive line (name "%s") (number "2"))))' % v for v in (("M", "VDD", "PA0"), ("A", "OUTA", "INA")))
+        pcb.with_suffix(".kicad_sch").write_text(f'(kicad_sch (version 20250114) (lib_symbols {mcu}) (symbol (lib_id "L:M") (property "Reference" "U1")) (sheet (property "Sheetname" "s") (property "Sheetfile" "s.kicad_sch")))', encoding="utf-8")
+        (pcb.parent / "s.kicad_sch").write_text(f'(kicad_sch (version 20250114) (lib_symbols {amp}) (symbol (lib_id "L:A") (property "Reference" "U1") (instances (project "b" (path "/a" (reference "U101")) (path "/b" (reference "U201"))))) (symbol (lib_id "L:A") (property "Reference" "U?")))', encoding="utf-8")
+        text = pcb.read_text(encoding="utf-8")
+        pcb.write_text(text.replace('(path "/abc")', ""), encoding="utf-8")
+        go("pcb_audit.py", "netlist", str(pcb), "--out", str(d / "lent-two.xml"))
+        return Netlist(str(d / "lent-two.xml")).pins["U1"]["1"][1] == "VDD"
+
+    def plan_holes() -> bool:
+        plan = lambda name, **what: (d / f"{name}.json").write_text(json.dumps({"changes": [{"id": "1", "why": "t", **what}]}), encoding="utf-8") and str(d / f"{name}.json")
+        old, new = board("ph1", chip, cap, res, wire("+3V3"), wire("/Main/SIG", 12)), board("ph2", chip, cap, res, wire("+3V3"), wire("/Main/SIG", 13))
+        same = go("pcb_audit.py", "layout-diff", old, old, "--plan", plan("ph-a", layout=["C1"]))
+        other, own = go("pcb_audit.py", "layout-diff", old, new, "--plan", plan("ph-b", pins=["U1.1"])), go("pcb_audit.py", "layout-diff", old, new, "--plan", plan("ph-c", pins=["U1.3"]))
+        return same[0] == 1 and "of C1 did not happen" in same[1] and other[0] == 1 and "unplanned" in other[1] and own[0] == 0
+
     def sketch_bridge() -> bool:
         nets = {"VBAT": "U6.1 D1.1/K U1.1/VM/passive " + " ".join(f"Q{k}.3/D" for k in (1, 3, 5, 7)), "GND": "U6.2 D1.2/A U1.2/GND/passive Q8.2/S " + " ".join(f"R{k}.2" for k in (1, 2, 3)), "LX": "Q7.2/S Q8.3/D L1.1", "VO": "L1.2 U1.9"}
         for k, (h, low) in enumerate(((1, 2), (3, 4), (5, 6)), 1):
@@ -1594,7 +1620,7 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         ("one command: two kinds of finding without a rule name stay two lines", len(rc.condense([{"level": "error", "text": "VIOLATION U1 +3V3: no capacitor to ground"}, {"level": "error", "text": "VIOLATION U2 +5V: 1 of 2 supply pin(s) too far"}])) == 2),
         ("rules: two transistors with one gate that meet source to drain block one way only, source to source both", "VIOLATION [pair-one-way] Q1" in twins_of("tw1", "S", "D") and "pair-one-way" not in twins_of("tw2", "D", "S")),
         ("rules: a chip on a net drawn with the earth symbol is not fed the wrong way round", "[supply-pin]" not in rules(xml("earth", {"U1": "X", "U2": "PD", "J1": "P"}, {"Earth": "U1.1/GND/power_in U2.1/RTN/power_out", "V": "U1.2/VDD/power_in J1.1"}))),
-        ("project scan: a new revision in the title block does not reopen a sheet, a new value does", (lambda m, f: [f.write_text(x, encoding="utf-8") and m(f) for x in ('(kicad_sch (title_block (rev "1")) (symbol (value "10k")))', '(kicad_sch (title_block (rev "2") (date "x")) (symbol (value "10k")))', '(kicad_sch (title_block (rev "2")) (symbol (value "12k")))')])(__import__("project_scan").read_mark, d / "rev.kicad_sch")[:2] == [hashlib.sha256(b'(kicad_sch (symbol (value "10k")))').hexdigest()] * 2),
+        ("project scan: a new revision or date in the title block does not reopen a sheet, a new value and a new fabrication note do", marks()),
         ("graph: an analogue supply below the digital one is a question", "analog-supply-low" in analog(2.5) and "analog-supply-low" not in analog(3.2)),
         ("rules: 0 ohm between the USB-C connector and its port controller is no wrong Rd, a lone 0 ohm to ground is", "usb-c-cc" not in rules(xml("cc0", {"J1": "USB-C", "R1": "0R", "U1": "PD"}, {"CC1": "J1.A5/CC1 R1.1", "C_CC1": "R1.2 U1.1/CC1"})) and "usb-c-cc" in rules(xml("cc1", {"J1": "USB-C", "R1": "0R"}, {"CC1": "J1.A5/CC1 R1.1", "GND": "R1.2"}))),
         ("decoupling: an ESD array without a capacitor is a question", "REVIEW U1 VBUS" in go("pcb_audit.py", "decoupling", board("esdarr", fp("U1", "USBLC6-2SC6", 10, 10, pad("1", "VBUS", 0, "VBUS", "power_in"), pad("2", "GND", 1, "GND", "power_in"), pad("3", "D", 2, "IO")), cap))[1]),
@@ -1621,8 +1647,26 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         ("decoupling: a driver that rides on its own COM, a switch node and a drain typed as supply, and two grounds joined by 0 ohm need no capacitor to ground",
          "no capacitor" not in go("pcb_audit.py", "decoupling", board("ride", fp("U1", "DRV", 10, 10, pad("1", "VH", 0, "VDD", "power_in"), pad("2", "SWX", 1, "COM", "power_in"), pad("3", "SWX2", 2, "SW", "power_in"), pad("4", "DR", 3, "DRAIN", "power_in")), fp("C1", "1u", 11, 11, pad("1", "VH"), pad("2", "SWX", 1))))[1]
          and all(("no capacitor" in go("pcb_audit.py", "decoupling", board(f"tie{k}", fp("U1", "LDO", 10, 10, pad("1", "VX", 0, "VIN", "power_in"), pad("2", "GNDD", 1, "GND", "power_in")), fp("C1", "1u", 11, 11, pad("1", "VX"), pad("2", "/N", 1)), fp("R1", v, 20, 10, pad("1", "GNDD"), pad("2", "/N", 1))))[1]) == bad for k, (v, bad) in enumerate((("0", False), ("10k", True))))),
-        ("decoupling: a controller board soldered on as a whole brings its own capacitors, 7 mm at a switching regulator is a question", "VIOLATION" not in go("pcb_audit.py", "decoupling", board("ready", fp("U1", "WeAct_STM32 MiniCore", 10, 10, pad("1", "+5V", 0, "5V", "power_in")), cap))[1]
-         and "REVIEW U1" in go("pcb_audit.py", "decoupling", board("nearsw", fp("U1", "X", 4.3, 10, pad("1", "+3V3", 0, "VIN", "power_in"), pad("2", "S", 0, "SW", "output")), cap))[1]),
+        ("decoupling: a controller board soldered on as a whole brings its own capacitors, 7 mm at a switching regulator is a violation", "VIOLATION" not in go("pcb_audit.py", "decoupling", board("ready", fp("U1", "WeAct_STM32 MiniCore", 10, 10, pad("1", "+5V", 0, "5V", "power_in")), cap))[1]
+         and "VIOLATION U1" in go("pcb_audit.py", "decoupling", board("nearsw", fp("U1", "X", 4.3, 10, pad("1", "+3V3", 0, "VIN", "power_in"), pad("2", "S", 0, "SW", "output")), cap))[1]),
+        ("netlist from a board without names: a template reference of a repeated sheet and a symbol without identity lend their pins to nobody else", lent_right()),
+        ("rules: VDD_CORE and a switch node are no far ground, LOAD-1 is no negative supply, VBAT_SENSE is no supply", [Netlist(xml(f"fg{k}", {"U1": "X", "Q1": "2N7002", "L1": "10u", "C1": "1u", "J1": "B"}, {n: "U1.1/GND/power_in C1.1 " + rest, "+5V": "U1.2/VDD/power_in"})).is_gnd(n) for k, (n, rest) in enumerate((("VDD_CORE", ""), ("NODE", "L1.1"), ("NODE", "Q1.3/D"), ("FAR", "J1.1")))] == [False, False, False, True]
+         and [bool(__import__("netlist_rules").LIVE_NAME.match(n)) for n in ("VCC_ISO", "VBUS_PROT", "+5V", "AMP_-5V", "MAIN_12V", "LOAD-1", "VBAT_SENSE", "VBUS_DET", "VIN_EN", "VSYNC")] == [True] * 5 + [False] * 5),
+        ("rules: V+ and V- on one negative rail is a short, VDD on EARTH too", "[supply-pin] U1" in rules(xml("vmm", {"U1": "TL071", "J1": "X"}, {"-5V": "U1.4/V-/power_in U1.7/V+/power_in J1.1"})) and "[supply-pin] U1" in rules(xml("vea", {"U1": "X", "J1": "P"}, {"EARTH": "U1.1/VDD/power_in J1.1"}))),
+        ("layout-diff: a planned move that did not happen fails also on an unchanged board, a planned pin opens its own net only", plan_holes()),
+        ("rules: back to back P channels with the resistor at the supply side are a question at most, a resistor without a value proves nothing",
+         "VIOLATION [fet-reversed]" not in rules(xml("bb", {"Q1": "AO3401A", "Q2": "AO3401A", "R1": "100k", "U1": "M"}, {"VIN": "Q1.3/D/passive R1.1", "MID": "Q1.2/S/passive Q2.2/S/passive", "VOUT": "Q2.3/D/passive", "G": "Q1.1/G/input Q2.1/G/input R1.2 U1.1/OUT/output"}))),
+        ("rules: an ESD array whose pins are all called I/O does not join D+ and D-, a camera plug is no USB", "usb-crossed" not in rules(xml("io4", {"J1": "USB", "U1": "MCU", "U2": "SRV05-4 ESD"}, {"A": "J1.1/D+/bidirectional U2.1/IO/passive U1.1/D+/bidirectional", "B": "J1.2/D-/bidirectional U2.3/IO/passive U1.2/D-/bidirectional", "NC1": "U2.4/IO/passive", "NC2": "U2.6/IO/passive"}))
+         and "usb-crossed" not in rules(xml("camx", {"J1": "MIPI CAM", "U1": "STM32G431"}, {"A": "J1.1/D+/bidirectional U1.33/PA11/bidirectional"}))),
+        ("rules: a VOUT of a converter with passive pins is a signal, of a regulator a supply", [Netlist(xml(f"vo{k}", {"U1": "X", "C1": "1u"}, {"OUT": "U1.1/VOUT/passive C1.1", "GND": "U1.2/GND/passive C1.2", "+5V": f"U1.3/{f}/passive"})).is_supply("OUT") for k, f in enumerate(("VDD", "VIN"))] == [False, True]),
+        ("rules: BAT_GND and 48V_GND are grounds", all(__import__("netlist_rules").is_ground(n) for n in ("BAT_GND", "MOT_GND", "48V_GND", "RS485_GND"))),
+        ("rules: names that differ only by the sign in the middle are different lines", "mate-names" in rules(xml("sg1", {"J1": "H", "U1": "X"}, {"GND": "J1.1 U1.1/GND/power_in", "USB_D+_CON": "J1.2", "MAIN_-12V": "J1.3", "I2C-SDA": "J1.4"}), "--mate", xml("sg2", {"J9": "H", "U3": "X"}, {"GND": "J9.1 U3.1/GND/power_in", "USB_D-_CON": "J9.2", "12V": "J9.3", "I2C_SDA": "J9.4"}), "J1:J9") and "2 of 4 pins" in rules(str(d / "sg1.xml"), "--mate", str(d / "sg2.xml"), "J1:J9")),
+        ("rules: an input grounded through the plug is a question, a driven line is a violation", "REVIEW [mate-ground]" in plug("plin", "GND", "+5V", "GND", "B") and "VIOLATION [mate-ground]" in rules(xml("dr1", {"J1": "H", "U1": "X"}, {"GND": "J1.1 U1.1/GND/power_in", "LINE": "J1.2 U1.2/OUT/output"}), "--mate", xml("dr2", {"J9": "H", "U3": "X"}, {"GND": "J9.1 J9.2 U3.1/GND/power_in"}), "J1:J9")),
+        ("rules: transistors of unknown type must be equal to be a pair, and a pair is found behind its gate resistors", "pair-one-way" not in rules(xml("pu", {"Q1": "AAA", "Q2": "BBB", "U1": "M"}, {"A": "Q1.3/D", "M": "Q1.2/S Q2.3/D", "B": "Q2.2/S", "G": "Q1.1/G Q2.1/G U1.1/OUT/output"}))
+         and "pair-one-way" in rules(xml("pr", {"Q1": "2N7002", "Q2": "2N7002", "R1": "10", "R2": "10", "U1": "M"}, {"A": "Q1.3/D", "M": "Q1.2/S Q2.3/D", "B": "Q2.2/S", "G1": "Q1.1/G R1.1", "G2": "Q2.1/G R2.1", "DRV": "R1.2 R2.2 U1.1/OUT/output"}))),
+        ("values: a package name without a value stays a name; the clamp from EN to the supply holds nothing", plain_value("R_0402") == "R_0402" and "[floating-control]" in rules(xml("clv", {"U1": "MCU", "D1": "BAT54", "J1": "P"}, {"EN": "U1.1/EN/input D1.1/A", "+5V": "D1.2/K J1.1 U1.2/VDD/power_in"}))),
+        ("project scan: a parts list in the top folder belongs to the board beside it", (lambda o, a, b: o(Path("/r/bom.csv"), [a, b]) == [a])(__import__("project_scan").owners, Path("/r/controller.kicad_pcb"), Path("/r/sub/display.kicad_pcb"))),
+        ("outline: the radius of an arc does not depend on where its middle point lies", all(abs(__import__("pcb_audit")._arc_radius((10 * math.cos(a), 10 * math.sin(a)), (10 * math.cos(b), 10 * math.sin(b)), (10 * math.cos(c), 10 * math.sin(c))) - 10) < 1e-9 for a, b, c in ((0, 0.3, 3), (0, 1.5, 3), (0, 4, 5)))),
         ("rules: crossed USB is found behind an ESD array and at a controller pin that is named after its port", "usb-crossed" in rules(xml("esdx", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/I/O2", "OUT": "U2.4/I/O2 U1.33/PA11/bidirectional"}))
          and "usb-crossed" not in rules(xml("esdy", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/I/O2", "OUT": "U2.4/I/O2 U1.34/PA12/bidirectional"}))),
         ("rules: NRST of an STM32 with its capacitor is complete, on another chip it is a question, without anything a violation", "floating-control" not in rules(xml("rs1", {"U1": "STM32F030", "C1": "100n"}, {"R": "U1.1/NRST/input C1.1"}))

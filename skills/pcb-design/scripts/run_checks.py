@@ -176,7 +176,7 @@ def find_mates(nets: dict[str, Path]) -> list[tuple[str, str, str, str, int, int
     out, names = [], list(plugs)
     for i, a in enumerate(names):
         for b in names[i + 1:]:
-            if len(parts[a] & parts[b]) > 0.5 * min(len(parts[a]), len(parts[b])):
+            if len(parts[a] & parts[b]) > 0.5 * len(parts[a] | parts[b]):
                 continue  # two versions of one board: equal plugs, but not for each other
             pairs = [(sum(x[p] == y[p] and not x[p].startswith("unconnected") for p in x if p in y), r, s, max(len(x), len(y))) for r, x in plugs[a].items() for s, y in plugs[b].items()
                      if len({x[p] for p in x if x[p] == y.get(p) and not COMMON_NET.fullmatch(x[p])}) >= 2]

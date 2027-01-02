@@ -23,11 +23,12 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from pathlib import Path
 
-GROUND = re.compile(r"(?!.*(?:FLT|FAULT|SENSE|DET|OK$|LOSS))(?:(?:[ADPS]|(?:ISO|SEC|PRI|HV|LV|MCU|USB|CAN|ANA|DIG|PWR|SIG|CHASSIS|ANALOG|DIGITAL|POWER)_)?GND(?:A|D|PWR|REF|S)?|VSSA?)(?:$|[_\d])", re.I)
+GROUND = re.compile(r"(?!.*(?:FLT|FAULT|SENSE|DET|OK$|LOSS))(?:(?:[ADPS]|(?:ISO|SEC|PRI|HV|LV|MCU|USB|CAN|ANA|DIG|PWR|SIG|CHASSIS|ANALOG|DIGITAL|POWER|BAT|BATT|MOT|MOTOR|BUS|LOGIC|RS\d+|\d+V\d?)_)?GND(?:A|D|PWR|REF|S)?|VSSA?)(?:$|[_\d])", re.I)
 SMALL_FET = re.compile(r"SOT-?(?:23|323|363|523|723)|SC-?70", re.I)
 SUPPLY_PIN = re.compile(r"V\+|\+VS|VCC\w?|VDD\w*|VIN|VBAT|AVDD|AVCC")
 GROUND_PIN = re.compile(r"[ADP]?GND|VSS\w?|V-|-VS")
-LIVE_NAME = re.compile(r"^\+|^-(?!B)|^V(BUS|MOT|IN|BAT|CC|DD|M|SYS|PP|S)\b|^\d+V|NEG|VEE|-\d|\d+V\d*$|BAT\+", re.I)  # a supply, positive or negative, by its name
+MINUS = r"(?:^|[_/ ])-\d"  # -12V and AMP_-5V, but not LOAD-1
+LIVE_NAME = re.compile(r"(?!.*(?:SENS|DET|ADC|MON|GOOD|(?:^|_)(?:OK|EN|PG|FB|INT|ALERT)(?:$|_)))(?:^\+|^-(?!B)|^V(?:BUS|MOT|IN|BAT|CC|DD|M|SYS|PP|S)(?![A-Z])|^\d+V|.*(?:NEG|VEE|" + MINUS + r"|\d+V\d*$|BAT\+))", re.I)  # a supply, positive or negative, by its name
 BOOT_PIN = re.compile(r"V?B(?:OO)?ST\d?|BOOST\d?|V?BST_(?:BK|[A-D1-4])|BOOT_?[A-D0-4]?|CB(?:OOT)?|BS")
 SWITCH_NODE = re.compile(r"(?:SW|LX|PH|PHASE|VSW)(?:_?[A-D1-4])?|SH_?[A-D1-4]")
 TVS = re.compile(r"(?:SMAJ|SMBJ|SMCJ|SMDJ|P6SMB|P4SMA|SMF)(\d+(?:\.\d+)?)C?A", re.I)
@@ -58,6 +59,8 @@ def plain_value(value: str) -> str:
     if not (m := re.match(r"(R|C|L|RES|CAP|IND)_(?=\d)", value)):
         return value
     words = [w for w in value[m.end():].split("_") if w]
+    if words and len(words) == 1 and PACKAGE.fullmatch(words[0]):
+        return value  # a package and no value
     while len(words) > 1 and PACKAGE.fullmatch(words[0]):
         words.append(words.pop(0))  # R_0603_10k
     if m[1][0] == "R" and re.fullmatch(r"0\d+", words[0]):
@@ -241,12 +244,14 @@ class Netlist:
                 return False
             if any(t.startswith("power_out") and not fn.endswith("-") for _, _, fn, t in rows):
                 return False
+            if any(self.is_a(r, "L") or self.is_a(r, "Q") and re.fullmatch(r"[DGCB]\d?|DRAIN|GATE|COLLECTOR|BASE", fn, re.I) for r, _, fn, _ in rows):
+                return False  # a coil or the switched end of a transistor: a switch node, no ground
             return not any(f == fn and n != name and GROUND.match(self.sheet_short(n)) for r, fn in chips for n, f, _ in self.pins[r].values())
 
         self.far_ground = {n for n, rows in self.net.items() if far(n, rows)}
         # Many makers deliver symbols whose pins are all "passive": there the names of the pins must tell which net is a supply.
         self.fed_by_name = {n for r in self.pins if self.is_a(r, "U") and not any(t.startswith("power") for *_, t in self.pins[r].values())
-                            for n, fn, _ in self.pins[r].values() if re.fullmatch(r"[ADP]?VCC\w?|[ADP]?VDD\w*|VCCIO|VIN|VIN_\d\w*|VOUT|VBAT", fn) and not n.startswith("unconnected") and not any(t.startswith("power") for *_, t in self.net[n])}
+                            for n, fn, _ in self.pins[r].values() if re.fullmatch(r"[ADP]?VCC\w?|[ADP]?VDD\w*|VCCIO|VIN_\d\w*|VBAT" + (r"|VIN|VOUT" if {"VIN", "VOUT"} <= {f for _, f, _ in self.pins[r].values()} and len(self.pins[r]) <= 8 or re.search(r"regulator|\bLDO\b|DC-?DC|converter|\bbuck|\bboost", self.about[r], re.I) and not re.search(r"\bADC\b|\bDAC\b|analog", self.about[r], re.I) else ""), fn) and not n.startswith("unconnected") and not any(t.startswith("power") for *_, t in self.net[n])}
         if not self.raw_net or not self.all_value:
             raise Uncheckable(f"no components/pins in {path} (is this a KiCad XML netlist?)")
 
@@ -287,12 +292,14 @@ def check_supply_pins(d: Netlist):
         for pin, (net, fn, _) in d.pins[ref].items():
             if fn in ("V-", "-VS"):
                 name = d.sheet_short(net)
-                minus = re.search(r"^-|NEG|VEE|-\d", name, re.I)
+                minus = re.search(r"^-|NEG|VEE|" + MINUS, name, re.I) and not any(f in ("V+", "+VS") and n == net for n, f, _ in d.pins[ref].values())
                 fed = any(SUPPLY_PIN.fullmatch(f) or t.startswith("power_out") for _, _, f, t in d.net[net])  # its own V+ counts too
                 if minus or not (fed or LIVE_NAME.search(name)):
                     continue  # the negative supply of an amplifier
             if GROUND_PIN.fullmatch(fn) and re.match(r"EARTH", d.sheet_short(net), re.I):
                 continue  # drawn with the earth symbol: a ground, but never counted as the return of a capacitor
+            if SUPPLY_PIN.fullmatch(fn) and re.match(r"EARTH", d.sheet_short(net), re.I):
+                yield "VIOLATION", "supply-pin", ref, f"pin {pin} ({fn}) is on net {d.sheet_short(net)}"
             if GROUND_PIN.fullmatch(fn) and re.search(r"(COM|RTN|NEG|DCN|_N|-|0V|GND\w*|VSS\w*)$", short(net), re.I) and any((SUPPLY_PIN.fullmatch(f) or t.startswith("power") and not GROUND_PIN.fullmatch(f)) and n != net and not d.is_gnd(n) and any(d.is_a(r, "C") and n in d.others(r, net) for r, *_ in d.net[net]) for n, f, t in d.pins[ref].values()):
                 continue  # its own supply is buffered against this net: a part that rides on another potential
             if (SUPPLY_PIN.fullmatch(fn) and d.is_gnd(net)) or (GROUND_PIN.fullmatch(fn) and d.is_supply(net)):
@@ -364,7 +371,7 @@ def check_fet_sides(d: Netlist):
         if not d.is_a(ref, "Q") or not (g and s and dr) or s == dr or len(d.pins[ref]) > 9:
             continue
         kind = fet_type(d, ref)
-        minus = any(re.search(r"^-|NEG|VEE|-\d", d.sheet_short(x), re.I) for x in (s, dr))  # below ground the sides change
+        minus = any(re.search(r"^-|NEG|VEE|" + MINUS, d.sheet_short(x), re.I) for x in (s, dr))  # below ground the sides change
         series = any(d.is_a(r, "Q") and r != ref and f.startswith(("S", "D")) for r, _, f, _ in d.net[s])  # two in a row: the other one blocks
         if minus:
             pass
@@ -376,13 +383,14 @@ def check_fet_sides(d: Netlist):
             pulled = lambda net: {x for r, *_ in d.net[net] if d.is_a(r, "R") for x in d.others(r, net) if d.is_supply(x)}
             if g in pulled(dr) and pulled(s) and g not in pulled(s):
                 yield "VIOLATION", "fet-reversed", ref, f"level shifter with its gate on {d.sheet_short(g)}: the source must be on the line that is pulled up to {d.sheet_short(g)}, and that is the drain ({d.sheet_short(dr)})"
-        near = [g] + [x for r, *_ in d.net[g] if d.is_a(r, "R") and 0 <= (ohms(d.value[r]) or 0) < 1000 and len(d.pins[r]) == 2 for x in d.others(r, g) if x not in (s, dr) and not d.is_gnd(x) and not d.is_supply(x)]
-        tied = {x: d.letter(r) for n in near for r, *_ in d.net[n] if d.is_a(r, "(R|D)") and len(d.pins[r]) == 2 for x in d.others(r, n) if x in (s, dr)}
+        near = [g] + [x for r, *_ in d.net[g] if d.is_a(r, "R") and (v := ohms(d.value[r])) is not None and v < 1000 and len(d.pins[r]) == 2 for x in d.others(r, g) if x not in (s, dr) and not d.is_gnd(x) and not d.is_supply(x)]
+        ties = {(x, d.letter(r)) for n in near for r, *_ in d.net[n] if d.is_a(r, "(R|D)") and len(d.pins[r]) == 2 for x in d.others(r, n) if x in (s, dr)}
+        tied = {x: "R" if (x, "R") in ties else "D" for x, _ in ties}
         if dr in tied and s not in tied and not d.is_gnd(s) and not d.is_gnd(dr) and (kind == "P" or kind == "N" and tied[dr] == "D"):
-            if kind == "P" and tied[dr] == "D" and d.is_supply(g):  # charger with a power path: the gate is the charging supply, and its diode feeds the load
+            if kind == "P" and tied[dr] == "D" and d.is_supply(g) and not series:  # charger with a power path: the gate is the charging supply, and its diode feeds the load
                 yield "VIOLATION", "fet-reversed", ref, f"{d.sheet_short(g)} drives the gate and feeds {d.sheet_short(dr)} through a diode, and that side is the drain: the body diode passes it on to {d.sheet_short(s)} without control. The load belongs at the source, the battery at the drain"
                 continue
-            yield ("VIOLATION" if kind == "P" else "REVIEW"), "fet-reversed", ref, f"the {'resistor that turns it off' if tied[dr] == 'R' else 'clamp of its gate'} goes to the drain ({d.sheet_short(dr)}) and nothing goes to the source ({d.sheet_short(s)}): source and drain look swapped"
+            yield ("VIOLATION" if kind == "P" and not series else "REVIEW"), "fet-reversed", ref, f"the {'resistor that turns it off' if tied[dr] == 'R' else 'clamp of its gate'} goes to the drain ({d.sheet_short(dr)}) and nothing goes to the source ({d.sheet_short(s)}): source and drain look swapped" + (", unless it is one of two back to back, where the supply side is a usual place for it" if series else "")
         line, held = [g], False
         for n in line:  # through series resistors up to whatever drives the gate
             for r, *_ in d.net[n]:
@@ -417,9 +425,16 @@ def check_fet_sides(d: Netlist):
 def check_fet_pairs(d: Netlist):
     """Two equal transistors in a row with one gate signal are there to block both ways: source to source or drain to drain."""
     side = {r: {d.by_function(r, "S"): "source", d.by_function(r, "D"): "drain"} for r in d.value if d.is_a(r, "Q") and d.by_function(r, "S") and d.by_function(r, "D")}
+
+    def gates(r: str) -> set[str]:
+        """The gate net and the one behind its series resistor, without rails: two level shifters with their gates on 3.3 V are no pair."""
+        g = d.by_function(r, "G")
+        near = {g} | {x for q, *_ in d.net[g] if d.is_a(q, "R") and (v := ohms(d.value[q])) is not None and v <= 100 for x in d.others(q, g)} if g else set()
+        return {n for n in near if not d.is_gnd(n) and not d.is_supply(n)}
+
     for a in sorted(side):
         for b in sorted(side):
-            if a < b and d.by_function(a, "G") == d.by_function(b, "G") and fet_type(d, a) == fet_type(d, b):
+            if a < b and gates(a) & gates(b) and (fet_type(d, a) == fet_type(d, b) if fet_type(d, a) else d.value[a] == d.value[b]):
                 mid = set(side[a]) & set(side[b])
                 if len(mid) == 1 and len(side[a]) == len(side[b]) == 2 and not d.is_gnd(next(iter(mid))) and side[a][next(iter(mid))] != side[b][next(iter(mid))]:
                     yield "VIOLATION", "pair-one-way", a, f"{a} and {b} share their gate and meet {side[a][next(iter(mid))]} to {side[b][next(iter(mid))]} on {d.sheet_short(next(iter(mid)))}: both body diodes point the same way, so the pair never blocks that direction"
@@ -442,7 +457,7 @@ def check_transistor_pins(d: Netlist):
         back = "D" if "D" in kind else "C"
         fp = d.footprint[ref]
         tab = (re.search(r"TabPin(\d+)", fp) or ["", "2"])[1]
-        if re.search(r"TO-?2(47|64)-4", fp):
+        if re.search(r"TO-?2(47|64)-4", fp, re.I) and "TabPin" not in fp:
             tab = "1"  # D, S, Kelvin source, G
         if TAB_PACKAGE.search(fp) and not re.search(r"-[5-9](_|$)", fp) and fn.get(tab) in kind - {back}:
             yield "VIOLATION", "package-pinout", ref, f"pad {tab} is the tab of {fp.split(':')[-1]} and the symbol calls it {fn[tab]}; the tab of a transistor is its {'drain' if back == 'D' else 'collector'}, so the symbol has the wrong pin order"
@@ -600,11 +615,11 @@ def check_mates(d: Netlist, mates: list[tuple[Netlist, dict[str, str]]]):
         """SCL and M_SCL, 5V and +5V; never +12V and -12V or D+ and D-."""
         def norm(n: str) -> str:
             n = n.upper()
-            n = ("MINUS_" if n.startswith("-") else "") + n.lstrip("+-")
-            n = re.sub(r"\+$", "_POS", re.sub(r"-$", "_NEG", n))
+            n = re.sub(MINUS, lambda m: m[0].replace("-", "_MINUS_"), re.sub(r"^\+", "", n))
+            n = re.sub(r"\+(?=$|[_/ .])", "_POS", re.sub(r"-(?=$|[_/ .])", "_NEG", n))
             return re.sub(r"\W+", "_", n).strip("_")
         a, b = sorted((norm(n) for n in (a, b)), key=len)
-        return a == b or bool(a) and b.endswith("_" + a) and b != "MINUS_" + a
+        return a == b or bool(a) and b.endswith("_" + a) and not b.endswith("MINUS_" + a)
 
     for other, mapping in mates:
         for ref, far in mapping.items():
@@ -617,7 +632,9 @@ def check_mates(d: Netlist, mates: list[tuple[Netlist, dict[str, str]]]):
                 if d.is_gnd(a) != other.is_gnd(b) and not loose(a) and not loose(b) and (d.is_supply(a) or other.is_supply(b)):
                     yield "VIOLATION", "mate-ground", ref, f"pin {pin} is {short(a)} here and {short(b)} on {far} of the other board: a supply meets ground"
                 elif d.is_gnd(a) != other.is_gnd(b) and not loose(a) and not loose(b) and (line := short(b) if d.is_gnd(a) else short(a)) and not line.startswith("Net-(") and not re.search(r"DET|PRES|SENS|ID|CFG|CONF|SEL|STRAP|BOOT|ADDR|EN$|PLUG|SHIELD|CHASSIS|EARTH", line, re.I):
-                    yield "VIOLATION", "mate-ground", ref, f"pin {pin} is {short(a)} here and {short(b)} on {far} of the other board: a signal is held at ground"
+                    nl, net = (other, b) if d.is_gnd(a) else (d, a)  # an input may be grounded on purpose over there, a driven line or a bus may not
+                    hurt = _i2c_role(line) or any(t.startswith(("output", "power_out", "tri_state")) for *_, t in nl.net[net])
+                    yield ("VIOLATION" if hurt else "REVIEW"), "mate-ground", ref, f"pin {pin} is {short(a)} here and {short(b)} on {far} of the other board: a signal is held at ground" + ("" if hurt else "; right for an address, a mode, or a detect line")
                 elif not alike(short(a), short(b)) and not (loose(a) and loose(b)):
                     differ.append(f"{pin} ({'open' if loose(a) else short(a)} / {'open' if loose(b) else short(b)})")
             if differ:
@@ -701,11 +718,13 @@ def check_usb_path(d: Netlist):
             continue
         for pin, (net, fn, _) in sorted(d.pins[ref].items()):
             want, line = side(fn), [net]
+            if re.search(r"CSI|DSI|MIPI|LVDS|HDMI|CAM|RS-?485|\b485", f"{short(net)} {d.value[ref]} {d.about[ref]}", re.I):
+                continue
             if not want or net.startswith("unconnected") or (named := side(re.split(r"[/_.]", short(net))[-1])) and named != want:
                 continue  # check_usb has named it already
             for n in line:
                 line += [x for r, *_ in d.net[n] if d.is_a(r, "R") and (v := ohms(d.value[r])) is not None and v <= 100 or d.is_a(r, "(L|FB)") and len(d.pins[r]) == 2 for x in d.others(r, n) if x not in line and not d.is_gnd(x)]
-                line += [x for r, _, f, _ in d.net[n] if f and d.is_a(r, "(U|D)") and esd(r) for x, g, _ in d.pins[r].values() if g == f and x not in line and not d.is_gnd(x) and not x.startswith("unconnected")]  # in at one pin and out at its twin
+                line += [x for r, _, f, _ in d.net[n] if f and d.is_a(r, "(U|D)") and esd(r) if sum(g == f for _, g, _ in d.pins[r].values()) == 2 for x, g, _ in d.pins[r].values() if g == f and x not in line and not d.is_gnd(x) and not x.startswith("unconnected")]  # in at one pin and out at its twin
             wrong = [(r, f) for n in line for r, _, f, _ in d.net[n] if d.is_a(r, "U") and at_chip(r, f) not in (None, want) and not re.search(r"\bhub\b|switch|\bmux|ESD|protect", f"{d.value[r]} {d.about[r]}", re.I)]
             if wrong:
                 yield "VIOLATION", "usb-crossed", ref, f"pin {pin} ({fn}) arrives at {wrong[0][0]} pin {wrong[0][1]}"
@@ -741,7 +760,7 @@ def check_power_parts(d: Netlist, rails: dict):
                 elif switch and not any(x in switch or any(y in switch for r, *_ in d.net[x] if d.is_a(r, "R") and (v := ohms(d.value[r])) is not None and v <= 100 for y in d.others(r, x)) for _, x in caps):
                     yield "VIOLATION", "bootstrap", ref, f"pin {pin} ({fn}): {caps[0][0]} goes to {short(caps[0][1])} instead of the switch node, so the high-side switch cannot turn on"
             if re.fullmatch(r"~?\{?(?:EN|ENABLE|CHIP_PU|N?RST|N?RESET|RESETN|SHDN)\}?N?", fn, re.I) and "output" not in typ and not d.is_gnd(net) and not d.is_supply(net):
-                holds = [r for r, _, f, t in peers if d.letter(r) in "RUQJSKDPXC" and not d.is_a(r, "C") and not (d.is_a(r, "D") and all(x == net or d.is_gnd(x) for x, _, _ in d.pins[r].values())) or "output" in t]  # a clamp to ground holds nothing
+                holds = [r for r, _, f, t in peers if d.letter(r) in "RUQJSKDPXC" and not d.is_a(r, "C") and not (d.is_a(r, "D") and all(x == net or d.is_gnd(x) or f2 == "K" and d.is_supply(x) for x, f2, _ in d.pins[r].values())) or "output" in t]  # a clamp to ground holds nothing
                 if not holds and "no_connect" in typ:
                     yield "REVIEW", "floating-control", ref, f"pin {pin} ({fn}) is left open on purpose: right only if the datasheet names a pull inside the chip"
                 elif not holds and re.search(r"RST|RESET", fn, re.I) and (peers or typ == "passive"):

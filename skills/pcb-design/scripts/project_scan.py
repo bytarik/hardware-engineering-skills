@@ -53,7 +53,7 @@ def read_mark(path: Path) -> str:
         return sha(path)
     text = path.read_text(encoding="utf-8", errors="replace")
     for tag, blk in iter_top_blocks(text, {"title_block"}):
-        text = text.replace(blk, "", 1)
+        text = text.replace(blk, re.sub(r'\((date|rev)\s+("[^"]*"|[^\s()]*)\s*\)', "", blk), 1)
     return hashlib.sha256(re.sub(r"\s+", " ", text).encode("utf-8")).hexdigest()
 
 
@@ -265,7 +265,7 @@ def check_rules(pj: Project, pro: Path | None, where: str) -> dict[str, Any]:
         title = (re.match(r'\(rule\s+("[^"]*"|[^\s()]+)', rule) or ["", "?"])[1].strip('"')
         low = [float(m[2]) for m in re.finditer(r"\(constraint\s+(clearance|hole_clearance|edge_clearance|hole_to_hole)\s+\(min\s+([\d.]+)\s*mm\)", rule) if float(m[2]) < (CLASS_FLOOR if m[1] == "clearance" else 0.2)]
         if re.search(r"\(severity\s+(ignore|warning)\)", rule) or low:
-            everywhere = "(condition" not in rule
+            everywhere = "(condition" not in rule and bool(low or re.search(r"\(severity\s+ignore\)", rule))  # a new rule that only warns takes nothing away
             pj.add("VIOLATION" if everywhere else "REVIEW", "rule-exception", pj.rel(dru), f"custom rule '{title}' " + (f"allows {min(low):g} mm" if low else "turns a finding down") + (" on the whole board, because it has no condition" if everywhere else ": check that its condition names only the place it was written for"))
     return {"net_classes": classes, "minimums": {k: limits.get(k) for k in RULE_FLOOR}, "off": off, "custom_rules": dru.read_text(encoding="utf-8", errors="replace").count("(rule ") if dru.is_file() else 0,
             "text_variables": data.get("text_variables") or {}}
@@ -321,8 +321,8 @@ def owners(table: Path, boards: list[Path]) -> list[Path]:
     if named:
         longest = max(len(b.stem) for b in named)
         named = [b for b in named if len(b.stem) == longest]
-    near = {b: len(os.path.commonprefix([b.parent.parts, table.parent.parts])) for b in named or boards}
-    return [b for b, n in near.items() if n == max(near.values())]
+    steps = {b: len(b.parent.parts) + len(table.parent.parts) - 2 * len(os.path.commonprefix([b.parent.parts, table.parent.parts])) for b in named or boards}
+    return [b for b, n in steps.items() if n == min(steps.values())]
 
 
 def scan_board(pj: Project, pcb: Path, files: list[Path], netlists: list[Path]) -> dict[str, Any]:
