@@ -14,7 +14,7 @@ Every included Python script runs on **Python 3.10+ standard library only** (zer
 
 | Skill | Version | Scope | Scripts |
 |---|---|---|---|
-| **[`skills/pcb-design`](skills/pcb-design/SKILL.md)** | `1.1.0` | 11-phase (Phase 0–10) PCB/PCBA engineering: requirements & compliance, dynamic regional sourcing & canonical datasheets, component selection/AVL, schematic & SPICE/single-fault simulation, stackup & rules, placement & mechanics, power/thermal/PDN, routing physics, EMC/ESD/HV isolation, adversarial review, field post-mortems, DFM/DFA/DFT & SHA-256 release manifests, and bench bring-up. | 9 stdlib scripts |
+| **[`skills/pcb-design`](skills/pcb-design/SKILL.md)** | `1.2.0` | 11-phase (Phase 0–10) PCB/PCBA engineering: requirements & compliance, dynamic regional sourcing & canonical datasheets, component selection/AVL, schematic & SPICE/single-fault simulation, unified board-graph C1–C7 verification (*experimental*), stackup & rules, placement & mechanics, power/thermal/PDN, routing physics, EMC/ESD/HV isolation, adversarial review, field post-mortems, DFM/DFA/DFT & SHA-256 release manifests, and bench bring-up. | 18 stdlib scripts |
 | **[`skills/hardware-product-engineering`](skills/hardware-product-engineering/SKILL.md)** | `1.0.0` | 6-gate commercial hardware product lifecycle: dynamic regional market & app-store review mining, 4-tier compliant research playbook, IP/regulatory/OSS license screening, customer discovery, Incoterms BOM triangulation, true net-contribution unit economics & FX shock modeling, 3-layer pre-silicon embedded firmware verification, IoT factory provisioning/signed OTA, and adversarial multi-model review. | 5 stdlib scripts |
 
 ## Installation
@@ -96,6 +96,7 @@ Risk-based routing keeps simple tasks fast (**Mode A**: `<= 2 layers, <= 30 V DC
 | `netlist_rules.py` | *Experimental* list-free schematic screening (reversed parts, swapped buses, USB-C CC, voltage limits) with printed coverage. Blind score so far: 2 of 22 faults, so it never replaces `intent_check.py` |
 | `copper_solver.py` | *Experimental* DC solver for pours, tracks, and vias: voltage drop, worst via share, and local current density with a grid error band |
 | `block_check.py` | Block workbook: datasheet limits, current tree, regulator/switch/bridge/filter/clamp calculations, and copper paths found from the netlist; reports whatever nobody calculated |
+| `board_graph.py` (+ `bg_checks.py`, `bg_physics.py`, `bg_postlayout.py`) | *Experimental* unified C1–C7 board-graph engine: integrity & provenance, interface/back-feed/rise-time, MNA + coupled whole-board power solver, derating/component stress, dynamics + embedded `libngspice` DC/AC/`.tran` cross-checks + ST AN2867 crystals, coupled electro-thermal/runaway, and PCB copper/2D-KCL/HV-clearance back-annotation + single-fault FMEA |
 | `run_checks.py` | Runs a JSON list of checks in parallel and writes one verdict plus JSON and SARIF reports |
 | `assembly_prep.py` | JLCPCB `cpl-fix` (rotation/centroid offset, orientation audit CSV, inch-scale trap rejection) and `lcsc-check` (live API or `--mock-json`) |
 | `datasheet_lookup.py` | Offline canonical OCM datasheet/errata/PCN URL builder & 4-region distributor/search-query generator (`urls` and `bom-plan`) |
@@ -137,6 +138,10 @@ python3 -B skills/pcb-design/scripts/pcb_calc.py crystal --cl-pf 12 --cstray-pf 
 python3 -B skills/pcb-design/scripts/drc_audit.py drc design/gates/drc.json
 python3 -B skills/pcb-design/scripts/drc_audit.py gerber-match board.kicad_pcb release/gerbers.zip
 python3 -B skills/pcb-design/scripts/drc_audit.py bom-cpl-match release/bom.csv release/cpl.csv
+
+# Unified board-graph C1-C7 verification (experimental)
+python3 -B skills/pcb-design/scripts/board_graph.py draft design/net.xml --out design/board_graph.json
+python3 -B skills/pcb-design/scripts/board_graph.py check design/board_graph.json design/net.xml --board board.kicad_pcb
 
 # Currency-agnostic hardware unit economics
 python3 -B skills/hardware-product-engineering/scripts/unit_economics.py \

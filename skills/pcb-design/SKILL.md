@@ -14,7 +14,7 @@ compatibility: >-
   Designer; ngspice (macOS/Linux/Windows)
 metadata:
   author: bytarik
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # PCB Design & Verification (`pcb-design`)
