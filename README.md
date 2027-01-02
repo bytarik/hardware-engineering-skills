@@ -70,7 +70,7 @@ These scores belong to the code that was frozen for each round; what was added s
 
 | Skill | Use it for |
 |---|---|
-| [`pcb-design`](skills/pcb-design/SKILL.md) `1.3.0` | Reviewing or designing a board: wiring, power, heat, layout, EMC and ESD, fabrication files, bring-up. 11 phases for a critical board, one script for a quick question. |
+| [`pcb-design`](skills/pcb-design/SKILL.md) `1.3.1` | Reviewing or designing a board: wiring, power, heat, layout, EMC and ESD, fabrication files, bring-up. 11 phases for a critical board, one script for a quick question. |
 | [`hardware-product-engineering`](skills/hardware-product-engineering/SKILL.md) `1.0.0` | Turning a board into a product: market and review research, licences and regulation, multi-region BOM quotes, unit economics, firmware and factory checks. |
 
 Three things the agent is told to do differently:

@@ -275,9 +275,10 @@ def same_value(a: str, b: str) -> bool:
     def split(v: str) -> tuple[str, str, str]:
         v = re.sub(r"\s+", "", v.replace("µ", "u").replace("μ", "u").replace(",", "."))
         v = re.sub(r"Ω|Ω|[Oo][Hh][Mm][Ss]?", "ohm", v)
+        v = re.sub(r"^[Rr](?=\d+$)", "0R", v)  # R01 is 0.01 ohm
         m = re.fullmatch(r"(\d+)([pnumkKMGUPNRr])(\d+)()(F|H|f|h|ohm)?", v) or re.fullmatch(r"(\d+(?:\.\d+)?)([pnumkKMGUPN]?)()(R|r)?(F|H|f|h|ohm)?", v)
         if not m:
-            return v.lower(), "", ""
+            return re.sub(r"^(\d+(?:\.\d+)?)M(?=[\d\W]|R|ohm|$)", r"\1MEGA", v).lower(), "", ""  # 10M 1% is not 10m 1%
         prefix = {"K": "k", "U": "u", "P": "p", "N": "n", "R": "", "r": ""}.get(m[2], m[2])
         return f"{float(m[1] + ('.' + m[3] if m[3] else '')):g}", prefix, "ohm" if m[4] or m[2] in ("R", "r") else (m[5] or "").lower()
     (na, pa, ua), (nb, pb, ub) = split(a), split(b)

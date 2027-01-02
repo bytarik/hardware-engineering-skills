@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -80,7 +81,7 @@ class Nets:
         def pulled(r: str) -> str:
             """For a twin: a resistor to ground and one to the supply are different neighbours, two gate resistors are not."""
             far = onward(r)[4:]
-            return f" to {far}" if GROUND.match(far) or re.match(r"\+|V(CC|DD)", far) else ""
+            return f" to {far}" if GROUND.match(far) or re.match(r"\+|V(CC|DD|BAT|BUS|SYS|IN|PP|AA)|\d+V\d*(_|$)", far, re.I) else ""
 
         # for a twin the name of the pin counts without its channel: OUT1 and OUT2 of one driver are the same kind of neighbour, K and A are not
         two = lambda r: bool(re.match(r"(R|L|C|F|FB)\d", r))  # either way round is the same
@@ -152,19 +153,20 @@ class Texts:
 
 
 def has_quote(quote: str, text: str) -> bool:
-    """Every piece of the quote, split at '...', occurs in the text in this order and near the one before."""
+    """Every piece of the quote, split at '...', occurs in the text in this order, each at most 400 characters after the one before."""
     pieces = [x for x in (plain(x) for x in re.split(r"\.\.\.|…", quote)) if x]
-    start = -1
-    while pieces and (start := text.find(pieces[0], start + 1)) >= 0:
-        at = start + len(pieces[0])
-        for piece in pieces[1:]:
-            to = text.find(piece, at, at + 400 + len(piece))  # a few table rows, not another chapter
-            if to < 0:
-                break
-            at = to + len(piece)
-        else:
-            return True
-    return False
+    if not pieces:
+        return False
+    found = lambda piece: [m.start() for m in re.finditer(f"(?={re.escape(piece)})", text)]
+    ends = [at + len(pieces[0]) for at in found(pieces[0])]
+    for piece in pieces[1:]:  # keep every place where the quote can go on, the first one may be a dead end
+        after = []
+        for at in found(piece):
+            k = bisect_right(ends, at)
+            if k and at - ends[k - 1] <= 400:  # a few table rows, not another chapter
+                after.append(at + len(piece))
+        ends = after
+    return bool(ends)
 
 
 def has_number(value: Any, quote: str, name: str = "") -> bool:
@@ -172,15 +174,17 @@ def has_number(value: Any, quote: str, name: str = "") -> bool:
     want = [float(v) for v in (value if isinstance(value, list) else [value]) if isinstance(v, (int, float))]
     scale = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "μ": 1e-6, "m": 1e-3, "": 1.0, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9}
     unit = r"([pnuµμmkKMG]?)(V|A|W|F|Hz|H|s|S|J|C|Ω|Ω|[Oo]hms?)(?![A-Za-z])"
-    text = quote.replace(",", ".").replace("−", "-").replace("–", "-")
-    got = [(float(m[2]), m[1] or "", m[3], "ohm" if m[4] and m[4].lower()[0] in "oΩΩω" else (m[4] or "").lower()) for m in re.finditer(rf"([-±]|\+/-)?\s?(?<![\d.\w])(\d+(?:\.\d+)?)(?:\s?{unit})?", text)]
-    column = {scale[p] for p, _ in re.findall(rf"(?<![A-Za-z\d])(?<!\d\s){unit}", text)}  # a table gives the unit once, at the end of the row
+    text = QUIET.sub(" ", quote.replace(",", ".").replace("−", "-").replace("–", "-"))
+    kind_of = lambda u: "ohm" if u and u.lower()[0] in "oΩΩω" else (u or "").lower()
     suffix = re.search(r"_(p|n|u|m|k|mega)?(v|a|w|f|hz|h|s|ohm|j|c|a2s)(_(min|max|typ))?$", name.lower())
+    own_kind = suffix[2] if suffix and suffix[2] != "a2s" else ""
+    got = [(float(m[2]), m[1] or "", m[3], kind_of(m[4])) for m in re.finditer(rf"((?<!\d)(?<!\d )[-±]|\+/-)?\s?(?<![\d.\w])(\d+(?:\.\d+)?)(?:\s?{unit})?", text)]
+    column = {scale[p] for p, u in re.findall(rf"(?<![A-Za-z\d/°])(?<!\d\s){unit}", text) if not own_kind or kind_of(u) == own_kind}  # a table gives the unit once, at the end of the row
     mine = [scale[{"mega": "M", None: ""}.get(suffix[1], suffix[1])] if suffix else 1.0] if name else None  # the unit that the name of the fact promises
 
     def fits(w: float) -> bool:
         for num, sign, prefix, kind in got:
-            if (w < 0 and not sign) or (kind and suffix and suffix[2] != "a2s" and kind != suffix[2]):
+            if (w < 0 and not sign) or (kind and own_kind and kind != own_kind):
                 continue  # 50 Hz is no current
             units = [scale[prefix]] if prefix is not None else sorted(column) or [*(mine or []), 1.0]  # without any unit: in that of the fact, or the plain one (0.725 ohm for 725 mohm)
             for own in mine or [1.0, 1e-3, 1e-6, 1e3, 1e6]:
@@ -306,7 +310,8 @@ def compare_graph(entries: dict[str, Any], graph: dict[str, Any]) -> list[tuple[
             if isinstance(spec, dict) and spec.get("five_v_tolerant"):
                 row = next((p for pad, p in pins.items() if key == pad), None) or next((p for p in pins.values() if key.upper() in re.split(r"[/ ]", str(p.get("name")).upper())), {})
                 quote = str(row.get("quote") or "")
-                if re.search(r"(?<![A-Za-z])T[TC](_\w+)?(?![A-Za-z])(?!\s*=)|\b(not|non|no)\b[^.;]{0,20}(tolerant|5(\.\d)?\s?V)", quote, re.I if "toler" in quote.lower() else 0):
+                denied = re.search(r"\b(not|non)\b[^.;,]{0,20}(tolerant|5(\.\d)?\s?V)", quote, re.I)
+                if denied or re.search(r"(?<![A-Za-z])T[TC](_\w+)?(?![A-Za-z])(?!\s*[=<>≤≥:])", quote):
                     out.append(("VIOLATION", "not-tolerant", f"{ref}.{key}: the graph calls it 5 V tolerant, its quote says otherwise ('{quote[:60]}')"))
                 elif not re.search(r"(?<![A-Za-z])FT(_\w+|f|a)?(?![A-Za-z])|5(\.\d)?[\s-]?V|tolerant|independent of V", quote):
                     loose.append(f"{ref}.{key}")

@@ -236,6 +236,8 @@ def check_transistor_pins(d: Netlist):
             yield "REVIEW", "package-pinout", ref, f"pad 1 of {fp.split(':')[-1]} is the {'source' if back == 'D' else 'emitter'} in the symbol; nearly all such parts have the {'gate' if back == 'D' else 'base'} there, compare with the datasheet"
         elif re.search(r"SOT-?23(-3)?(_|$)", fp) and fn.get("3") in kind - {back}:
             yield "REVIEW", "package-pinout", ref, f"pad 3 of a three-pin SOT-23 is nearly always the {'drain' if back == 'D' else 'collector'}, the symbol calls it {fn['3']}; compare with the datasheet"
+        elif re.search(r"SOT-?23(-3)?(_|$)", fp) and len(fn) == 3 and fn.get("1") in ("S", "E"):
+            yield "REVIEW", "package-pinout", ref, f"pad 1 of SOT-23 is the {'source' if back == 'D' else 'emitter'} in the symbol; nearly all such parts have the {'gate' if back == 'D' else 'base'} there, compare with the datasheet"
 
 
 HOLD_PIN = re.compile(r"[~/]?\{?/?(DE|N?RE|RE[_/]?N|RE#|OE\d?|N?OE|TXEN|EN\d?|ENABLE|STBY?|SLEEP|N?SLP|INH|SHDN|SHUTDOWN)\}?N?", re.I)
@@ -274,6 +276,29 @@ def check_reset_levels(d: Netlist):
             yield "REVIEW", "reset-level", ref, f"{short(net)}: DE and RE are joined and only {drive[0]} drives them. Inside the chip DE is usually pulled down and RE up, so during reset the level lies in between and the driver may hold the bus: add 1k to 10k to ground"
         else:
             yield "REVIEW", "reset-level", ref, f"{short(net)}: only {drive[0]} drives {', '.join(sorted(names))}; during its reset the level comes from a pull inside {ref}, if the datasheet names one"
+
+
+SWITCH_PIN = re.compile(r"IN_?\d?[AB]?|[HL]IN_?\d?|IN[HL]_?[A-C\d]?|PWM_?\d?|N(EN|SHDN|STBY|OFF)|(EN|SHDN|STBY|SLEEP|OFF)_?[NB]|ON|ON_?OFF|CTRL", re.I)
+PORT_PIN = re.compile(r"P[A-K]\d{1,2}|(GP)?IO_?\d{1,2}|GP\d{1,2}|P\d[._]\d{1,2}", re.I)
+
+
+def check_boot_pins(d: Netlist):
+    """Pins of a controller that switch something on. Its boot ROM may drive some of them, and only the datasheet tells which."""
+    for ref in sorted(d.value):
+        ports = {p: (n, re.split(r"[/ ]", f)[0]) for p, (n, f, _) in d.pins[ref].items() if PORT_PIN.fullmatch(re.split(r"[/ ]", f)[0])}
+        if not d.is_a(ref, "U") or len(ports) < 3:
+            continue
+        found = []
+        for net, name in sorted(ports.values(), key=lambda x: x[1]):
+            if d.is_gnd(net) or d.is_supply(net):
+                continue
+            reach = {net} | {x for r, *_ in d.net[net] if d.is_a(r, "R") for x in d.others(r, net) if not d.is_gnd(x) and not d.is_supply(x)}
+            to = sorted({r for n in reach for r, _, f, t in d.net[n] if r != ref and ((d.is_a(r, "Q") and re.fullmatch(r"(G|GATE|B|BASE)_?\d?", f, re.I))
+                         or (d.is_a(r, "U") and not t.startswith(("output", "power")) and any(HOLD_PIN.fullmatch(x) or SWITCH_PIN.fullmatch(x) for x in (f, *re.split(r"[/ ]", f)))))})
+            if to:
+                found.append(f"{name} ({d.sheet_short(net)} to {', '.join(to)})")
+        if found:
+            yield "REVIEW", "boot-pins", ref, f"{len(found)} pin(s) switch something: {', '.join(found[:12])}" + (f" and {len(found) - 12} more" if len(found) > 12 else "") + ". Look up in its boot chapter and reset table that none of them is driven or pulled to the ON level before your firmware runs"
 
 
 def check_packs(d: Netlist):
@@ -525,7 +550,7 @@ def main() -> int:
         if args.rails and (not isinstance(rails, dict) or not rails or any(not isinstance(v, list) or len(v) not in (2, 3) for v in rails.values())):
             raise Uncheckable("rails.json must map a regex to [min, max] or [min, max, surge]")
         stat: Counter = Counter()
-        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_transistor_pins(d), *check_reset_levels(d), *check_packs(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
+        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_transistor_pins(d), *check_reset_levels(d), *check_packs(d), *check_boot_pins(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
         if rails:
             found += check_voltage(d, rails, read_bom(args.bom) if args.bom else {}, stat)
     except (Uncheckable, OSError, ValueError, re.error, ET.ParseError) as exc:

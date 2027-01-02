@@ -15,6 +15,7 @@ from netlist_rules import (
     Uncheckable,
     check_channels,
     check_fets,
+    check_boot_pins,
     check_packs,
     check_reset_levels,
     check_transistor_pins,
@@ -343,6 +344,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
             *check_transistor_pins(nl),
             *check_reset_levels(nl),
             *check_packs(nl),
+            *check_boot_pins(nl),
             *check_i2c(nl, []),
             *check_usb(nl),
             *check_power_parts(nl, rails_map),
@@ -1768,6 +1770,7 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
             v_hi_map.setdefault(nname, max(0.0, v))
 
     res_checked = cap_checked = res_seen = cap_seen = 0
+    pack_heat: dict[str, list[tuple[float, float]]] = defaultdict(list)  # pack -> (watts, rating) of each element
     unrated: list[str] = []
     loose_caps: list[str] = []
     shunts: list[str] = []
@@ -1822,6 +1825,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
             if ta_max > 70.0:
                 p_max *= max(0.01, (155.0 - ta_max) / 85.0)
             watts = dv * dv / rv
+            if "@" in ref:
+                pack_heat[ref.split("@")[1]].append((watts, p_max))
             if dv > v_max or watts > p_max:
                 add("VIOLATION", target_block or "board", "resistor-stress",
                     f"{ref} {cn.value} ({size}): {dv:.3g} V, {1e3 * watts:.3g} mW exceeds limit ({v_max:g} V, {1e3 * p_max:.0f} mW)")
@@ -1880,6 +1885,10 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
         add("MISSING", target_block or "board", "resistor-unrated", f"{', '.join(bare_res[:8])}: more than 50 mW is possible and neither the footprint nor p_max_w tells the rating")
     if unrated:
         add("REVIEW", target_block or "board", "cap-unrated", f"{len(unrated)} capacitor(s) on known rails have no voltage rating in the value or limits.v_abs_max: {', '.join(unrated[:8])}")
+    for pack, rows in sorted(pack_heat.items()):
+        total, one = sum(w for w, _ in rows), rows[0][1]
+        if len(rows) > 1 and total > 2.0 * one:
+            add("REVIEW", target_block or "board", "pack-heat", f"{pack}: {len(rows)} elements make {1e3 * total:.0f} mW together in one body, each is rated about {1e3 * one:.0f} mW; look up the limit of the whole pack")
     if not blocks_checked and not res_checked and not cap_checked:
         note_if_nothing_checked(g, add, "c4", "no power block, resistor, or capacitor could be judged")
     return _summarize("c4_stress", "C4 Absolute-Max Stress, Derating & Protection", findings,

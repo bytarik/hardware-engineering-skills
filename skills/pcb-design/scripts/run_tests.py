@@ -1157,7 +1157,8 @@ def test_project_scan(d: Path) -> list[tuple[str, bool]]:
          has(scan("par1", swap(pcb=pcb(part("R101", "10k"), part("U1", "CHIP"), part("C5", "1u")))), 1, "[parts-missing]", "R201", "[parts-extra]", "C5")
          and has(scan("par2", swap(pcb=pcb(part("R101", "47"), part("R201", "10k", "L:G"), part("U1", "CHIP", attr="smd dnp")))), 1, "R101 (10k / 47)", "R201 (L:F / L:G)", "[dnp-differs]")),
         ("project scan: 47uF and 47u are the same value, 47 and 51 are not", (lambda m: m.same_value("47µF", "47u") and m.same_value("100 nF", "100n") and m.same_value("4k7", "4K7") and not m.same_value("47", "51") and not m.same_value("10p", "10u") and not m.same_value("10m", "10M") and not m.same_value("10uF", "10uH") and m.same_value("10R", "10") and not m.same_value("4k7", "4k99")
-         and m.same_value("10mR", "10 mOhm") and m.same_value("100NF", "100nF") and m.same_value("2R2", "2.2") and not m.same_value("10R", "10F") and not m.same_value("1.0R0", "1") and not m.same_value("4.7k5", "4k7"))(__import__("project_scan"))),
+         and m.same_value("10mR", "10 mOhm") and m.same_value("100NF", "100nF") and m.same_value("2R2", "2.2") and not m.same_value("10R", "10F") and not m.same_value("1.0R0", "1") and not m.same_value("4.7k5", "4k7")
+         and not m.same_value("10mOhm 1%", "10MOhm 1%") and not m.same_value("10m 1%", "10M 1%") and m.same_value("10k 1%", "10K 1%") and m.same_value("R01", "0.01R") and m.same_value("LM358M", "lm358m"))(__import__("project_scan"))),
         ("project scan: copper-to-hole test at 0 or at an odd 0.191 mm, hidden findings, and an ignored short are named, a silk rule is not",
          has(scan("r0", swap(pro=pro(0.0))), 0, "min_hole_clearance) is 0, so DRC does not test it") and has(scan("r1", swap(pro=pro(0.191, ("shorting_items", "silk_overlap"), 2))), 0, "0.191 mm", "lowered until DRC is quiet", "DRC ignores shorting_items", "2 DRC finding(s) are hidden")
          and "silk_overlap" not in scan("r1", {})[1] and "weak-rule" not in clean[1]),
@@ -1183,6 +1184,10 @@ def test_project_scan(d: Path) -> list[tuple[str, bool]]:
         ("project scan: a thin net class, a short reported as a warning, and a custom rule that lowers a distance are named",
          has(scan("soft", {**swap(pro=pro().replace('"clearance": 0.2', '"clearance": 0.05').replace('"rule_severities": {}', '"rule_severities": {"clearance": "warning"}', 1)), "m.kicad_dru": '(version 1)\n(rule "tight"\n  (constraint clearance (min 0.05mm)))\n(rule "fine"\n  (constraint clearance (min 0.5mm)))'}), 0, "net class Default keeps only 0.05 mm", "[rule-turned-down]", "custom rule 'tight' allows 0.05 mm") and "'fine'" not in scan("soft", {})[1]),
         ("project scan: a schematic without a board is scanned with its ERC rules", has(scan("nob2", {"m.kicad_sch": top, "sub/ch.kicad_sch": leaf, "m.kicad_pro": pro().replace('"erc": {"rule_severities": {}', '"erc": {"rule_severities": {"pin_to_pin": "ignore"}')}), 0, "[no-board-yet]", "3 parts, 3 sheet use(s)", "ERC ignores pin_to_pin")),
+        ("project scan: two revisions, a copper note on a sheet, and hidden ERC findings are named",
+         has(scan("rev", swap(sch=top.replace("70um", "35um").replace('(paper "A4")', '(paper "A4") (title_block (rev "v1.2"))', 1), pcb=good["m.kicad_pcb"][:-1] + '(title_block (rev "1.1")))', pro=pro().replace('"erc_exclusions": []', '"erc_exclusions": ["x"]'))), 0, "[revision-differs]", "[copper-note] m.kicad_sch", "1 ERC finding(s) are hidden")
+         and "revision-differs" not in scan("rev2", swap(sch=top.replace('(paper "A4")', '(paper "A4") (title_block (rev "v1.2"))', 1), pcb=good["m.kicad_pcb"][:-1] + '(title_block (rev "Rev 1.2")))'))[1]),
+        ("project scan: two boards with connectors of one size may plug together", "main J1 and top J4 (2x10)" in scan("mate", {"main/main.kicad_sch": sch(sym("J1", "2x10", "a")), "main/main.kicad_pro": pro(), "main/main.kicad_pcb": pcb(part("J1", "2x10")), "top/top.kicad_sch": sch(sym("J4", "x", "b", fp="L:Header_2x10")), "top/top.kicad_pro": pro(), "top/top.kicad_pcb": pcb(part("J4", "x", "L:Header_2x10"))}, "--all-boards")[1]),
         ("project scan: numbers of a KiCad 6 project come from its root sheet", "R7" in json.dumps(json.loads((scan("v6", {"m.kicad_sch": v6, "sub/ch.kicad_sch": flat, "m.kicad_pro": pro(), "m.kicad_pcb": pcb(part("R7", "10k"))}, "--out", str(d / "v6.json")), (d / "v6.json").read_text(encoding="utf-8"))[1])["boards"][0]["part_list"])),
         ("one command: the strict copy turns lowered, ignored, and hidden rules back on and leaves the project alone; an untouched project needs none", strict("s1", pro(0.0, ("shorting_items", "silk_overlap"), 2)) == (0.2, "error", "ignore", 0, True) and strict("s2", pro()) is None),
         ("one command: a net class without clearance, a short turned down to a warning, and a silenced ERC rule are checked strictly too",
@@ -1193,6 +1198,72 @@ def test_project_scan(d: Path) -> list[tuple[str, bool]]:
         ("one command: a folder is checked without a config, and what nobody checked is named", (lambda got: got[0] in (0, 1, 2) and "files" in got[1] and "NOT DONE    voltages, currents" in got[1] and "NOT DONE    pins against" in got[1] and "Traceback" not in got[2])(run("run_checks.py", folder("one", good)))
          and "2 boards could be meant" in run("run_checks.py", str(d / "two"))[1]),
         ("one command: a schematic without a board is checked as far as it goes", (lambda got: "NOT CHECKED layout: there is no board yet" in got[1] and "outline" not in got[1] and "Traceback" not in got[2])(run("run_checks.py", folder("nob", {k: v for k, v in good.items() if not k.endswith("_pcb")})))),
+    ]
+
+
+def test_one_command(d: Path) -> list[tuple[str, bool]]:
+    """run_checks.py on a folder, with a stand-in for kicad-cli, so that this also runs where KiCad is not installed."""
+    from types import SimpleNamespace
+    import run_checks as rc
+
+    def project(name: str, board: bool = True, **extra: str) -> Path:
+        root = d / name
+        (root / "sub").mkdir(parents=True)
+        pro = {"board": {"design_settings": {"rules": {"min_hole_clearance": 0.0}, "rule_severities": {}, "drc_exclusions": []}}, "net_settings": {"classes": [{"name": "Default", "clearance": 0.2}]}, "erc": {"rule_severities": {"pin_to_pin": "ignore"}, "erc_exclusions": []}}
+        files = {"m.kicad_pro": json.dumps(pro), "m.kicad_dru": "(version 1)", "sub/a.kicad_sch": '(kicad_sch (version 20250114) (uuid "leaf"))',
+                 "m.kicad_sch": '(kicad_sch (version 20250114) (uuid "r") (sheet (at 1 1) (size 9 9) (uuid "s1") (property "Sheetname" "A" (at 0 0 0)) (property "Sheetfile" "sub/a.kicad_sch" (at 0 0 0))))',
+                 **({"m.kicad_pcb": '(kicad_pcb (version 20241229) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))'} if board else {}), **extra}
+        for f, text in files.items():
+            (root / f).parent.mkdir(parents=True, exist_ok=True)
+            (root / f).write_text(text, encoding="utf-8")
+        return root
+
+    def config(root: Path, silent: tuple = (), cli: str | None = "kicad-cli") -> tuple[dict, list[str]]:
+        """auto_config with a kicad-cli that writes an empty report, except for the kinds in `silent`."""
+        work = d / f"{root.name}-work{len(list(d.iterdir()))}"
+        work.mkdir()
+        calls: list[str] = []
+
+        def fake(cmd, **kw):
+            if cmd[0] != "kicad-cli":
+                return subprocess.run(cmd, **kw)
+            out = Path(cmd[cmd.index("-o") + 1])
+            calls.append(out.name)
+            copies.update({p.relative_to(work / "strict").as_posix() for p in (work / "strict").rglob("*") if p.is_file()} if (work / "strict").is_dir() else ())
+            if out.stem not in silent:
+                out.write_text('{"violations": [], "unconnected_items": [], "sheets": []}' if out.suffix == ".json" else "<export/>", encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+
+        copies: set[str] = set()
+        mine = SimpleNamespace(**{k: v for k, v in vars(rc).items() if not k.startswith("__")})
+        scope = {**vars(rc), "find_kicad_cli": lambda: cli, "subprocess": SimpleNamespace(run=fake, TimeoutExpired=subprocess.TimeoutExpired)}
+        cfg = type(mine.auto_config)(rc.auto_config.__code__, scope, "auto_config", rc.auto_config.__defaults__)(root, None, work)
+        return {**cfg, "names": [c["name"] for c in cfg["checks"]], "copies": copies}, sorted(calls)
+
+    whole, calls = config(project("whole", **{"design/board-graph.json": "{}", "design/ledger.json": "{}", "design/intent.json": "{}", "design/baseline.xml": "<x/>", "design/change-plan.json": "{}", "design/baseline.kicad_pcb": "(kicad_pcb)", "docs/datasheets/a.txt": "x"}))
+    command = lambda cfg, name: " ".join(next(c["run"] for c in cfg["checks"] if c["name"] == name))
+    bare, _ = config(project("bare"))
+    lost, _ = config(d / "bare", ("drc", "strict-erc"))
+    none, no_calls = config(d / "bare", cli=None)
+    flat, flat_calls = config(project("flat", board=False))
+
+    def one(text: str, code: int) -> dict:
+        """run_one on a script that prints `text` and returns `code`."""
+        scope = {**vars(rc), "subprocess": SimpleNamespace(run=lambda *a, **k: SimpleNamespace(returncode=code, stdout=text.encode(), stderr=b""), TimeoutExpired=subprocess.TimeoutExpired)}
+        return type(rc.run_one)(rc.run_one.__code__, scope)({"name": "x", "run": ["ledger.py"]}, d, 5)
+
+    return [
+        ("one command, KiCad there: DRC, ERC, both strict runs, and every ledger of the project are on the list, and nothing is left undone",
+         {"files", "drc", "erc", "drc with the switched-off rules on", "erc with the switched-off rules on", "copper changes", "wiring", "calculation", "pins", "intent", "changes"} <= set(whole["names"]) and whole["undone"] == []
+         and calls == ["drc.json", "erc.json", "netlist.xml", "strict-drc.json", "strict-erc.json"]),
+        ("one command, KiCad there: the ledger gets the graph and the datasheets, the change check its plan", "--texts" in command(whole, "pins") and "docs" in command(whole, "pins") and "--graph" in command(whole, "pins") and "--plan" in command(whole, "changes")),
+        ("one command, KiCad there: the strict copy holds board, rules, and every sheet in its folder", {"m.kicad_pcb", "m.kicad_pro", "m.kicad_dru", "m.kicad_sch", "sub/a.kicad_sch"} <= whole["copies"]),
+        ("one command, KiCad there: a missing graph and ledger are undone work", len(bare["undone"]) == 2 and "board-graph.json" in bare["undone"][0] and "ledger.json" in bare["undone"][1] and "calculation" not in bare["names"]),
+        ("one command: a DRC or strict ERC without a report is undone work, not silence", any(t.startswith("DRC: kicad-cli wrote no report") for t in lost["undone"]) and any(t.startswith("ERC with the switched-off rules on") for t in lost["undone"]) and "drc" not in lost["names"] and "erc" in lost["names"]),
+        ("one command: without kicad-cli ERC, DRC, and wiring are undone work", no_calls == [] and any("kicad-cli is not installed" in t for t in none["undone"]) and any("no netlist" in t for t in none["undone"])),
+        ("one command: without a board the schematic gets its ERC and wiring, and DRC is not even tried", flat_calls == ["erc.json", "netlist.xml", "strict-erc.json"] and "erc" in flat["names"] and "wiring" in flat["names"] and "outline" not in flat["names"]),
+        ("one command: a crash with exit code 0 is an error, a failure without an error line shows its last line",
+         one("Traceback (most recent call last):\nboom", 0)["state"] == "ERROR" and one("something\nlast words", 1)["findings"][-1]["text"] == "last words" and one("fine\nlast words", 0)["findings"] == [] and len(one("VIOLATION a\nlast", 1)["findings"]) == 1),
     ]
 
 
@@ -1283,13 +1354,22 @@ def test_ledger(d: Path) -> list[tuple[str, bool]]:
          and "toleran" not in chk(lambda p: p["U1"]["pins"]["2"].update(quote="18 EN I/O FT_a"), base, "--graph", tolerant)[1]),
         ("ledger: a number counts with its sign and in the unit that the name of the fact promises",
          (lambda h: h(-12, "V_GS max -12 V") and not h(-12, "V_GS max 12 V") and not h(50, "50 uA", "i_max_a") and h(50, "50 A", "i_max_a") and h(0.05, "50 mA", "i_max_a") and h(35, "35 mOhm", "rds_hot_mohm") and not h(35, "35 Ohm", "rds_hot_mohm") and h(725, "RDSON at 100mA 0.725", "rds_hs_mohm")
-          and h(725, "RDSON at 100 mA 0.725", "rds_hs_mohm") and h(35, "35 mOhm", "rds_mohm_max") and not h(50, "50 Hz", "i_max_a") and not h(0.042, "VIN max at 10 mA: 42", "vin_max") and h(50, "Leakage 25 50 uA", "i_leak_ua"))(__import__("ledger").has_number)),
+          and h(725, "RDSON at 100 mA 0.725", "rds_hs_mohm") and h(35, "35 mOhm", "rds_mohm_max") and not h(50, "50 Hz", "i_max_a") and not h(0.042, "VIN max at 10 mA: 42", "vin_max") and h(50, "Leakage 25 50 uA", "i_leak_ua")
+          and h(42, "VIN max (10 V/us): 42", "vin_v_max") and h(42, "VIN max (10 V/us): 42", "vin_max") and h(725, "RDSON at 100  mA 0.725", "rds_hs_mohm") and not h(15000, "Supply current (mA) at TA = 25 °C: 15", "i_q_ma") and h(15, "Supply current (mA) at TA = 25 °C: 15", "i_q_ma")
+          and not h(0.042, "VIN max (10 V/ms): 42", "vin_v_max") and not h(-40, "Operating range 25-40 V", "v_min_v") and h(-40, "Operating range -40 to 25 V", "v_min_v"))(__import__("ledger").has_number)),
         ("ledger: 'not 5 V tolerant' is no proof of tolerance, and a case temperature TC is no pin type",
-         has(tol("PA0: not 5 V tolerant, max VDD + 0.3 V"), 1, "[not-tolerant] U1.EN") and not re.search(r"not-tolerant|tolerance-without", tol("5 V tolerant I/O (TC = 25 C)")[1]) and has(tol("EN I/O TC"), 1, "[not-tolerant] U1.EN")),
+         has(tol("PA0: not 5 V tolerant, max VDD + 0.3 V"), 1, "[not-tolerant] U1.EN") and not re.search(r"not-tolerant|tolerance-without", tol("5 V tolerant I/O (TC = 25 C)")[1]) and has(tol("EN I/O TC"), 1, "[not-tolerant] U1.EN")
+         and all(has(tol(q), 1, "[not-tolerant] U1.EN") for q in ("PA0: Not 5 V, max VDD + 0.3 V", "NON-5V I/O", "is not rated 5 V tolerant")) and not any("not-tolerant" in tol(q)[1] for q in ("No pull-up, 5 V tolerant", "5 V tolerant, TC <= 85 C", "FT, TC: 25 C"))),
         ("ledger: a few words on a scanned page are a watermark, not a text", (lambda m: not m.readable("Copyright 2024 Texas Instruments Incorporated Confidential") and m.readable("one two three four five six", 5))(__import__("ledger"))),
         ("ledger: a pull-up and a pull-down make no twins, two gate resistors from different outputs do",
          has(chk(lambda p: p["Q2"].update(same_as="Q1"), net("pulls", {**parts, "R5": "10k", "R6": "10k"}, {**nets, "G1": nets["G1"] + " R5.1", "G2": nets["G2"] + " R6.1", "GND": nets["GND"] + " R5.2", "+5V": "R6.2"})), 1, "[same-as] Q2 is not wired like Q1")
+         and all("same-as" in chk(lambda p: p["Q2"].update(same_as="Q1"), net(f"rail{v}", parts, {**nets, "DRV": "R3.2", v: "R4.2"}))[1] for v in ("VBAT", "24V", "3V3", "VSYS"))
          and "same-as" not in chk(lambda p: p["Q2"].update(same_as="Q1"), net("gates", parts, {**nets, "DRV": "R3.2", "DRV2": "R4.2"}))[1]),
+        ("ledger: quotes of several pieces go on after the piece before, and a fact with a doubtful entry is refused",
+         (lambda m: m.has_quote("A 1 ... B 2 ... C 3", m.plain("A 1 x B 2 y C 3")) and not m.has_quote("A 12 ... 2 B", m.plain("A 12 B")) and not m.has_quote("", "text") and m.has_quote("A ... B ... C", m.plain("A x B " + "y" * 250 + " B " + "z" * 250 + " C")) and not m.has_quote("A ... B ... C", m.plain("A x C y B")) and m.has_quote("rise 5 ... 7", m.plain("rise 5 none " + "x" * 900 + " rise 5 max 7")))(__import__("ledger"))
+         and has(chk(lambda p: p["U1"]["facts"].append({"name": "i", "value": None, "quote": "x"})), 1, "[fact-not-in-quote]") and go("check", str((d / "nop.json").write_text('{"parts": {}}', encoding="utf-8") and d / "nop.json"), base)[0] == 2),
+        ("ledger: what lies beside a pin on a large net or on ground is only its name, and a three-terminal part has no far end",
+         (lambda n: n.beside("U1", "3") == "GND" and n.beside("U1", "1") == "C1.1=1u to GND, R1.1=10k to EN" and n.beside("R3", "1") == "Q1.1=FET" and n.beside("U1", "9", True) == "BIG")(__import__("ledger").Nets(net("big", {**parts, **{f"C{k}": "1u" for k in range(2, 30)}}, {**nets, "BIG": "U1.9:X " + " ".join(f"C{k}.1" for k in range(2, 30))})))),
         ("ledger: two pieces of one quote must stand near each other", (lambda m: m.has_quote("EN rising ... 1.25", m.plain("EN rising threshold 1.25 V")) and not m.has_quote("EN rising ... 1.25", m.plain("EN rising " + "x" * 900 + " 1.25 V")))(__import__("ledger"))),
         ("ledger: a quote may come from another document, and is looked up there",
          has(chk(lambda p: p["U1"]["pins"]["2"].update(quote="ROM drives EN high", source="errata.pdf")), 0, "2 quote(s) found") and has(chk(lambda p: p["U1"]["pins"]["2"].update(quote="ROM drives EN high")), 1, "[false-quote]")),
@@ -1346,6 +1426,11 @@ def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
 
     series = lambda pull: run("netlist_rules.py", net(f"ser{len(pull)}", {"U1": "MCU", "U2": "XCVR", "R1": "100", "R2": "10k"}, {"A": "U1.1/PA1/bidirectional R1.1", "B": "R1.2 U2.2/STB/input" + pull, "GND": "U2.5/GND/power_in U1.9/GND/power_in" + (" R2.2" if pull else "")}))[1]
 
+    def sot(order: str) -> str:
+        f = Path(net(f"sot{order}", {"Q1": "X", "J1": "x"}, {f"N{k}": f"Q1.{k}/{fn} J1.{k}" for k, fn in enumerate(order, 1)}))
+        f.write_text(f.read_text(encoding="utf-8").replace("Package_SO:SOIC-8", "Package_TO_SOT_SMD:SOT-23"), encoding="utf-8")
+        return run("netlist_rules.py", str(f))[1]
+
     def tab(order: str) -> bool:
         f = Path(net(f"tab{order}", {"Q1": "X", "J1": "x"}, {f"N{k}": f"Q1.{k}/{fn} J1.{k}" for k, fn in enumerate(order, 1)}))
         f.write_text(f.read_text(encoding="utf-8").replace("Package_SO:SOIC-8", "Package_TO:TO-252-3_TabPin2"), encoding="utf-8")
@@ -1383,6 +1468,18 @@ def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
          "DE and RE are joined" in held("U2.2/~{RE}/input U2.3/DE/input") and "reset-level" not in held("U2.2/~{RE}/input U2.3/DE/input R1.1") and "only U1 drives STB" in held("U2.2/STB/input") and "reset-level" not in held("U2.2/RXD/input")),
         ("rules: a test point or a series resistor does not hold a line in reset, a pull behind the series resistor does, an output drives it",
          all("reset-level" in held(x) for x in ("U2.2/STB/input TP1.1", "U2.2/~{RE}/input U2.3/DE/input C1.1")) and "reset-level" in series("") and "reset-level" not in series(" R2.1") and "reset-level" not in held("U2.2/STB/input U3.1/Q/output")),
+        ("rules: controller pins that switch something on are listed once for the boot chapter, a clock line is not",
+         (lambda o: o.count("[boot-pins]") == 1 and "PA6 (EN3 to U8)" in o and "PB0 (DRV to Q1)" in o and "PA5" not in o)(run("netlist_rules.py", net("boot", {"U4": "STM32", "U8": "HSD", "Q1": "AO4292", "R1": "1k", "R2": "10k", "U9": "FLASH"}, {"EN3": "U4.1/PA6/bidirectional U8.1/IN1/input", "DRV": "U4.2/PB0/bidirectional R1.1", "G": "R1.2 Q1.4/G R2.1", "CLK": "U4.3/PA5/bidirectional U9.1/SCK/input", "GND": "R2.2 Q1.1/S U4.5/VSS/power_in U8.4/GND/power_in U9.4/GND/power_in", "D": "Q1.5/D U8.5/X"}))[1])),
+        ("rules: the pins of dual transistors and names with two functions count as switching pins too",
+         (lambda o: all(x in o for x in ("PA0 (N0 to Q1)", "PA1 (N1 to U2)", "PA2 (N2 to U2)", "PA3 (N3 to U2)", "PA4 (N4 to U2)")))(run("netlist_rules.py", net("boot2", {"U1": "MCU", "Q1": "DUAL", "U2": "BUCK"},
+             {f"N{k}": f"U1.{k + 1}/PA{k}/bidirectional {to}/input" for k, to in enumerate(("Q1.1/G1", "U2.1/EN|UVLO", "U2.2/nEN", "U2.3/SHDN_N", "U2.4/IN1|PWM"))}))[1])),
+        ("rules: the emitter on pad 1 of a SOT-23 is a question, the base there is not", "pad 1 of SOT-23 is the emitter" in sot("EBC") and "package-pinout" not in sot("BEC")),
+        ("rules: source on pad 1 and gate on pad 2 of a SOT-23 is a question, gate on 1 and source on 2 is not", "pad 1 of SOT-23 is the source" in sot("SGD") and "package-pinout" not in sot("GSD")),
+        ("rules: a CC pull-up of no known value, a divider on a capacitor, and a bad --mate argument", chk(1, "neither Rd nor a standard Rp", net("cc_rp", {"J1": "USB-C", "R1": "150k"}, {"CC1": "J1.A5/CC1 R1.1", "+5V": "R1.2"}))
+         and "on C1: " not in run("netlist_rules.py", net("dv", {"C1": "1uF 50V", "R1": "10k", "R2": "10k"}, {"VBUS": "R1.1", "M": "R1.2 R2.1 C1.1", "GND": "R2.2 C1.2"}), *rl)[1] and chk(0, "1/1 checked", net("dv2", {"C1": "1uF 50V", "R1": "10k", "R2": "10k"}, {"VBUS": "R1.1", "M": "R1.2 R2.1 C1.1", "GND": "R2.2 C1.2"}), *rl)
+         and chk(1, "cap-voltage] C1: 60.0 V", net("dv3", {"C1": "1uF 50V", "R1": "10k"}, {"VBUS": "R1.1 C1.1", "GND": "C1.2 R1.2"}), *rl) and chk(2, "--mate needs", ok, "--mate", ok)),
+        ("rules: I2C pulls to a rail without a plus sign count, a single DE pin is no joined pair, and an SCL net on a connector needs no pull here",
+         chk(0, "0 violations", net("i2c_v", {"U1": "EXP", "R1": "4.7k", "R2": "4.7k"}, {"VCC": "U1.9/VDD/power_in R1.1 R2.1", "/I2C_SCL": "R1.2 U1.1/SCL", "/I2C_SDA": "R2.2 U1.2/SDA"})) and "DE and RE are joined" not in held("U2.3/DE/input")),
         ("rules: a resistor pack whose pin names do not tell the pairs is named", "[pack-not-read] RN1" in run("netlist_rules.py", net("packq", {"U1": "MCU", "RN1": "4x10k"}, {f"N{k}": f"U1.{k}/PA{k}/bidirectional RN1.{k}" for k in range(1, 9)}))[1]),
         ("rules: source on pad 1 of a tab package is a question, gate there is not", tab("SDG") and not tab("GDS")),
         ("rules: the resistors of a pack count one by one: an enable pin behind R2 of RN1 is not floating, behind nothing it is",
@@ -3056,6 +3153,12 @@ def test_graph_power_path(d: Path) -> list[tuple[str, bool]]:
         return lines(g, bg.check_c1_integrity)
 
     pack = graph({"J1": "x", "RN1": "10k"}, {"V5": "J1.1 RN1.1:R1.1", "MID": "RN1.8:R1.2 RN1.2:R2.1", "GND": "RN1.7:R2.2"}, [{"name": "o", "type": "other"}], {"V5": [5, 5]})
+    def pack_heat(used: int, value: str = "556") -> list[str]:
+        """A 4 x 0603 pack of 556 ohm across 5 V: 45 mW in each element that is connected to both rails."""
+        pads = [(k, 9 - k) for k in range(1, 5)]
+        nets = {"V5": "J1.1 " + " ".join(f"RN1.{a}:R{a}.1" for a, _ in pads), "GND": "J1.2 " + " ".join(f"RN1.{b}:R{a}.2" for a, b in pads[:used]), **{f"N{a}": f"RN1.{b}:R{a}.2 J1.{a + 2}" for a, b in pads[used:]}}
+        return lines(graph({"J1": "x", "RN1": (value, "R_Array_Convex_4x0603", {})}, nets, [{"name": "o", "type": "other"}], {"V5": [5, 5]}), checks.check_c4_stress)
+
     power_in = ":power_in"
     tree = graph({"J1": "x", "J3": "u", "F1": "2A", "F2": "1A", "U1": "BUCK", "L1": "10uH", "D1": "SS34", "D2": "SS34", "U2": "LDO", "J2": "y"},
                  {"VIN": "J1.1 F1.1", "VF": f"F1.2 U1.1:VIN{power_in} F2.2", "AUX": "F2.1 J2.1", "SW": "U1.2:SW L1.1", "V5": "L1.2 D1.2:A U1.3:FB", "VBUS": "J3.1 D2.2:A", "VSYS": f"D1.1:K D2.1:K U2.1:VDD{power_in}", "GND": "J1.2 J2.2 J3.2"}, [{"name": "o", "type": "other"}], {})
@@ -3111,6 +3214,8 @@ def test_graph_power_path(d: Path) -> list[tuple[str, bool]]:
         ("graph path: a resistor pack divides and pulls like single resistors (10k over 10k of 5 V is 2.5 V), and the board still knows the whole part",
          near(checks.solve_linear_mna(pack, {"V5": 5.0})[0]["MID"], 2.5) and "RN1" in pack.arrays and "R1@RN1" in pack.nodes and parity({"V5": "U1.1 RN1.1:R1.1", "MID": "RN1.8:R1.2 RN1.2:R2.1", "GND": "RN1.7:R2.2"}, [("U1", "1", "V5"), ("RN1", "1", "V5"), ("RN1", "8", "MID"), ("RN1", "2", "MID"), ("RN1", "7", "GND")], "RN1") == []
          and any_of(parity({"V5": "U1.1 RN1.1:R1.1", "MID": "RN1.8:R1.2 RN1.2:R2.1", "GND": "RN1.7:R2.2"}, [("U1", "1", "V5"), ("RN1", "1", "V5"), ("RN1", "8", "GND"), ("RN1", "2", "MID"), ("RN1", "7", "GND")], "RN1"), "mismatch", "RN1.8")),
+        ("graph path: four elements of a pack at 45 mW each are 180 mW in one small body, one alone is not", any_of(pack_heat(4), "REVIEW pack-heat", "RN1", "180 mW") and not any_of(pack_heat(1), "pack-heat") and not any_of(pack_heat(1, "100"), "pack-heat") and any_of(pack_heat(1, "100"), "VIOLATION resistor-stress")),
+        ("graph path: more copper never makes a via hotter", all(post.via_rise_between_pours(2.0, 0.3, 0.01, [], a * 4) <= post.via_rise_between_pours(2.0, 0.3, 0.01, [], a) + 1e-9 for a in (50, 500, 5000, 50000, 500000))),
         ("graph path: a draft runs away from the input through fuse, diode, and regulator, and finds both diodes of an OR",
          {(b.get("part"), b["in"], b.get("out")) for b in drafted if b["type"] == "series"} == {("F1", "VIN", "VF"), ("F2", "VF", "AUX"), ("D1", "V5", "VSYS"), ("D2", "VBUS", "VSYS")}),
         ("graph path: a capacitor rating is found in the value or in a symbol field, a plain number only in a field named for it",
@@ -3392,7 +3497,7 @@ def mutate(script: str, limit: int) -> int:
     """Break one line at a time in a copy of the scripts and see whether the tests notice."""
     graph = ",".join(n for n in globals() if n.startswith(("test_board_graph", "test_graph_")))
     groups = {"board_graph.py": graph, "bg_checks.py": graph, "bg_physics.py": graph, "bg_postlayout.py": graph, "netlist_rules.py": "test_netlist_rules", "pcb_audit.py": "test_pcb_audit,test_field_checks", "gerber_audit.py": "test_gerber_audit",
-              "copper_solver.py": "test_field_checks,test_graph_copper,test_board_graph", "run_checks.py": "test_field_checks,test_project_scan", "project_scan.py": "test_project_scan", "ledger.py": "test_ledger", "drc_audit.py": "test_drc_audit", "assembly_prep.py": "test_assembly_prep", "gate_state.py": "test_gates", "intent_check.py": "test_intent"}
+              "copper_solver.py": "test_field_checks,test_graph_copper,test_board_graph", "run_checks.py": "test_field_checks,test_project_scan,test_one_command", "project_scan.py": "test_project_scan", "ledger.py": "test_ledger", "drc_audit.py": "test_drc_audit", "assembly_prep.py": "test_assembly_prep", "gate_state.py": "test_gates", "intent_check.py": "test_intent"}
     if script not in groups:
         print(f"UNCHECKABLE: no test group for {script}; use {', '.join(groups)}")
         return 2
@@ -3463,7 +3568,7 @@ def main() -> int:
         return mutate(args.mutate, args.limit)
     with tempfile.TemporaryDirectory() as t, ThreadPoolExecutor(8) as pool:
         groups = (test_intent, test_gates, test_drc_audit, test_pcb_audit, test_assembly_prep, test_datasheet_lookup,
-                  test_gerber_audit, test_field_checks, test_project_scan, test_ledger, test_netlist_rules, test_graph_gaps, test_graph_power_path, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
+                  test_gerber_audit, test_field_checks, test_project_scan, test_one_command, test_ledger, test_netlist_rules, test_graph_gaps, test_graph_power_path, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
                   test_empty_input, test_validator)
         if args.only:
             groups = tuple(fn for fn in groups if fn.__name__ in args.only.split(","))

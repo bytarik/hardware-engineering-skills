@@ -135,6 +135,7 @@ def via_rise_between_pours(amps: float, drill_mm: float, loss_w: float, others_m
     them together make the loss_w that the copper solution found for the whole net.
     """
     section, k, rho = math.pi * (drill_mm + plate_mm) * plate_mm, 0.385, 2.13e-5
+    area_mm2 = min(area_mm2, 2.0 * math.pi * k * pour_mm / 1e-5)  # copper further out stays cold and helps no more: 73 mm for 70 um
     r0, edge = drill_mm / 2.0, max(math.sqrt(area_mm2 / math.pi), drill_mm)
     watts = amps * amps * (rho * length_mm / section + 2.0 * rho * math.log(max(edge / r0, 1.0)) / (math.pi * pour_mm))
     near = sorted(others_mm)[:max(0, math.ceil(loss_w / max(watts, 1e-12)) - 1)]
