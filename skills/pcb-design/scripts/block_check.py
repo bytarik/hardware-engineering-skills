@@ -21,8 +21,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from copper_solver import copper_capacity
 from netlist_rules import Netlist, Uncheckable, is_ground, ohms, short
-from pcb_calc import ipc2221_current
 
 # Questions each block must answer. The script computes what it can; the rest needs an evidence file or a reasoned "NA: ...".
 TOPICS = {
@@ -760,131 +760,6 @@ class Design:
                 ok = False
                 print(f"MISSING {len(rules)} path(s) run through pours: add --write-copper FILE and run copper_solver.py on it")
         return ok
-
-
-def copper_capacity(board: Any, net: str, src: list[str], wants: list[tuple[list[str], float]], oz: tuple[float, float], rise: float) -> tuple[float, str]:
-    """Largest factor by which all consumer currents could grow before some set of tracks and vias is full (maximum flow).
-
-    Every track and via is a node whose capacity is its IPC-2221 current; pads are unlimited. Shared trunks, parallel
-    tracks, vias in series, and different copper weights per layer all follow from that. Returns (factor, tightest copper).
-    """
-    from pcb_audit import Segment, _cross, _pt_rot_rect_dist, _pt_seg_dist, _via_layer_set
-    pads = [p for fp in board.footprints.values() for p in fp.pads if p.net == net]
-    vias = [v for v in board.vias if v.net == net]
-    whole = [s for s in board.segments if s.net == net]
-    segs = []
-    for s in whole:  # cut each track where something joins it, so currents leaving in opposite directions are not added up
-        dx, dy = s.x2 - s.x1, s.y2 - s.y1
-        size = math.hypot(dx, dy)
-        touch = [(p.wx, p.wy) for p in pads if s.layer in p.layers] + [(v.x, v.y) for v in vias if s.layer in _via_layer_set(v, board.copper_layers)]
-        for t in whole:
-            if t is not s and t.layer == s.layer:
-                touch += [(t.x1, t.y1), (t.x2, t.y2)]
-                if _cross(s, t):
-                    k = ((t.x1 - s.x1) * (t.y2 - t.y1) - (t.y1 - s.y1) * (t.x2 - t.x1)) / (dx * (t.y2 - t.y1) - dy * (t.x2 - t.x1))
-                    touch.append((s.x1 + k * dx, s.y1 + k * dy))
-        marks = [0.0]
-        for x, y in touch if size else []:
-            k = ((x - s.x1) * dx + (y - s.y1) * dy) / size ** 2
-            if 0 < k < 1 and math.dist((x, y), (s.x1 + k * dx, s.y1 + k * dy)) <= max(s.width, 1.0) / 2:
-                marks.append(k)
-        marks.sort()
-        marks = [k for i, k in enumerate(marks) if i == 0 or (k - marks[i - 1]) * size > 0.05] + [1.0]
-        segs += [Segment(s.layer, s.x1 + a * dx, s.y1 + a * dy, s.x1 + b * dx, s.y1 + b * dy, s.width, net) for a, b in zip(marks, marks[1:])]
-    items: list[tuple[float, str]] = [(math.inf, "")] * len(pads)
-    for s in segs:
-        inner = s.layer not in ("F.Cu", "B.Cu")
-        area = s.width * oz[1 if inner else 0] * 0.0348 / 0.00064516
-        items.append((ipc2221_current(area, rise, 0.024 if inner else 0.048), f"{s.width:.2f} mm track at ({s.x1:.1f}, {s.y1:.1f}) {s.layer}"))
-    for v in vias:
-        items.append((ipc2221_current(math.pi * (v.drill + 0.018) * 0.018 / 0.00064516, rise, 0.024), f"{v.drill:.2f} mm via at ({v.x:.1f}, {v.y:.1f})"))
-    np, ns = len(pads), len(segs)
-    link: dict[int, set[int]] = defaultdict(set)
-
-    def join(a: int, b: int) -> None:
-        link[a].add(b)
-        link[b].add(a)
-
-    near = lambda x, y, s: _pt_seg_dist(x, y, s.x1, s.y1, s.x2, s.y2)[0]
-    for i, p in enumerate(pads):
-        for j, q in enumerate(pads[:i]):
-            if p.layers & q.layers and (_pt_rot_rect_dist(p.wx, p.wy, q) <= 0 or _pt_rot_rect_dist(q.wx, q.wy, p) <= 0 or (p.ref, p.num) == (q.ref, q.num)):
-                join(i, j)
-        for j, v in enumerate(vias):
-            if _pt_rot_rect_dist(v.x, v.y, p) <= v.size / 2 and p.layers & set(_via_layer_set(v, board.copper_layers)):
-                join(i, np + ns + j)
-        for j, s in enumerate(segs):
-            if s.layer in p.layers and near(p.wx, p.wy, s) <= math.hypot(p.sx, p.sy) / 2:
-                n = max(1, math.ceil(math.hypot(s.x2 - s.x1, s.y2 - s.y1) / 0.1))
-                if any(_pt_rot_rect_dist(s.x1 + (s.x2 - s.x1) * m / n, s.y1 + (s.y2 - s.y1) * m / n, p) <= 0.025 for m in range(n + 1)):
-                    join(i, np + j)
-    for i, s in enumerate(segs):
-        for j, t in enumerate(segs[:i]):
-            if s.layer == t.layer and (min(near(s.x1, s.y1, t), near(s.x2, s.y2, t)) <= t.width / 2 or min(near(t.x1, t.y1, s), near(t.x2, t.y2, s)) <= s.width / 2 or _cross(s, t)):
-                join(np + i, np + j)
-        for j, v in enumerate(vias):
-            if s.layer in _via_layer_set(v, board.copper_layers) and near(v.x, v.y, s) <= max(v.size, s.width) / 2:
-                join(np + i, np + ns + j)
-    for i, v in enumerate(vias):
-        for j, w in enumerate(vias[:i]):
-            if math.dist((v.x, v.y), (w.x, w.y)) <= min(v.size, w.size) / 2:
-                join(np + ns + i, np + ns + j)
-
-    index = defaultdict(list)
-    for i, p in enumerate(pads):
-        index[f"{p.ref}.{p.num}"].append(i)
-    start = [i for name in src for i in index[name]]
-    goals = [([i for name in names for i in index[name]], amps) for names, amps in wants]
-    if not start or any(not g for g, _ in goals):
-        return 0.0, ""
-    # Node i becomes i_in = 2i and i_out = 2i + 1; S and T follow, then one node per consumer.
-    top, end = 2 * len(items), 2 * len(items) + 1
-    factor, tight = 1e9, ""
-    for _ in range(40):  # each round moves to the cut that is actually full, so this ends after a few steps
-        cap: dict[int, dict[int, float]] = defaultdict(dict)
-        for i, (c, _) in enumerate(items):
-            cap[2 * i][2 * i + 1] = min(c, 1e12)
-            cap[2 * i + 1].setdefault(2 * i, 0.0)
-            for j in link[i]:
-                cap[2 * i + 1][2 * j] = 1e12
-                cap[2 * j].setdefault(2 * i + 1, 0.0)
-        for i in start:
-            cap[top][2 * i] = 1e12
-            cap[2 * i].setdefault(top, 0.0)
-        for k, (nodes, amps) in enumerate(goals):
-            for i in nodes:
-                cap[2 * i + 1][end + 1 + k] = 1e12
-                cap[end + 1 + k].setdefault(2 * i + 1, 0.0)
-            cap[end + 1 + k][end] = amps * factor
-            cap[end].setdefault(end + 1 + k, 0.0)
-        while True:  # shortest augmenting paths
-            before, queue = {top: top}, [top]
-            for u in queue:
-                if u == end:
-                    break
-                for w, c in cap[u].items():
-                    if c > 1e-9 and w not in before:
-                        before[w] = u
-                        queue.append(w)
-            if end not in before:
-                break
-            path, u = [], end
-            while u != top:
-                path.append((before[u], u))
-                u = before[u]
-            push = min(cap[a][b] for a, b in path)
-            for a, b in path:
-                cap[a][b] -= push
-                cap[b][a] = cap[b].get(a, 0.0) + push
-        starved = [amps for k, (_, amps) in enumerate(goals) if end + 1 + k not in before]
-        if not starved:
-            break
-        full = [items[i] for i in range(len(items)) if 2 * i in before and 2 * i + 1 not in before]
-        factor = sum(c for c, _ in full) / sum(starved)
-        tight = " + ".join(name for _, name in sorted(full)[:3]) + (f" + {len(full) - 3} more" if len(full) > 3 else "")
-        if factor <= 0:
-            return 0.0, ""
-    return factor, tight
 
 
 def cmd_check(args: argparse.Namespace) -> int:

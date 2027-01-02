@@ -51,7 +51,6 @@ Lessons distilled from real production repositories and automated EDA runs:
   - `scripts/gerber_audit.py` — Released Gerber X2 + Excellon audit: unmasked vias in soldered pads with hole/solder volume ratio.
   - `scripts/netlist_rules.py` — *Experimental* list-free schematic screening with printed coverage.
   - `scripts/copper_solver.py` — *Experimental* DC solution of pours, tracks, and vias: drop, worst via share, local current density, grid error band.
-  - `scripts/block_check.py` — Block workbook: part limits, current tree, regulator/switch/bridge/filter/clamp calculations, and automatic current-path widths (`assets/blocks-schema.md`).
   - `scripts/run_checks.py` — Runs a JSON list of these checks in parallel and writes one verdict, JSON, and SARIF (`assets/checks-schema.md`).
   - `scripts/assembly_prep.py` — JLCPCB `cpl-fix` (top/bottom rotation & centroid offset, inch trap guard, orientation audit CSV) and `lcsc-check` (unofficial web-catalog JSON endpoint or `--mock-json`).
   - `scripts/datasheet_lookup.py` — Offline canonical OCM datasheet/errata/PCN URL builder & extensible regional search-query generator (`urls` and `bom-plan` with `--country` / `--extra-site`).

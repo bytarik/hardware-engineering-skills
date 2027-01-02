@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Check C7: PCB Parasitic Back-Annotation (resistance, via sharing, loop L*di/dt) & Single-Fault FMEA for board_graph.py.
 
-Stdlib only; integrates copper_solver.py, block_check.copper_capacity, and pcb_audit.py directly onto the canonical BoardGraph.
+Stdlib only; integrates copper_solver.py and pcb_audit.py directly onto the canonical BoardGraph.
 """
 from __future__ import annotations
 
 import math
+import os
 import re
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from typing import TYPE_CHECKING, Any
 
-from bg_checks import _block_v_range, _pin_spec_for, solve_linear_mna, solve_power_network
+from bg_checks import _block_v_range, _pin_spec_for, led_amps, same_moment_dv, solve_linear_mna, solve_power_network
 from netlist_rules import Uncheckable, is_ground, ohms, short
 
 if TYPE_CHECKING:
@@ -19,98 +21,7 @@ if TYPE_CHECKING:
 
 # Copper resistivity at 25 C (Ohm * mm^2 / mm) adjusted conservatively to ~55 C operating copper (~1.12x)
 RHO_CU_OHM_MM = 1.724e-5 * 1.12
-
-
-def _segment_path_resistance_ohm(board: Any, net: str, src_pads: list[str], dst_pads: list[str], oz: tuple[float, float]) -> float | None:
-    """Shortest-path (Dijkstra) copper resistance estimate between src_pads and dst_pads on a non-pour net."""
-    from pcb_audit import _pt_rot_rect_dist, _pt_seg_dist, _via_layer_set
-
-    pads = [p for fp in board.footprints.values() for p in fp.pads if p.net == net]
-    segs = [s for s in board.segments if s.net == net]
-    vias = [v for v in board.vias if v.net == net]
-    if not pads or not segs:
-        return None
-
-    # Build resistance graph: nodes = pads (0..np-1), seg endpoints (np..), vias
-    np_n = len(pads)
-    pts: list[tuple[str, float, float]] = []
-    adj: dict[int, list[tuple[int, float]]] = defaultdict(list)
-
-    def link(u: int, v: int, r: float) -> None:
-        adj[u].append((v, r))
-        adj[v].append((u, r))
-
-    # Each segment has two endpoint nodes connected by segment R = rho * L / (w * t)
-    seg_nodes: list[tuple[int, int]] = []
-    for s in segs:
-        a_id = np_n + len(pts)
-        pts.append((s.layer, s.x1, s.y1))
-        b_id = np_n + len(pts)
-        pts.append((s.layer, s.x2, s.y2))
-        seg_nodes.append((a_id, b_id))
-        inner = s.layer not in ("F.Cu", "B.Cu")
-        thick_mm = max(oz[1 if inner else 0] * 0.0348, 1e-4)
-        length_mm = math.hypot(s.x2 - s.x1, s.y2 - s.y1)
-        r_seg = RHO_CU_OHM_MM * length_mm / max(s.width * thick_mm, 1e-6)
-        link(a_id, b_id, r_seg)
-
-    # Connect touching segment endpoints on the same layer
-    for i in range(len(pts)):
-        li, xi, yi = pts[i]
-        for j in range(i):
-            lj, xj, yj = pts[j]
-            if li == lj and math.hypot(xi - xj, yi - yj) <= 0.15:
-                link(np_n + i, np_n + j, 0.0)
-
-    # Connect pads to nearby segment endpoints / segment bodies
-    for pi, p in enumerate(pads):
-        for si, s in enumerate(segs):
-            if s.layer not in p.layers:
-                continue
-            a_id, b_id = seg_nodes[si]
-            if _pt_seg_dist(p.wx, p.wy, s.x1, s.y1, s.x2, s.y2)[0] <= max(p.sx, p.sy, s.width) / 2.0 + 0.05:
-                # Attach to closer endpoint (conservative upper bound)
-                da = math.hypot(p.wx - s.x1, p.wy - s.y1)
-                db = math.hypot(p.wx - s.x2, p.wy - s.y2)
-                link(pi, a_id if da <= db else b_id, 0.0)
-
-    # Connect vias to touching pads & segment endpoints (barrel resistance ~ rho * 1.6mm / (pi * d * 0.018mm))
-    via_base = np_n + len(pts)
-    for vi, v in enumerate(vias):
-        vid = via_base + vi
-        vlayers = set(_via_layer_set(v, board.copper_layers))
-        r_via = RHO_CU_OHM_MM * 1.6 / max(math.pi * (v.drill + 0.018) * 0.018, 1e-6)
-        for pi, p in enumerate(pads):
-            if (p.layers & vlayers) and _pt_rot_rect_dist(v.x, v.y, p) <= v.size / 2.0 + 0.05:
-                link(vid, pi, r_via / 2.0)
-        for idx_pt, (lp, xp, yp) in enumerate(pts):
-            if lp in vlayers and math.hypot(v.x - xp, v.y - yp) <= v.size / 2.0 + 0.15:
-                link(vid, np_n + idx_pt, r_via / 2.0)
-
-    # Dijkstra from src_pads to dst_pads
-    pad_idx: dict[str, list[int]] = defaultdict(list)
-    for pi, p in enumerate(pads):
-        pad_idx[f"{p.ref}.{p.num}"].append(pi)
-    starts = [pi for nm in src_pads for pi in pad_idx[nm]]
-    goals = {pi for nm in dst_pads for pi in pad_idx[nm]}
-    if not starts or not goals:
-        return None
-
-    import heapq
-    dist: dict[int, float] = {s: 0.0 for s in starts}
-    pq: list[tuple[float, int]] = [(0.0, s) for s in starts]
-    while pq:
-        d_cur, u = heapq.heappop(pq)
-        if u in goals:
-            return d_cur
-        if d_cur > dist.get(u, math.inf) + 1e-12:
-            continue
-        for w, cost in adj[u]:
-            nd = d_cur + cost
-            if nd < dist.get(w, math.inf):
-                dist[w] = nd
-                heapq.heappush(pq, (nd, w))
-    return None
+POUR_CELLS = 15000  # a few seconds per pour in plain Python
 
 
 def _estimate_loop_inductance_nh(board: Any, pin_names: list[str]) -> tuple[float, float] | None:
@@ -129,115 +40,381 @@ def _estimate_loop_inductance_nh(board: Any, pin_names: list[str]) -> tuple[floa
         coords.append((hits[0].wx, hits[0].wy))
     if len(coords) < 2:
         return None
-    # Closed polygon perimeter (mm)
-    perim = sum(math.hypot(coords[(i + 1) % len(coords)][0] - coords[i][0],
-                           coords[(i + 1) % len(coords)][1] - coords[i][1])
-                for i in range(len(coords)))
+    return _loop_nh(board, coords)
+
+
+def _loop_nh(board: Any, coords: list[tuple[float, float]]) -> tuple[float, float]:
+    """(nH, mm) of the closed polygon through these points."""
+    perim = sum(math.dist(coords[i], coords[i - 1]) for i in range(len(coords)))
     # Conservative planar loop inductance: ~0.5 nH/mm on 4+ layer board with adjacent plane, ~0.8 nH/mm on 2-layer
     nh_per_mm = 0.5 if len(board.copper_layers) >= 4 else 0.8
     return perim * nh_per_mm, perim
 
 
-def _min_hv_clearance_mm(v_peak: float) -> tuple[float, float]:
-    """Return (violation_mm, review_mm) clearance thresholds (IPC-2221B coated B4 floor / IEC 60664 uncoated)."""
-    if v_peak >= 300.0:
-        return 2.0, 2.5
-    if v_peak >= 150.0:
-        return 1.25, 1.6
-    if v_peak >= 60.0:
-        return 0.40, 0.60
-    return 0.15, 0.25  # 30..60 V: 0.15 mm coated floor, 0.25 mm review margin
+def _converter_loop(g: BoardGraph, board: Any, b: dict[str, Any]) -> tuple[float, float, str] | None:
+    """Smallest hot loop of a buck (input capacitor) or boost (output capacitor): (nH, mm, capacitor)."""
+    from board_graph import parse_si
+    rail = g.resolve_net(str(b["in" if b["type"] == "buck" else "out"]))
+    at = lambda ref, want: [(p.wx, p.wy) for p in board.footprints[ref].pads if p.net and want(p.net.replace("{slash}", "/"))] if ref in board.footprints else []
+    on_rail = lambda n: n == rail
+    live = [[xy] for xy in at(b["ic"], on_rail)]
+    if b["type"] == "boost" and (coil := g.coil_of(b)):  # a separate rectifier carries the current, whatever senses V_out
+        sw = at(b["ic"], lambda n: n == coil[1])
+        diode = [[min(sw, key=lambda q: math.dist(q, xy)), xy, k] for t in g.nets[coil[1]].terminals if g.nodes[t.ref].is_a("D") and sw for xy in at(t.ref, lambda n: n == coil[1]) for k in at(t.ref, on_rail)]
+        live = diode or live
+    grounds = at(b["ic"], is_ground)
+    best = None
+    for t in g.nets[rail].terminals:
+        cn = g.nodes[t.ref]
+        if cn.is_a("C") and (parse_si(cn.value, "F") or 0.0) >= 47e-9 and live and grounds:
+            hot, cold = at(t.ref, on_rail), at(t.ref, is_ground)
+            for way in live:
+                for c1 in hot:
+                    for c2 in cold:
+                        gnd = min(grounds, key=lambda q: math.dist(q, c2) + math.dist(q, way[0]))
+                        nh, mm = _loop_nh(board, [c2, gnd, *way, c1])
+                        if best is None or nh < best[0]:
+                            best = (nh, mm, t.ref)
+    return best
+
+
+# Spacing of bare component leads and soldered pads, IPC-2221 (row A6 in revision B, A7 in C), and of tracks under solder mask only
+# (B4 in revision C; revision B has one coated row, kept as the hard limit). Upper voltage -> mm; above 500 V add 0.00305 mm/V.
+SOLDERED_MM = ((50.0, 0.40), (100.0, 0.50), (300.0, 0.80), (500.0, 1.50))
+MASKED_MM = ((100.0, 0.30), (300.0, 0.80), (500.0, 1.60))
+
+
+def _min_hv_clearance_mm(v_peak: float, inner: bool, kinds: str = "TP") -> tuple[float, float]:
+    """Return (violation_mm, review_mm) for two copper items; kinds holds T (track), V (via), or P (pad) for each."""
+    from pcb_calc import _ipc2221b_spacing
+    table = lambda rows: next((mm for top, mm in rows if v_peak <= top), rows[-1][1] + 0.00305 * (v_peak - 500.0))
+    b1, b2, _, b4 = _ipc2221b_spacing(v_peak)
+    if inner:
+        return b1, 1.25 * b1
+    if kinds == "PP":
+        pads = max(table(SOLDERED_MM), b2 if v_peak >= 150.0 else 0.0)
+        return pads, max(b2, pads)
+    if "P" in kinds:  # one bare edge: bare-copper spacing decides from 150 V, below that it asks for a look
+        return (b2, 1.25 * b2) if v_peak >= 150.0 else (max(0.40 if v_peak >= 60.0 else 0.15, b4), b2)
+    return b4, max(b4, b2 if "V" in kinds else table(MASKED_MM))  # the file does not say whether a via is covered
+
+
+Piece = tuple[list[tuple[float, float]], float]  # points and rounding radius: one point is a disc, two a track, more a polygon
+
+
+def _pieces_gap(a: Piece, b: Piece) -> float:
+    """Edge-to-edge distance of two copper pieces; negative or zero when they touch."""
+    from pcb_audit import _in_poly, _pt_seg_dist
+    (pa, ra), (pb, rb) = a, b
+    if (len(pa) > 2 and _in_poly(pa, *pb[0])) or (len(pb) > 2 and _in_poly(pb, *pa[0])):
+        return -ra - rb
+    edges = lambda p: list(zip(p, p[1:] + p[:1])) if len(p) > 2 else [(p[0], p[-1])]
+    side = lambda o, p, q: (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    best = math.inf
+    for p, q in edges(pa):
+        for u, v in edges(pb):
+            if side(p, q, u) * side(p, q, v) < 0 and side(u, v, p) * side(u, v, q) < 0:
+                return -ra - rb
+            best = min(best, _pt_seg_dist(*p, *u, *v)[0], _pt_seg_dist(*q, *u, *v)[0], _pt_seg_dist(*u, *p, *q)[0], _pt_seg_dist(*v, *p, *q)[0])
+    return best - ra - rb
+
+
+def _shape_gap(a: list[Piece], b: list[Piece]) -> float:
+    return min(_pieces_gap(x, y) for x in a for y in b)
+
+
+def _hv_nets(g: BoardGraph) -> dict[str, tuple[float, float, float | None]]:
+    """Nets that can reach 30 V: declared, solved, and switch nodes, which swing to the input rail. net -> (v_lo, v_hi, own clearance)."""
+    span: dict[str, tuple[float, float]] = {}
+
+    def widen(net: str, lo: float, hi: float) -> None:
+        old = span.get(net, (lo, hi))
+        span[net] = (min(lo, old[0]), max(hi, old[1]))
+
+    for nname, nn in g.nets.items():
+        if nn.v_range is not None:
+            widen(nname, *nn.v_range)
+    for c in (getattr(g, "solution", {}) or {}).get("corners", {}).values():
+        for nname, v in c["mna_volts"].items():
+            widen(nname, v, v)
+    for b in g.blocks:
+        if not b.get("in") or b["type"] not in ("buck", "boost", "half_bridge", "three_phase_bridge"):
+            continue
+        rail = str(b["out"] if b["type"] == "boost" else b["in"])
+        try:
+            top = _block_v_range(g, rail)[1]
+        except Uncheckable:
+            continue
+        if hit := g.coil_of(b):
+            widen(hit[1], 0.0, top)
+        highs = [b["high"]] if b.get("high") else list(b.get("high_fets") or [])
+        lows = [b["low"]] if b.get("low") else list(b.get("low_fets") or [])
+        # Two FETs in one package share every net, so there the pin name has to tell the phase node
+        mid = re.compile(r"(SW|VSW|PH|PHASE|LX|S1|D2|S1/?D2|D2/?S1)\d*", re.I) if set(highs) & set(lows) else None
+        nets_of = lambda refs: {p.net for r in refs if r in g.nodes for p in g.nodes[r].pins.values() if mid is None or mid.fullmatch(p.fn)}
+        for net in nets_of(highs) & nets_of(lows):
+            if not is_ground(net) and net != g.resolve_net(rail):
+                widen(net, 0.0, top)
+    out = {}
+    lowest, highest = min([0.0] + [v[0] for v in span.values()]), max([0.0] + [v[1] for v in span.values()])
+    for net, (lo, hi) in span.items():
+        cfg = (g.spec.get("nets") or {}).get(g.nets[net].short_name) or (g.spec.get("nets") or {}).get(net)
+        own = float(cfg["clearance_min_mm"]) if isinstance(cfg, dict) and cfg.get("clearance_min_mm") is not None else None
+        if not is_ground(net) and (max(hi - lowest, highest - lo if lo < 0 else 0.0) >= 30.0 or own is not None):
+            out[net] = (lo, hi, own)
+    return out
 
 
 def _check_hv_clearance(g: BoardGraph, board: Any, add) -> int:
-    """Spatial-hashed PCB edge-to-edge clearance audit for high-voltage nets (V_max >= 30 V) on same copper layers."""
-    from pcb_audit import _pt_rot_rect_dist, _pt_seg_dist
+    """Measure copper-to-copper distance of every net that can reach 30 V, against the IPC-2221B spacing for that voltage."""
+    from pcb_audit import _via_layer_set
 
-    sol = getattr(g, "solution", {}) or {}
-    corners = sol.get("corners", {})
-
-    def max_simultaneous_dv(net_a: str, net_b: str, v_hi_a: float) -> float:
-        """Largest simultaneous voltage difference |V(a) - V(b)| across solved corners (handles tied series rails)."""
-        if corners:
-            dvs = []
-            for c in corners.values():
-                va = c["mna_volts"].get(net_a)
-                vb = c["mna_volts"].get(net_b)
-                if va is not None and vb is not None:
-                    dvs.append(abs(va - vb))
-            if dvs:
-                return max(dvs)
-        other_nn = g.nets.get(net_b)
-        if other_nn and other_nn.is_gnd:
-            return v_hi_a
-        if other_nn and other_nn.v_range is not None:
-            va_rng = g.nets[net_a].v_range or (0.0, v_hi_a)
-            return max(abs(va_rng[1] - other_nn.v_range[0]), abs(other_nn.v_range[1] - va_rng[0]))
-        return v_hi_a  # unknown foreign net: conservatively assume it can be at GND
-
-    hv_nets: dict[str, tuple[float, float | None]] = {}  # full_net -> (v_hi, custom_clear_mm)
-    for nname, nn in g.nets.items():
-        if nn.is_gnd or nn.v_range is None:
-            continue
-        v_hi = max(abs(nn.v_range[0]), abs(nn.v_range[1]))
-        raw_cfg = (g.spec.get("nets") or {}).get(nn.short_name) or (g.spec.get("nets") or {}).get(nname)
-        custom = float(raw_cfg["clearance_min_mm"]) if isinstance(raw_cfg, dict) and raw_cfg.get("clearance_min_mm") is not None else None
-        if v_hi >= 30.0 or custom is not None:
-            hv_nets[nname] = (v_hi, custom)
+    hv_nets = _hv_nets(g)
     if not hv_nets:
         return 0
+    corners = (getattr(g, "solution", {}) or {}).get("corners", {})
+    swinging = {n for n in hv_nets if g.nets[n].v_range is None and not any(n in c["mna_volts"] for c in corners.values())}
 
-    cell = 5.0  # 5 mm spatial hash grid keeps 13 MB boards fast
-    pad_grid: dict[tuple[str, int, int], list[Any]] = defaultdict(list)
+    def volts_between(net_a: str, net_b: str) -> float:
+        """Largest |V(a) - V(b)| at one moment; rails tied by a fuse or diode differ by little although both are high."""
+        if net_a not in swinging and net_b not in swinging and (apart := same_moment_dv(g, net_a, net_b)) is not None:
+            return apart
+        lo, hi, _ = hv_nets[net_a]
+        if net_b in hv_nets:
+            olo, ohi = hv_nets[net_b][:2]
+        else:
+            olo, ohi = (g.nets[net_b].v_range if net_b in g.nets and g.nets[net_b].v_range else None) or (0.0, 0.0)  # unknown net: may sit at GND
+        return max(abs(hi - olo), abs(ohi - lo))
+
+    cell = 2.5
+    grid: dict[tuple[str, int, int], list[int]] = defaultdict(list)
+    items: list[tuple[str, tuple[str, ...], list[Piece], str, str]] = []  # net, layers, shape, footprint ref ("" track, "+" via), label
+    for s in board.segments:
+        items.append((s.net, (s.layer,), [([(s.x1, s.y1), (s.x2, s.y2)], s.width / 2.0)], "", f"track ({s.x1:.1f},{s.y1:.1f})"))
+    for v in board.vias:
+        items.append((v.net, tuple(_via_layer_set(v, board.copper_layers)), [([(v.x, v.y)], v.size / 2.0)], "+", f"via ({v.x:.1f},{v.y:.1f})"))
     for fp in board.footprints.values():
         for p in fp.pads:
-            gx, gy = int(math.floor(p.wx / cell)), int(math.floor(p.wy / cell))
-            for lyr in p.layers:
-                if lyr in board.copper_layers:
-                    pad_grid[lyr, gx, gy].append(p)
+            items.append((p.net, tuple(x for x in p.layers if x in board.copper_layers), p.outline, p.ref, f"{p.ref}.{p.num} ({p.wx:.1f},{p.wy:.1f})"))
 
-    # Check HV segments against foreign-net pads on the same layer using true rotated-rectangle distance
-    worst_by_pair: dict[tuple[str, str], tuple[float, float, float, float, str]] = {}
-    for s in board.segments:
-        if s.net not in hv_nets:
+    def box(shape: list[Piece], grow: float) -> tuple[int, int, int, int]:
+        xs = [x + d * (r + grow) for pts, r in shape for x, _ in pts for d in (-1, 1)]
+        ys = [y + d * (r + grow) for pts, r in shape for _, y in pts for d in (-1, 1)]
+        return tuple(int(math.floor(q / cell)) for q in (min(xs), max(xs), min(ys), max(ys)))
+
+    for k, (_, layers, shape, _, _) in enumerate(items):
+        x0, x1, y0, y1 = box(shape, 0.0)
+        for lyr in layers:
+            for gx in range(x0, x1 + 1):
+                for gy in range(y0, y1 + 1):
+                    grid[lyr, gx, gy].append(k)
+
+    span = max(v[1] for v in hv_nets.values()) - min([0.0] + [v[0] for v in hv_nets.values()])
+    widest = max(_min_hv_clearance_mm(span, False, k)[1] for k in ("PP", "TP", "TT"))
+    worst: dict[tuple[str, str], tuple[float, float, float, float, str]] = {}
+    done: set[tuple[int, int, bool]] = set()
+    for k, (net, layers, shape, ref, label) in enumerate(items):
+        if net not in hv_nets:
             continue
-        v_hi, custom = hv_nets[s.net]
-        req_bound = custom if custom is not None else _min_hv_clearance_mm(v_hi)[1]
-        xlo, xhi = min(s.x1, s.x2) - req_bound - 2.0, max(s.x1, s.x2) + req_bound + 2.0
-        ylo, yhi = min(s.y1, s.y2) - req_bound - 2.0, max(s.y1, s.y2) + req_bound + 2.0
-        for gx in range(int(math.floor(xlo / cell)), int(math.floor(xhi / cell)) + 1):
-            for gy in range(int(math.floor(ylo / cell)), int(math.floor(yhi / cell)) + 1):
-                for p in pad_grid.get((s.layer, gx, gy), ()):
-                    if not p.net or p.net == s.net:
-                        continue
-                    dv = max_simultaneous_dv(s.net, p.net, v_hi)
-                    if dv < 30.0 and custom is None:
-                        continue
-                    viol_mm, rev_mm = (custom, custom) if custom is not None else _min_hv_clearance_mm(dv)
-                    d_center, t_par = _pt_seg_dist(p.wx, p.wy, s.x1, s.y1, s.x2, s.y2)
-                    if d_center - s.width / 2.0 - math.hypot(p.sx, p.sy) / 2.0 > rev_mm:
-                        continue
-                    cx, cy = s.x1 + t_par * (s.x2 - s.x1), s.y1 + t_par * (s.y2 - s.y1)
-                    edge_gap = _pt_rot_rect_dist(cx, cy, p) - s.width / 2.0
-                    if edge_gap < rev_mm:
-                        pair_k = (s.net, p.net)
-                        prev = worst_by_pair.get(pair_k)
-                        if prev is None or edge_gap < prev[0]:
-                            worst_by_pair[pair_k] = (edge_gap, viol_mm, rev_mm, dv, f"{s.layer} near {p.ref}.{p.num} ({p.wx:.1f},{p.wy:.1f})")
+        reach = max(hv_nets[net][2] or 0.0, widest)
+        x0, x1, y0, y1 = box(shape, reach)
+        for lyr in layers:
+            inner = lyr not in ("F.Cu", "B.Cu")
+            near = {m for gx in range(x0, x1 + 1) for gy in range(y0, y1 + 1) for m in grid.get((lyr, gx, gy), ())}
+            for m in near:
+                other, _, oshape, oref, olabel = items[m]
+                if not other or other == net or (ref not in ("", "+") and ref == oref) or (min(k, m), max(k, m), inner) in done:
+                    continue  # pins of one package: their spacing is the part maker's rating, not a layout choice
+                done.add((min(k, m), max(k, m), inner))
+                dv = volts_between(net, other)
+                own = max(hv_nets[net][2] or 0.0, hv_nets[other][2] or 0.0 if other in hv_nets else 0.0)
+                if dv < 30.0 and not own:
+                    continue
+                viol, rev = (0.0, 0.0) if dv < 30.0 else _min_hv_clearance_mm(dv, inner, "".join("T" if x == "" else "V" if x == "+" else "P" for x in (ref, oref)))
+                viol, rev = max(viol, own), max(rev, own)  # a clearance asked for a net can only add to the one its voltage needs
+                gap = _shape_gap(shape, oshape)
+                pair = (min(net, other), max(net, other))
+                if gap < rev and (pair not in worst or gap - viol < worst[pair][0] - worst[pair][1]):
+                    worst[pair] = (gap, viol, rev, dv, f"{lyr}: {label} to {olabel}")
 
-    for (hv_n, other_n), (gap, viol_mm, rev_mm, dv, where) in sorted(worst_by_pair.items()):
-        if gap < 0.0:
-            continue  # KiCad DRC handles literal short overlaps
-        lv = "VIOLATION" if gap < viol_mm else "REVIEW"
-        lim = viol_mm if gap < viol_mm else rev_mm
-        add(lv, "board", "hv-clearance",
-            f"{short(hv_n)} to {short(other_n)} (dV={dv:g} V): {gap:.3f} mm < {lim:g} mm clearance ({where})")
+    close = []
+    for (na, nb), (gap, viol, rev, dv, where) in sorted(worst.items(), key=lambda x: x[1][0] - x[1][1]):
+        text = f"{short(na)} to {short(nb)} (dV={dv:g} V): {max(gap, 0.0):.3f} mm"
+        if gap < viol - 1e-6:
+            add("VIOLATION", "board", "hv-clearance", f"{text} < {viol:g} mm clearance ({where})")
+        else:
+            close.append((text, rev, where))
+    if close:  # a dense 48 V board has dozens of these, and one decision (coating, pollution degree) answers them all
+        add("REVIEW", "board", "hv-clearance-uncoated", f"{len(close)} net pair(s) are closer than bare copper should be at their voltage; confirm coating and pollution degree. Closest: "
+            + "; ".join(f"{text} of {rev:g} mm ({where})" for text, rev, where in close[:4]))
+    if board.zones:
+        add("REVIEW", "board", "hv-pours", f"distance from filled pours to {len(hv_nets)} net(s) of 30 V or more is not measured here; give those nets a net class with this clearance and run DRC")
     return len(hv_nets)
+
+
+def _phase_jobs(g: BoardGraph, b: dict[str, Any], add) -> list[tuple[str, str, list[str], list[tuple[list[str], float]], float]]:
+    """Copper from the bridge transistors to the motor connector, through an in-line shunt or coil."""
+    amps, jobs = float(b.get("current_a") or 0.0), []
+    highs, lows = b.get("high_fets") or [b.get("high")], b.get("low_fets") or [b.get("low")]
+    power = lambda side: {p.net for r in side if r in g.nodes for p in g.nodes[r].pins.values() if not re.fullmatch(r"G\d?|GATE\d?|G[HL]\d?", p.fn, re.I)}
+    mids = power(highs) & power(lows)
+    for net in sorted(n for n in mids if not is_ground(n) and n != g.resolve_net(str(b["in"]))):
+        starts = [(tag, [q for r in side if r in g.nodes for q in g.nodes[r].pins_on(net)]) for tag, side in (("", highs), (" (low side)", lows))]
+        seen = {net}
+        while starts:
+            ends, onward, after = [], None, None
+            for t in g.nets[net].terminals:
+                cn = g.nodes[t.ref]
+                if cn.is_a("J"):
+                    ends += cn.pins_on(net)
+                elif len({p.net for p in cn.pins.values()}) == 2 and (cn.is_a("L") or cn.is_a("F") or (cn.is_a("R") and (rv := ohms(cn.value)) is not None and rv <= 0.1)) and (nxt := cn.other_nets(net)[0]) not in seen and not is_ground(nxt):
+                    onward, after = cn, nxt
+            ends = sorted(set(ends)) or (onward.pins_on(net) if onward else [])
+            if not ends:
+                add("REVIEW", b["name"], "copper-load", f"no connector, shunt or coil found on {short(net)}; the copper of this phase is not judged")
+                break
+            jobs += [(b["name"] + tag, net, src, [(ends, amps)], 1.0) for tag, src in starts if src and amps > 0]
+            if not onward:
+                break
+            starts, net = [("", onward.pins_on(after))], after
+            seen.add(net)
+    return jobs
+
+
+def _copper_jobs(g: BoardGraph, selected: list[dict[str, Any]], add) -> list[tuple[str, str, list[str], list[tuple[list[str], float]], float]]:
+    """Every rail and switch node that carries a solved current: (block, net, feeding pads, [(consumer pads, amps)], peak/continuous)."""
+    from bg_checks import NO_DRAW
+    sol = getattr(g, "solution", {}) or {}
+    cont, peak = sol.get("amps_cont", {}), sol.get("amps_peak", {})
+    names = {b["name"] for b in selected}
+    surge = lambda net: max(1.0, peak.get(net, 0.0) / cont[net]) if cont.get(net) else 1.0
+    jobs = [j for b in selected if b["type"] in ("half_bridge", "three_phase_bridge") for j in _phase_jobs(g, b, add)]
+    feeds: dict[str, list[tuple[str, list[str]]]] = defaultdict(list)
+    for sname, sdata in g.supplies.items():
+        net = g.resolve_net(sname)
+        if sdata.get("connector") in g.nodes:
+            feeds[net].append(("board", g.nodes[sdata["connector"]].pins_on(net)))
+        else:
+            add("REVIEW", "board", "copper-source", f"supplies.{sname} names no connector: copper from the board input is not judged")
+    for b in g.blocks:
+        hit = g.coil_of(b) if b["type"] in ("buck", "boost") else None
+        maker = (hit[0] if hit and b["type"] == "buck" else b.get("ic") or b.get("part") or b.get("l"))
+        if b.get("out") and maker in g.nodes and b["type"] not in NO_DRAW:
+            net = g.resolve_net(str(b["out"]))
+            feeds[net].append((b["name"], g.nodes[maker].pins_on(net)))
+        if hit and b["name"] in names:
+            amps = max(cont.get(g.resolve_net(str(b["out"])), 0.0), float(b.get("current_a") or 0.0))
+            if b["type"] == "boost":
+                lo = _block_v_range(g, str(b["in"]))[0]
+                amps *= _block_v_range(g, str(b["out"]))[1] / max(0.85 * lo, 1e-3)
+            if amps > 0:
+                jobs.append((b["name"], hit[1], g.nodes[b["ic"]].pins_on(hit[1]), [(g.nodes[hit[0]].pins_on(hit[1]), amps)], surge(g.resolve_net(str(b["out"])))))
+    sides = sol.get("corners", {})
+    for net, sources in feeds.items():
+        wants: list[tuple[list[str], float]] = []
+        for b in g.blocks:
+            if not b.get("in") or b["type"] in NO_DRAW or g.resolve_net(str(b["in"])) != net:
+                continue
+            if b.get("out") and b["type"] not in ("half_bridge", "three_phase_bridge"):
+                out_i = max(cont.get(g.resolve_net(str(b["out"])), 0.0), float(b.get("current_a") or 0.0))
+                v_in = min((c["volts"].get(net, 0.0) for c in sides.values()), default=0.0) or _block_v_range(g, net)[0]
+                amps = out_i * _block_v_range(g, str(b["out"]))[1] / (0.85 * v_in) if b["type"] in ("buck", "boost") else out_i
+            elif b["type"] == "led":
+                amps = led_amps(g, b, _block_v_range(g, net)[1]) * float(b.get("duty", 1.0))
+            else:
+                amps = float(b.get("bus_current_a", b.get("current_a")) or 0.0)
+            hit = g.coil_of(b) if b["type"] == "boost" else None
+            refs = [hit[0]] if hit else [b.get("ic") or b.get("part") or b.get("l") or b.get("high")] if b["type"] != "three_phase_bridge" else list(b.get("high_fets") or [])
+            if not any(refs):
+                members = [r for r in sorted(g.block_members(b)) if r in g.nodes]
+                refs = [r for r in members if any(p.net == net and p.kicad_type.startswith("power_in") for p in g.nodes[r].pins.values())] or [r for r in members if g.nodes[r].pins_on(net)]
+            refs = [r for r in refs if r in g.nodes and g.nodes[r].pins_on(net)]
+            if amps > 0 and not refs:
+                add("REVIEW", b["name"], "copper-load", f"no pad known for this load on {short(net)}; its copper is not judged")
+            elif amps > 0:
+                if len(refs) > 1:
+                    g.assume(f"{b['name']}:even-split", f"'{b['name']}' splits its current evenly over {len(refs)} parts")
+                wants += [(g.nodes[r].pins_on(net), amps / len(refs)) for r in refs]
+        for bname, src in sources:  # OR-ed sources: each one must be able to carry the whole rail
+            users = []
+            for pads, amps in wants:
+                if set(pads) & set(src):
+                    continue
+                twin = next((k for k, (have, _) in enumerate(users) if set(have) & set(pads)), None)
+                if twin is None:
+                    users.append((pads, amps))
+                else:  # two blocks drawing through the same pads are one load for the copper
+                    users[twin] = (sorted(set(users[twin][0]) | set(pads)), users[twin][1] + amps)
+            if src and users and (bname in names or (bname == "board" and len(names) == len(g.blocks))):
+                jobs.append((bname, net, src, users, surge(net)))
+    return jobs
+
+
+def _check_board_matches_netlist(g: BoardGraph, board: Any, add) -> None:
+    """All copper results are about the wrong circuit when the board was not updated from this netlist."""
+    wrong = []
+    for ref, fp in board.footprints.items():
+        if ref in g.nodes:
+            for p in fp.pads:
+                pin = g.nodes[ref].pins.get(p.num)
+                plain = lambda n: n.replace("{slash}", "/")
+                if pin and plain(pin.net) != plain(p.net) and not (not p.net and pin.net.lower().startswith("unconnected")):
+                    wrong.append(f"{ref}.{p.num} ({short(p.net) or 'no net'} on the board, {short(pin.net)} in the schematic)")
+    absent = sorted(r for r, cn in g.nodes.items() if cn.pins and cn.footprint and r not in board.footprints)
+    if wrong:
+        add("VIOLATION", "board", "board-netlist-mismatch", f"{len(wrong)} pad(s) differ: {', '.join(sorted(wrong)[:5])}")
+    if absent:
+        add("VIOLATION" if any(re.match(r"(U|Q|L|F|D|J)\d", r) for r in absent) else "REVIEW", "board", "missing-footprint", f"{len(absent)} schematic part(s) are not on the board: {', '.join(absent[:10])}")
+
+
+def _solve_pour(task: tuple[dict[float, Any], list[float], list[float]]) -> tuple[Any, float] | str:
+    """2D current-flow solution on the finest grid that fits the cell budget: (result, grid_mm), or why there is none."""
+    import copper_solver as cs
+    nets, thick, loads = task
+    last = "too large even for a 2.5 mm grid"
+    finer = {0.3: 0.2, 0.5: 0.3, 0.8: 0.5, 1.2: 0.8, 1.8: 1.2, 2.5: 1.8}
+    for start in finer:
+        grid = start
+        try:
+            result = cs.solve(nets[grid], grid, thick, RHO_CU_OHM_MM, 0.018, 1.6, POUR_CELLS, loads)
+            if result is None:  # a thermal spoke or neck narrower than the grid can vanish: look closer once
+                grid = finer[start]
+                result = cs.solve(nets[grid], grid, thick, RHO_CU_OHM_MM, 0.018, 1.6, 4 * POUR_CELLS, loads)
+        except cs.TooManyCells as exc:
+            last = str(exc)
+            if grid != start:
+                return f"no connection found on a {start:g} mm grid, and {last}"
+            continue
+        except (Uncheckable, ArithmeticError) as exc:
+            return str(exc)
+        return (result, grid) if result else f"no connection found on a {grid:g} mm grid"
+    return last
+
+
+def _solve_copper(board: Any, jobs: list[Any], oz: tuple[float, float]) -> dict[tuple[str, str], Any]:
+    """Solve every path; several at once on separate cores, because one large plane takes seconds."""
+    import copper_solver as cs
+    out: dict[tuple[str, str], Any] = {}
+    tasks: dict[tuple[str, str], Any] = {}
+    for bname, net, src, wants, _ in jobs:
+        try:
+            build = lambda grid: cs.Net(board, net, src, [pads for pads, _ in wants], 3 * grid)
+            tasks[bname, net] = ({grid: build(grid) for grid in (0.2, 0.3, 0.5, 0.8, 1.2, 1.8, 2.5)}, [oz[0 if ly in ("F.Cu", "B.Cu") else 1] * 0.0348 for ly in cs.physical_order(board.copper_layers)], [a / sum(a for _, a in wants) for _, a in wants])
+        except Uncheckable as exc:
+            out[bname, net] = str(exc)
+    if len(tasks) > 2:
+        try:
+            with ProcessPoolExecutor(min(len(tasks), max(2, (os.cpu_count() or 2) // 2))) as pool:
+                return {**out, **dict(zip(tasks, pool.map(_solve_pour, tasks.values())))}
+        except (OSError, RuntimeError):  # no process pool here (sandbox, frozen app): one after the other
+            pass
+    return {**out, **{key: _solve_pour(task) for key, task in tasks.items()}}
 
 
 def _run_pcb_back_annotation(g: BoardGraph, board_path: str, target_block: str | None, add) -> tuple[int, int, int]:
     """Back-annotate real PCB copper R, capacity, loop L*di/dt, and HV clearance onto g.nets, then re-verify power rails."""
-    from block_check import copper_capacity
+    import copper_solver as cs
+    from pcb_calc import ipc2221_current
     from pcb_audit import _load_checked
 
     board = _load_checked(board_path, all_zone_layers=True)
@@ -249,95 +426,67 @@ def _run_pcb_back_annotation(g: BoardGraph, board_path: str, target_block: str |
         return 0, 0, 0
 
     rise = float(g.spec.get("trace_rise_c") or 10.0)
-    sol = getattr(g, "solution", {}) or {}
-    amps_cont = sol.get("amps_cont", {})
     pours = {z.net for z in board.zones}
     selected = [b for b in g.blocks if target_block is None or b["name"] == target_block]
 
-    # Collect power paths to audit: (block_name, net, src_pads, [(dst_pads, amps)])
-    jobs: list[tuple[str, str, list[str], list[tuple[list[str], float]]]] = []
-    for b in selected:
-        bt, name = b["type"], b["name"]
-        if bt == "buck" and (hit := g.coil_of(b)):
-            coil_ref, sw_net, out_net = hit
-            i_out = amps_cont.get(out_net, 0.0) or float(b.get("current_a") or 0.0)
-            if i_out > 0:
-                src = g.nodes[b["ic"]].pins_on(sw_net)
-                dst = g.nodes[coil_ref].pins_on(sw_net)
-                if src and dst:
-                    jobs.append((name, sw_net, src, [(dst, i_out)]))
-        if bt in ("series", "filter", "switch") and b.get("in") and b.get("out"):
-            in_net, out_net = g.resolve_net(str(b["in"])), g.resolve_net(str(b["out"]))
-            i_out = amps_cont.get(out_net, 0.0) or float(b.get("current_a") or 0.0)
-            ref = b.get("part") or b.get("l")
-            if ref and i_out > 0:
-                # Find upstream supplier pad on in_net (if from supply connector)
-                for sname, sdata in g.supplies.items():
-                    if g.resolve_net(sname) == in_net and sdata.get("connector") in g.nodes:
-                        src = g.nodes[sdata["connector"]].pins_on(in_net)
-                        dst = g.nodes[ref].pins_on(in_net)
-                        if src and dst:
-                            jobs.append((name, in_net, src, [(dst, i_out)]))
-
+    _check_board_matches_netlist(g, board, add)
+    jobs = _copper_jobs(g, selected, add)
+    solved = _solve_copper(board, jobs, g.copper_oz)
     paths_checked = 0
-    for bname, net, src, wants in jobs:
+    for bname, net, src, wants, surge in jobs:
         paths_checked += 1
         total_i = sum(a for _, a in wants)
-        if net in pours:
-            # Delegate to 2D KCL pour solver (copper_solver.py) for real resistance & hotspot current sharing
-            try:
-                import copper_solver as cs
-                dst_all = [p for plist, _ in wants for p in plist]
-                net_obj = cs.Net(board, net, src, dst_all, 0.15)
-                layers_ord = cs.physical_order(board.copper_layers)
-                thick = [g.copper_oz[0 if ly in ("F.Cu", "B.Cu") else 1] * 0.0348 for ly in layers_ord]
-                solved_pour = None
-                for h_mm in (0.3, 0.5, 0.8, 1.2, 1.8, 2.5):
-                    solved_pour = cs.solve(net_obj, h_mm, thick, RHO_CU_OHM_MM, 0.018, 1.6, 300000)
-                    if solved_pour is not None:
-                        break
-                if solved_pour is None:
-                    raise Uncheckable("pour exceeds 2D grid budget even at 2.5 mm step")
-                r_ohm, top_via, peak_dens = solved_pour
-                r_mohm = r_ohm * 1e3
-                g.nets[net].parasitics["r_mohm_total"] = round(r_mohm, 3)
-                g.nets[net].parasitics["copper_source"] = board_path
-                drop_mv = total_i * r_mohm
-                share_note = ""
-                if top_via and top_via[0] > 0:
-                    g.nets[net].parasitics["max_via_share_pct"] = round(100 * top_via[0], 1)
-                    share_note = f", max via share {100 * top_via[0]:.0f}%"
-                add("INFO", bname, "pcb-pour-backannotate",
-                    f"{short(net)} (2D KCL pour): R_cu={r_mohm:.2f} mOhm -> {drop_mv:.1f} mV, {total_i * total_i * r_ohm * 1e3:.1f} mW at {total_i:.2f} A{share_note}")
-            except Exception as exc:
-                add("REVIEW", bname, "pcb-pour-note", f"{short(net)} uses a copper pour; run copper_solver.py ({exc})")
+        poured = net in pours
+        if not poured:  # tracks and vias only: the cut with the least IPC-2221 capacity decides
+            scale, tight = cs.copper_capacity(board, net, src, wants, g.copper_oz, rise)
+            if scale <= 0:
+                add("MISSING", bname, "pcb-unrouted", f"{short(net)}: no copper path connects {src[0]} to {wants[0][0][0]}")
+                continue
+            if scale < 2.0:
+                add("VIOLATION" if scale < 1.0 else "REVIEW", bname, "pcb-copper-capacity" if scale < 1.0 else "pcb-copper-tight",
+                    f"{short(net)}: carries {total_i:.2f} A, copper capacity {total_i * scale:.2f} A at {rise:g} C rise (bottleneck: {tight})")
+        answer = solved[bname, net]
+        if isinstance(answer, str):
+            add("MISSING", bname, "pcb-copper-not-judged", f"{short(net)} could not be solved here; run copper_solver.py on it ({answer})")
             continue
-
-        # Track/via path: check IPC-2221 max-flow capacity AND back-annotate actual copper resistance
-        scale, tight = copper_capacity(board, net, src, wants, g.copper_oz, rise)
-        if scale <= 0:
-            add("MISSING", bname, "pcb-unrouted", f"{short(net)}: no copper path connects {src[0]} to {wants[0][0][0]}")
-        elif scale < 1.0:
-            add("VIOLATION", bname, "pcb-copper-capacity",
-                f"{short(net)}: carries {total_i:.2f} A, copper capacity {total_i * scale:.2f} A at {rise:g} C rise (bottleneck: {tight})")
-        elif scale < 2.0:
-            add("REVIEW", bname, "pcb-copper-tight",
-                f"{short(net)}: carries {total_i:.2f} A, capacity {total_i * scale:.2f} A (bottleneck: {tight})")
-
-        dst_all = [p for plist, _ in wants for p in plist]
-        r_ohm = _segment_path_resistance_ohm(board, net, src, dst_all, g.copper_oz)
-        if r_ohm is not None:
-            r_mohm = r_ohm * 1e3
-            g.nets[net].parasitics["r_mohm_total"] = round(r_mohm, 3)
-            g.nets[net].parasitics["copper_source"] = board_path
-            drop_mv = total_i * r_mohm
-            v_lo = g.nets[net].v_range[0] if g.nets[net].v_range else None
-            if v_lo and v_lo > 0 and drop_mv > 30.0 * v_lo:  # >3% rail drop on a single path
-                add("VIOLATION", bname, "pcb-copper-drop",
-                    f"{short(net)}: copper R={r_mohm:.1f} mOhm drops {drop_mv:.1f} mV (>3% of {v_lo:g} V) at {total_i:.2f} A")
-            else:
-                add("INFO", bname, "pcb-copper-backannotate",
-                    f"{short(net)}: R_cu={r_mohm:.2f} mOhm -> {drop_mv:.1f} mV, {total_i * total_i * r_ohm * 1e3:.1f} mW at {total_i:.2f} A")
+        (r_ohm, top_via, peak_dens, far), grid = answer
+        far_pad = wants[far][0][0]
+        r_mohm = r_ohm * 1e3
+        g.nets[net].parasitics["r_mohm_total"] = round(r_mohm, 3)
+        g.nets[net].parasitics["copper_source"] = board_path
+        drop_mv = total_i * r_mohm  # at the consumer that loses most, every consumer drawing its own share
+        why = []
+        vr = g.nets[net].v_range
+        v_ref = min(abs(x) for x in vr) if vr and vr[0] * vr[1] > 0 else None
+        if v_ref and drop_mv > 30.0 * v_ref:
+            why.append(f"{far_pad} loses {drop_mv:.0f} mV, more than 3% of {v_ref:g} V")
+        elif v_ref and drop_mv * surge > 30.0 * v_ref:
+            why.append(f"{far_pad} loses {drop_mv * surge:.0f} mV at the {total_i * surge:.2f} A peak, more than 3% of {v_ref:g} V")
+        if poured:
+            if grid > 0.8:  # a neck narrower than one cell is drawn one cell wide: good enough for the drop, not for the neck
+                add("REVIEW", bname, "pcb-pour-coarse", f"{short(net)} is too large for a fine grid here ({grid:g} mm used); find its narrowest place with copper_solver.py")
+            dens_a, layer = total_i * peak_dens[0], cs.physical_order(board.copper_layers)[peak_dens[3]]
+            slow = 4.4 if layer in ("F.Cu", "B.Cu") else 2.2  # IPC-2221, 1 mm wide, 40 C rise: a long neck must stay below, a short one cools into the pour
+            where = f"{dens_a:.1f} A per mm width per oz at ({peak_dens[1]:.1f}, {peak_dens[2]:.1f}) {layer}"
+            if dens_a > (melt := 15.0 if slow > 4 else 7.5):  # inner layers carry half at the same rise
+                why.append(f"{where}, limit {melt:g}")
+            elif dens_a > slow:
+                add("REVIEW", bname, "pcb-neck", f"{short(net)}: {where}; above {slow:g} only a short neck stays cool")
+        share_note = ""
+        if top_via[0] > 0:
+            g.nets[net].parasitics["max_via_share_pct"] = round(100 * top_via[0], 1)
+            share_note = f", max via share {100 * top_via[0]:.0f}%"
+            drill = min((v.drill for v in board.vias if v.net == net and math.dist((v.x, v.y), top_via[1:3]) < 0.01), default=0.5)
+            hot = (total_i * top_via[0] / ipc2221_current(math.pi * (drill + 0.018) * 0.018 / 0.00064516, 1.0, 0.024)) ** (1 / 0.44)  # rise in C
+            note = f"via at ({top_via[1]:.1f}, {top_via[2]:.1f}), {drill:.2f} mm drill, carries {total_i * top_via[0]:.1f} A: about {hot:.0f} C rise by IPC-2221"
+            if hot > 40.0:
+                why.append(note)
+            elif hot > 20.0:
+                add("REVIEW", bname, "pcb-via-warm", f"{short(net)}: {note}")
+        if why:
+            add("VIOLATION", bname, "pcb-copper-overload", f"{short(net)} at {total_i:.2f} A: {'; '.join(why)}")
+        add("INFO", bname, "pcb-pour-backannotate" if poured else "pcb-copper-backannotate",
+            f"{short(net)} ({grid:g} mm grid): R_cu={r_mohm:.2f} mOhm -> {drop_mv:.1f} mV, {total_i * total_i * r_ohm * 1e3:.1f} mW at {total_i:.2f} A{share_note}")
 
     # Re-run whole-board power network WITH back-annotated copper resistances to catch cumulative rail-drift
     if target_block is None and any(nn.parasitics.get("r_mohm_total") for nn in g.nets.values()):
@@ -366,25 +515,60 @@ def _run_pcb_back_annotation(g: BoardGraph, board_path: str, target_block: str |
                 add("UNCHECKABLE", b["name"], "loop-pins", f"critical loop '{lp.get('name', '?')}': pad(s) not found on PCB")
                 continue
             l_nh, perim_mm = est
+            if lp.get("max_l_nh") is None and lp.get("di_dt_a_ns") is None:
+                add("MISSING", b["name"], "loop-limits", f"critical loop '{lp.get('name', '?')}' (~{l_nh:.1f} nH) has neither max_l_nh nor di_dt_a_ns, so nothing was judged")
             if lp.get("max_l_nh") is not None and l_nh > float(lp["max_l_nh"]):
                 add("VIOLATION", b["name"], "loop-inductance",
                     f"loop '{lp.get('name', '?')}': perimeter {perim_mm:.1f} mm -> ~{l_nh:.1f} nH > max {float(lp['max_l_nh']):g} nH")
             if lp.get("di_dt_a_ns") is not None and b.get("in"):
                 v_spike = l_nh * float(lp["di_dt_a_ns"])  # nH * A/ns = V!
-                v_in_hi = _block_v_range(g, str(b["in"]))[1]
+                v_in_hi = _block_v_range(g, str(b["out"] if b["type"] == "boost" and b.get("out") else b["in"]))[1]  # a boost switch blocks V_out
                 v_peak = v_in_hi + v_spike
                 # Compare against primary switch/IC voltage rating
                 prim = b.get("ic") or b.get("part") or b.get("high") or (b.get("high_fets") or [None])[0]
                 v_lim = None
                 if prim and prim in g.nodes:
                     lim = g.nodes[prim].limits
-                    v_lim = lim.get("vds_max") or lim.get("vin_max") or lim.get("v_abs_max")
+                    v_lim = lim.get("vds_max") or lim.get("vsw_max") or (lim.get("vin_max") if b["type"] != "boost" else None) or lim.get("v_abs_max")
                 if v_lim is not None and v_peak > float(v_lim):
                     add("VIOLATION", b["name"], "pcb-ringing-overvoltage",
-                        f"loop '{lp.get('name', '?')}': V_in({v_in_hi:g} V) + L*di/dt({l_nh:.1f} nH * {lp['di_dt_a_ns']:g} A/ns = {v_spike:.1f} V) = {v_peak:.1f} V > {prim} limit {float(v_lim):g} V")
-                elif v_lim is not None:
+                        f"loop '{lp.get('name', '?')}': {'V_out' if b['type'] == 'boost' else 'V_in'}({v_in_hi:g} V) + L*di/dt({l_nh:.1f} nH * {lp['di_dt_a_ns']:g} A/ns = {v_spike:.1f} V) = {v_peak:.1f} V > {prim} limit {float(v_lim):g} V")
+                elif v_lim is None:
+                    add("MISSING", b["name"], "loop-limits", f"loop '{lp.get('name', '?')}': no vds_max, vin_max, or v_abs_max to compare {v_peak:.1f} V with")
+                else:
                     add("INFO", b["name"], "loop-ringing-ok",
                         f"loop '{lp.get('name', '?')}': ~{l_nh:.1f} nH ({perim_mm:.1f} mm) -> V_peak={v_peak:.1f} V <= {float(v_lim):g} V")
+
+    for b in selected:
+        if b["type"] not in ("buck", "boost") or b.get("critical_loops") or b.get("ic") not in g.nodes:
+            continue
+        if (loop := _converter_loop(g, board, b)) is None:
+            add("REVIEW", b["name"], "input-loop", f"no ceramic found between the switch and ground of {b['ic']}: its hot loop was not judged")
+            continue
+        loops_checked += 1
+        l_nh, mm, cap = loop
+        lim = g.nodes[b["ic"]].limits
+        t_sw = float(lim.get("t_edge_ns") or 5.0)
+        if lim.get("t_edge_ns") is None:
+            g.assume(f"{b['ic']}:edge", f"the switch current of {b['ic']} changes over in 5 ns (limits.t_edge_ns)")
+        amps = 1.3 * max((getattr(g, "solution", {}) or {}).get("amps_peak", {}).get(g.resolve_net(str(b["out"])), 0.0), float(b.get("current_a") or 0.0), float(b.get("peak_a") or 0.0))
+        volts = _block_v_range(g, str(b["in" if b["type"] == "buck" else "out"]))[1]
+        if b["type"] == "boost":
+            amps *= volts / max(0.85 * _block_v_range(g, str(b["in"]))[0], 1e-3)
+        top, hard = volts + l_nh * amps / t_sw, lim.get("vsw_max") or lim.get("v_abs_max")
+        v_lim = hard or lim.get("vin_max")
+        text = f"hot loop {b['ic']} - {cap}: {mm:.0f} mm, ~{l_nh:.0f} nH; {volts:g} V + {l_nh * amps / t_sw:.1f} V spike ({amps:.2g} A in {t_sw:g} ns) = {top:.1f} V"
+        sure = volts + l_nh * amps / (t_sw if lim.get("t_edge_ns") is not None else 2.0 * t_sw)  # an assumed edge must not decide alone
+        if v_lim and top > float(v_lim):
+            add("VIOLATION" if hard and sure > float(v_lim) else "REVIEW", b["name"], "input-loop", f"{text}, above {float(v_lim):g} V")
+        elif l_nh > 15.0 or (v_lim and top > 0.8 * float(v_lim) and l_nh * amps / t_sw > 0.05 * float(v_lim)):
+            add("REVIEW", b["name"], "input-loop", text + (f", close to {float(v_lim):g} V" if v_lim and top > 0.8 * float(v_lim) else "; move the capacitor closer"))
+        else:
+            add("INFO", b["name"], "input-loop", text)
+
+    bare = [b["name"] for b in selected if b["type"] in ("half_bridge", "three_phase_bridge") and not b.get("critical_loops")]
+    if bare:
+        add("REVIEW", "board" if target_block is None else target_block, "loop-not-declared", f"no critical_loops for {', '.join(bare[:6])}: switching-loop inductance was not judged")
 
     hv_checked = _check_hv_clearance(g, board, add) if target_block is None else 0
     return paths_checked, loops_checked, hv_checked
@@ -395,37 +579,54 @@ def _run_single_fault_fmea(g: BoardGraph, target_block: str | None, add) -> int:
     sol = getattr(g, "solution", {}) or {}
     selected = [b for b in g.blocks if target_block is None or b["name"] == target_block]
     explicit_targets = set(g.spec.get("fmea_targets") or [])
+    single_fault = bool(g.spec.get("single_fault_required"))  # the project demands that one failed part destroys nothing else
     faults_tested = 0
 
     # 1. Feedback divider open/short FMEA on buck/boost regulators:
     #    If lower FB resistor opens -> V_out drops to V_ref (fail-safe).
     #    If upper FB resistor opens or lower FB shorts -> V_FB=0 -> V_out runs away up to V_in,max (buck)!
     for b in selected:
-        if b["type"] != "buck" or not b.get("ic") or b["ic"] not in g.nodes:
+        if b["type"] not in ("buck", "linear", "boost") or not b.get("ic") or b["ic"] not in g.nodes or not b.get("out"):
             continue
         ic = b["ic"]
-        hit = g.coil_of(b)
-        if not hit:
-            continue
-        out_net = hit[2]
+        out_net = g.resolve_net(str(b["out"]))
         fb = g.nodes[ic].pin_net(r"V?(FB|ADJ|SENSE)\d?")
         if not fb or fb == out_net:
             continue
         top_r = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and out_net in g.nodes[t.ref].other_nets(fb)]
         low_r = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and any(is_ground(x) for x in g.nodes[t.ref].other_nets(fb))]
-        if len(top_r) == 1 and len(low_r) == 1:
+        if top_r and low_r:
             faults_tested += 1
-            v_in_hi = _block_v_range(g, str(b["in"]))[1]
+            if b["type"] == "boost":
+                lim = g.nodes[ic].limits.get("v_ovp_max")
+                if lim is None:
+                    add("MISSING" if single_fault or {*top_r, *low_r} & explicit_targets else "REVIEW", b["name"], "fmea-boost-runaway",
+                        f"single fault ({'/'.join(top_r)} open or {'/'.join(low_r)} short) drives {short(out_net)} up without a limit from the input; give v_ovp_max of {ic} if it has output over-voltage protection")
+                    continue
+                v_in_hi = float(lim)
+            else:
+                v_in_hi = _block_v_range(g, str(b["in"]))[1]
             # Check if any clamp protects out_net below downstream v_abs_max
             clamps = [blk for blk in g.blocks if blk["type"] == "clamp" and blk.get("in") and g.resolve_net(str(blk["in"])) == out_net]
             v_fault = v_in_hi
             if clamps:
-                c_lims = [g.nodes[c["part"]].limits.get("vc_max") for c in clamps if c.get("part") in g.nodes]
-                c_lims = [float(x) for x in c_lims if x is not None]
-                if c_lims:
-                    v_fault = min(v_fault, min(c_lims))
+                # The converter keeps pushing its current limit into the clamp: a pulse rating does not survive that
+                ilim = float(g.nodes[ic].limits.get("ilim_max") or g.nodes[ic].limits.get("ilim_min") or 0.0)
+                for c in clamps:
+                    lim = g.nodes[c["part"]].limits if c.get("part") in g.nodes else {}
+                    if lim.get("vc_max") is None or float(lim["vc_max"]) >= v_in_hi:
+                        continue
+                    need_w = float(lim["vc_max"]) * ilim
+                    if ilim > 0 and float(lim.get("p_max_w") or 0.0) >= need_w:
+                        v_fault = min(v_fault, float(lim["vc_max"]))
+                    else:
+                        add("INFO", b["name"], "fmea-clamp-not-credited", f"{c['part']} would have to absorb about {need_w:.0f} W for as long as the fault lasts; give a continuous p_max_w above that, or add a crowbar and fuse")
             # Check downstream capacitors & parts with v_abs_max on out_net
             victims: list[str] = []
+            blind = [t.ref for t in g.nets[out_net].terminals if t.ref != ic and g.nodes[t.ref].is_a("U") and t.kicad_type.startswith("power_in") and g.nodes[t.ref].limits.get("v_abs_max") is None]
+            if blind:
+                add("MISSING" if single_fault or {*top_r, *low_r} & explicit_targets else "REVIEW", b["name"], "fmea-victim-unknown",
+                    f"a feedback fault drives {short(out_net)} toward {v_fault:g} V; give limits.v_abs_max of {', '.join(sorted(set(blind))[:6])} to judge it")
             for t in g.nets[out_net].terminals:
                 cn = g.nodes[t.ref]
                 if t.ref == ic:
@@ -438,9 +639,9 @@ def _run_single_fault_fmea(g: BoardGraph, target_block: str | None, add) -> int:
                     if rm and v_fault > float(rm[1]):
                         victims.append(f"{t.ref} ({rm[1]}V cap)")
             if victims:
-                lv = "VIOLATION" if (top_r[0] in explicit_targets or low_r[0] in explicit_targets) else "REVIEW"
+                lv = "VIOLATION" if single_fault or {*top_r, *low_r} & explicit_targets else "REVIEW"
                 add(lv, b["name"], "fmea-fb-open-overvoltage",
-                    f"single fault ({top_r[0]} open or {low_r[0]} short) drives {short(out_net)} toward {v_fault:g} V -> exceeds {', '.join(victims[:4])}")
+                    f"single fault ({'/'.join(top_r)} open or {'/'.join(low_r)} short) drives {short(out_net)} toward {v_fault:g} V -> exceeds {', '.join(victims[:4])}")
 
     # 2. MNA passive divider lower-leg open FMEA (e.g. battery voltage sense divider losing GND leg -> MCU ADC clamp current!)
     if sol.get("corners"):
@@ -456,10 +657,7 @@ def _run_single_fault_fmea(g: BoardGraph, target_block: str | None, add) -> int:
             if any(is_ground(x) for x in ends):
                 other = [x for x in ends if not is_ground(x)]
                 if len(other) == 1 and other[0] in base_mna_v and other[0] not in fixed_v:
-                    if not explicit_targets or ref in explicit_targets or any(
-                        _pin_spec_for(g.nodes[t.ref], t).get("domain") for t in g.nets[other[0]].terminals
-                    ):
-                        cand_low_res.append((ref, other[0]))
+                    cand_low_res.append((ref, other[0]))
 
         for r_low, mid_net in cand_low_res:
             # Inject open-circuit fault on r_low and re-solve MNA
@@ -467,44 +665,38 @@ def _run_single_fault_fmea(g: BoardGraph, target_block: str | None, add) -> int:
             if mid_net not in fault_v:
                 continue
             faults_tested += 1
-            v_mid_fault = fault_v[mid_net]
-            # Compute Thevenin source resistance looking back from mid_net to fixed rails (parallel upper resistors)
-            r_up_inv = 0.0
-            for t in g.nets[mid_net].terminals:
-                cn = g.nodes[t.ref]
-                if t.ref == r_low or not cn.is_a("R") or len(cn.pins) != 2:
-                    continue
-                rv = ohms(cn.value)
-                if rv and rv > 0:
-                    r_up_inv += 1.0 / rv
-            r_th = (1.0 / r_up_inv) if r_up_inv > 0 else 1.0
-
-            # Check every IC pin with domain/v_abs_max on mid_net
-            for t in g.nets[mid_net].terminals:
-                cn = g.nodes[t.ref]
-                ps = _pin_spec_for(cn, t)
-                if not ps:
-                    continue
-                dom = ps.get("domain")
-                v_clamp = None
-                if dom:
-                    try:
-                        dnet = g.resolve_net(str(dom))
-                        if g.nets[dnet].v_range:
-                            v_clamp = g.nets[dnet].v_range[0] + float(ps.get("domain_plus_v", 0.3))
-                    except Uncheckable:
-                        pass
-                if ps.get("v_abs_max") is not None:
-                    v_clamp = min(v_clamp, float(ps["v_abs_max"])) if v_clamp is not None else float(ps["v_abs_max"])
-                if v_clamp is not None and v_mid_fault > v_clamp + 1e-6:
+            # Every clamped pin whose net moves with this fault, also one behind a series resistor
+            for net in sorted(n for n, v in fault_v.items() if n not in fixed_v and abs(v - base_mna_v.get(n, v)) > 1e-6):
+                v_fault_net = fault_v[net]
+                for t in g.nets[net].terminals:
+                    ps = _pin_spec_for(g.nodes[t.ref], t)
+                    if not ps:
+                        continue
+                    v_clamp = None
+                    if ps.get("domain"):
+                        try:
+                            dnet = g.resolve_net(str(ps["domain"]))
+                            if ps.get("five_v_tolerant"):
+                                v_clamp = float(ps.get("v_abs_max") or 5.5)
+                            elif g.nets[dnet].v_range:
+                                v_clamp = g.nets[dnet].v_range[0] + float(ps.get("domain_plus_v", 0.3))
+                        except Uncheckable:
+                            pass
+                    if ps.get("v_abs_max") is not None:
+                        v_clamp = min(v_clamp, float(ps["v_abs_max"])) if v_clamp is not None else float(ps["v_abs_max"])
+                    if v_clamp is None or v_fault_net <= v_clamp + 1e-6:
+                        continue
+                    # Source resistance seen by the pin: push 1 mA into the net and read how far it moves
+                    probe, _, _ = solve_linear_mna(g, fixed_v, resistor_override={r_low: math.inf}, inject_a={net: 1e-3})
+                    r_th = max((probe[net] - v_fault_net) / 1e-3, 1.0)
                     clamp_max_ma = float(ps.get("clamp_max_ma", 2.0))
-                    i_ma = 1e3 * (v_mid_fault - v_clamp) / max(r_th, 1.0)
+                    i_ma = 1e3 * (v_fault_net - v_clamp) / r_th
                     if i_ma > clamp_max_ma:
                         add("VIOLATION", target_block or "board", "fmea-divider-open-clamp",
-                            f"single fault ({r_low} open): {short(mid_net)} rises to {v_mid_fault:.1f} V -> {t.ref}.{t.pin} ESD clamp sees {i_ma:.2f} mA (via R_th={r_th:g} ohm) > {clamp_max_ma:g} mA limit")
+                            f"single fault ({r_low} open): {short(net)} rises to {v_fault_net:.1f} V -> {t.ref}.{t.pin} ESD clamp sees {i_ma:.2f} mA (via R_th={r_th:.0f} ohm) > {clamp_max_ma:g} mA limit")
                     else:
                         add("INFO", target_block or "board", "fmea-divider-open-safe",
-                            f"single fault ({r_low} open): {short(mid_net)} rises to {v_mid_fault:.1f} V, limited by R_th={r_th:g} ohm to {i_ma:.2f} mA <= {clamp_max_ma:g} mA")
+                            f"single fault ({r_low} open): {short(net)} rises to {v_fault_net:.1f} V, limited by R_th={r_th:.0f} ohm to {i_ma:.2f} mA <= {clamp_max_ma:g} mA")
 
     return faults_tested
 
@@ -523,9 +715,11 @@ def check_c7_pcb_and_fmea(
     if board_path:
         paths_checked, loops_checked, hv_checked = _run_pcb_back_annotation(g, board_path, target_block, add)
     else:
-        add("INFO", target_block or "board", "pcb-not-supplied", "no --board .kicad_pcb given: PCB copper back-annotation and loop L*di/dt skipped (schematic-stage FMEA still runs)")
+        add("REVIEW", target_block or "board", "pcb-not-supplied", "no --board .kicad_pcb given: PCB copper back-annotation and loop L*di/dt skipped (schematic-stage FMEA still runs)")
 
     faults_tested = _run_single_fault_fmea(g, target_block, add)
 
-    cov = f"pcb_paths={paths_checked}, critical_loops={loops_checked}, hv_nets={hv_checked}, single_faults={faults_tested}"
+    if board_path and not paths_checked and not loops_checked:
+        add("MISSING", target_block or "board", "nothing-checked", "a board was given but no power path or switching loop could be measured on it")
+    cov = f"pcb_paths={paths_checked}, critical_loops={loops_checked}, hv_nets={hv_checked} (tracks, vias, pads; not pours), single_faults={faults_tested}"
     return _summarize("c7_pcb_and_fmea", "C7 PCB Parasitic Back-Annotation & Single-Fault FMEA", findings, cov)

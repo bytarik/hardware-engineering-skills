@@ -39,6 +39,7 @@ class Pad:
     attr: str
     pinfunction: str = ""
     pintype: str = ""
+    outline: list[tuple[list[tuple[float, float]], float]] = field(default_factory=list)  # real copper: (points, rounding radius) per piece
 
 
 @dataclass
@@ -613,9 +614,10 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
             if net_name:
                 resolved_copper_nets += 1
             wx, wy = _pad_world_xy(fx, fy, deg, px, py)
+            outline = _pad_outline(pn, sx, sy, lambda x, y, c=math.cos(math.radians(pdeg)), s=math.sin(math.radians(pdeg)): (wx + x * c + y * s, wy - x * s + y * c))
             fp.pads.append(Pad(
                 ref=ref, num=pnum, wx=wx, wy=wy, sx=sx, sy=sy,
-                angle_deg=pdeg, layers=lset, net=net_name, attr=pattr, pinfunction=pfunc, pintype=ptype,
+                angle_deg=pdeg, layers=lset, net=net_name, attr=pattr, pinfunction=pfunc, pintype=ptype, outline=outline,
             ))
         footprints[ref] = fp
 
@@ -624,6 +626,36 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
         segments=segments, vias=vias, edge_points=edge_points, bad_arcs=bad_arcs,
         zones=zones, copper_net_nodes=copper_net_nodes, resolved_copper_nets=resolved_copper_nets,
     )
+
+
+def _pad_outline(pn: list[Any], sx: float, sy: float, world: Any) -> list[tuple[list[tuple[float, float]], float]]:
+    """Copper of a pad as pieces of (points, radius): one point is a disc, two a capsule, more a polygon with rounded corners."""
+    kind = str(pn[3]) if len(pn) > 3 and not isinstance(pn[3], list) else "rect"
+    drill, options, prims, ratio = _child(pn, "drill"), _child(pn, "options"), _child(pn, "primitives"), _child(pn, "roundrect_rratio")
+    off = _child(drill, "offset") if drill else None
+    ox, oy = (_f(off[1]), _f(off[2])) if off and len(off) >= 3 else (0.0, 0.0)
+    if kind == "custom":
+        anchor = _child(options, "anchor") if options else None
+        kind = str(anchor[1]) if anchor and len(anchor) > 1 else "circle"
+    r = min(sx, sy) / 2 if kind in ("circle", "oval") else min(sx, sy) * (_f(ratio[1]) if ratio and kind == "roundrect" else 0.0)
+    hx, hy = max(sx / 2 - r, 0.0), max(sy / 2 - r, 0.0)
+    corners = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+    pieces = [(list(dict.fromkeys(corners)), r)]
+    for g in (prims[1:] if prims else []):
+        if not isinstance(g, list):
+            continue
+        half = _f((_child(g, "width") or [0, 0])[1]) / 2
+        at = lambda tag: (_f(q[1]), _f(q[2])) if (q := _child(g, tag)) and len(q) >= 3 else None
+        if g[0] == "gr_poly" and (pts := _child(g, "pts")):
+            pieces.append(([(_f(q[1]), _f(q[2])) for q in _children(pts, "xy") if len(q) >= 3], half))
+        elif g[0] == "gr_line" and at("start") and at("end"):
+            pieces.append(([at("start"), at("end")], half))
+        elif g[0] == "gr_circle" and at("center") and at("end"):
+            pieces.append(([at("center")], math.dist(at("center"), at("end")) + half))
+        elif g[0] == "gr_rect" and at("start") and at("end"):
+            (x0, y0), (x1, y1) = at("start"), at("end")
+            pieces.append(([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], half))
+    return [([world(x + ox, y + oy) for x, y in pts], rad) for pts, rad in pieces if pts]
 
 
 def _pt_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> tuple[float, float]:

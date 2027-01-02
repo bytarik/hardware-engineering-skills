@@ -13,6 +13,7 @@ Exit codes: 0 all checks clean | 1 at least one violation | 2 uncheckable (missi
 from __future__ import annotations
 
 import argparse
+import difflib
 import fnmatch
 import json
 import math
@@ -32,7 +33,7 @@ VALID_STAGES = ("schematic", "layout_locked", "verified")
 VALID_BLOCK_TYPES = (
     "buck", "boost", "linear", "series", "switch",
     "half_bridge", "three_phase_bridge", "filter", "clamp",
-    "load", "mcu", "interface", "sensor", "analog", "other",
+    "load", "led", "mcu", "interface", "sensor", "analog", "other",
 )
 VALID_NODE_KINDS = (
     "ic", "regulator_buck", "regulator_boost", "regulator_linear",
@@ -73,26 +74,75 @@ BLOCK_LIMIT_NEEDS: dict[str, tuple[str, ...]] = {
 
 POSITIVE_LIMIT_KEYS = {
     "vin_max", "iout_max", "ilim_min", "ilim_max", "fsw_khz", "rds_hs_mohm", "rds_ls_mohm",
-    "rds_hot_mohm", "rds_25_mohm", "tj_max", "rth_ja", "rth_jc", "isat_a", "irms_a",
+    "rds_hot_mohm", "tj_max", "rth_ja", "rth_jc", "isat_a", "irms_a",
     "dcr_mohm", "vdo_v", "i_max_a", "p_max_w", "vds_max", "vgs_max", "vrwm", "vc_max",
-    "v_abs_max", "r_mohm", "c_eff_uf", "t_ss_ms", "i2t_a2s",
+    "v_abs_max", "r_mohm", "c_eff_uf", "t_ss_ms", "i2t_a2s", "ta_max", "vgs_th", "vcp_boost_v",
 }
 
 ALLOWED_TOP_KEYS = {
     "schema_version", "board", "ambient_c", "copper_oz", "enclosure_c_per_w",
     "trace_rise_c", "r_tol", "supplies", "logic_families", "nets", "nodes", "blocks",
-    "fmea_targets", "accepted_assumptions", "evidence",
+    "fmea_targets", "accepted_assumptions", "evidence", "not_applicable", "single_fault_required",
 }
+
+# Every field a check reads. A field that is not listed here would be ignored, so it is reported instead of accepted.
+KNOWN_FIELDS: dict[str, set[str]] = {
+    "node": set("kind source limits pin_specs".split()),
+    "limits": set().union(*BLOCK_LIMIT_NEEDS.values()) | POSITIVE_LIMIT_KEYS | set(
+        "efficiency iq_ma rds_is_hot rds_alpha rds_ref_c t_sw_ns c_sw_pf diode_vf_v cmos_pass tol vref ven_rise_v ton_min_ns "
+        "toff_min_ns vf_v vsd_v t_dead_ns qrr_nc coss_pf rth_cs rth_sa i_rms_max_a esr_mohm i2t_max_a2s life_hours t_rated_c i_rms_a "
+        "self_heat_c min_life_hours vsw_max v_ovp_max c_out_min_uf io_v t_edge_ns i_peak_max_a qsw_nc v_plateau_v i_max_from_r internal_load_pf freq_mhz cl_pf c_stray_pf esr_ohm c0_pf gm_ma_v vpp dl_max_uw".split()),
+    "pin_specs": set("role logic domain domain_plus_v v_abs_min v_abs_max five_v_tolerant clamp_max_ma c_in_pf max_rise_ns "
+                     "r_in_ohm r_source_ohm internal_pull_up external_pull_up strap trip_v trips".split()),
+    "net": set("class v_range powered_when parasitics c_bus_pf clearance_min_mm".split()),
+    "logic_families": set("vdd vil_max vih_min vol_max voh_min open_drain".split()),
+    "supply": set("connector v_range i_max_a source".split()),
+    "port": set("net dir v_range i_max_a ripple_max_mv logic ored".split()),
+    "critical_loops": set("name pins max_l_nh di_dt_a_ns".split()),
+    "block": set("name type stage sheet parts ports critical_loops evidence reason source ic part l high low high_fets low_fets in out "
+                 "low_side current_a peak_a bus_current_a fsw_khz t_dead_ns stall_worst_case overshoot_v vgs_drive_v "
+                 "gate_supply_max_ma thermal_group_rth_c_per_w protects r duty r_tol ripple_max_mv startup_load_a damping_ohm damping_c_uf".split()),
+}
+
+# Questions no check here can answer. Each needs an evidence file or a reasoned "NA: ...".
+OPEN_QUESTIONS: dict[str, tuple[str, ...]] = {
+    "buck": ("stability",), "boost": ("stability",), "linear": ("stability",),
+    "switch": ("turn-off",), "half_bridge": ("turn-off",), "three_phase_bridge": ("turn-off",),
+}
+BOARD_QUESTIONS = {
+    "fault": "open/short sweep of protection and power parts beyond the divider faults in C7",
+    "startup": "rail sequence, inrush, hot-plug overshoot",
+    "protection": "fuse, clamp, and FET energy (I2t, SOA) during a short",
+}
+# Logic-side blocks: a block of this type that names a supply net draws current from it like any load.
+LOGIC_BLOCK_TYPES = ("mcu", "interface", "sensor", "analog")
+
+
+def reasoned(text: Any) -> str:
+    """Return the reason of a written-out exemption, or '' when it is missing or too short to mean anything."""
+    t = re.sub(r"^NA:\s*", "", str(text or "").strip())
+    return t if len(t) >= 10 else ""
+
+
+def unknown_fields(where: str, data: Any, group: str) -> list[str]:
+    """Name every field no check reads; 'note' and '_...' are free text."""
+    out = []
+    for key in sorted(set(data) - KNOWN_FIELDS[group]) if isinstance(data, dict) else []:
+        if key == "note" or key.startswith("_"):
+            continue
+        near = difflib.get_close_matches(key, KNOWN_FIELDS[group], 1)
+        out.append(f"{where}.{key} is read by no check" + (f"; did you mean {near[0]}?" if near else ""))
+    return out
 
 
 def parse_si(value: str, unit: str) -> float | None:
-    """Parse engineering values: '2,2uF 100V' -> 2.2e-6, '4n7' -> 4.7e-9, '68uH 2A' -> 6.8e-5."""
+    """Parse engineering values: '2,2uF 100V' -> 2.2e-6, '4n7' -> 4.7e-9, '10UF' and 'X7R 10uF' -> 1e-5, '1F 5.5V' -> 1.0."""
     v = value.strip().replace(",", ".")
-    if m := re.match(r"(\d+)([pnu\u00b5\u03bcm])(\d+)", v):
-        return float(f"{m[1]}.{m[3]}") * UNIT_SCALE[m[2]]
-    if m := re.match(rf"(\d+(?:\.\d+)?)\s*([pnu\u00b5\u03bcm])(?:{unit})?(?![A-Za-z])", v):
-        return float(m[1]) * UNIT_SCALE[m[2]]
-    return None
+    scale = lambda p: UNIT_SCALE.get(p if p == "m" else p.lower()) if p != "M" else None  # 'MF' is read as milli by some, micro by others
+    if m := re.match(r"(\d+)([pnumPNU\u00b5\u03bc])(\d+)", v):
+        return float(f"{m[1]}.{m[3]}") * scale(m[2])
+    m = re.search(rf"(?<![\w.])(\d+(?:\.\d+)?)\s*([pnumPNUM\u00b5\u03bc]?){unit}(?![A-Za-z])", v) or re.match(r"(\d+(?:\.\d+)?)\s*([pnumPNU\u00b5\u03bc])(?![A-Za-z])", v)
+    return float(m[1]) * k if m and (k := scale(m[2])) is not None else None
 
 
 def parse_range(x: Any, label: str = "range") -> tuple[float, float]:
@@ -133,6 +183,7 @@ class ComponentNode:
     footprint: str
     sheet: str
     about: str
+    sym: str = ""
     pins: dict[str, PinData] = field(default_factory=dict)
     # Spec-provided fields (never duplicated from netlist):
     kind: str = ""
@@ -164,9 +215,7 @@ class NetNode:
     # Spec-provided & back-annotated fields:
     net_class: str = ""
     v_range: tuple[float, float] | None = None
-    v_fault_max: float | None = None
     powered_when: str = "always"
-    ref_plane: str = ""
     parasitics: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -211,7 +260,7 @@ class BoardGraph:
         self.logic_families: dict[str, dict[str, Any]] = dict(BUILTIN_LOGIC_FAMILIES)
         self.ambient_c: tuple[float, float] | None = None
         self.copper_oz: tuple[float, float] = (0.0, 0.0)
-        self.assumed: dict[str, None] = {}
+        self.assumed: dict[str, str] = {}  # stable id -> what was assumed
         self._load_netlist(netlist_path)
         if spec is not None:
             self._apply_spec(spec)
@@ -233,7 +282,7 @@ class BoardGraph:
             sheet = (sp.get("names") or "/") if sp is not None else "/"
             lib = comp.find("libsource")
             about = f"{lib.get('part', '')} {lib.get('description', '')}".strip() if lib is not None else ""
-            self.nodes[ref] = ComponentNode(ref=ref, value=val, footprint=fp, sheet=sheet, about=about)
+            self.nodes[ref] = ComponentNode(ref=ref, value=val, footprint=fp, sheet=sheet, about=about, sym=(lib.get("part") or "") if lib is not None else "")
         for n in root.iter("net"):
             name = (n.get("name") or "").strip()
             if not name:
@@ -258,11 +307,14 @@ class BoardGraph:
         if not self.nodes or not any(c.pins for c in self.nodes.values()):
             raise Uncheckable(f"no components/pins in {path} (is this a KiCad XML netlist?)")
 
+    def assume(self, key: str, text: str) -> None:
+        self.assumed[key] = text
+
     def resolve_net(self, name: str) -> str:
         """Resolve a full or short net name; raises Uncheckable if missing or ambiguous."""
         if name in self.nets:
             return name
-        hits = self._short_index.get(name) or self._short_index.get(short(name)) or []
+        hits = self._short_index.get(name) or []  # a path that does not match exactly may mean another sheet: no guess
         if len(hits) == 1:
             return hits[0]
         if len(hits) > 1:
@@ -315,29 +367,29 @@ class BoardGraph:
         self.blocks = raw_blocks
         # Net metadata (validated in detail during C1, but parsed cleanly here where valid)
         for nname, ndata in (spec.get("nets") or {}).items():
-            if nname in self.nets:
-                key = nname
-            else:
-                hits = self._short_index.get(nname) or []
-                key = hits[0] if len(hits) == 1 else ""
-            if not key:
+            try:
+                nn = self.nets[self.resolve_net(nname)]
+            except Uncheckable:
                 continue  # C1 reports unknown/ambiguous nets explicitly
-            nn = self.nets[key]
             if isinstance(ndata, (list, tuple, int, float)):
                 nn.v_range = parse_range(ndata, f"nets[{nname!r}]")
             elif isinstance(ndata, dict):
                 nn.net_class = str(ndata.get("class") or "")
                 if ndata.get("v_range") is not None:
                     nn.v_range = parse_range(ndata["v_range"], f"nets[{nname!r}].v_range")
-                if ndata.get("v_fault_max") is not None:
-                    nn.v_fault_max = float(ndata["v_fault_max"])
                 if ndata.get("powered_when"):
                     nn.powered_when = str(ndata["powered_when"])
-                if ndata.get("ref_plane"):
-                    nn.ref_plane = str(ndata["ref_plane"])
                 if isinstance(ndata.get("parasitics"), dict):
                     nn.parasitics.update(ndata["parasitics"])
+        for sname, sdata in self.supplies.items():  # a range given only under 'supplies' counts for every check
+            try:
+                nn = self.nets[self.resolve_net(sname)]
+            except Uncheckable:
+                continue
+            if nn.v_range is None and sdata.get("v_range") is not None:
+                nn.v_range = parse_range(sdata["v_range"], f"supplies.{sname}.v_range")
         # Node metadata
+        wrong: list[str] = []
         for ref, ndata in (spec.get("nodes") or {}).items():
             if ref not in self.nodes or not isinstance(ndata, dict):
                 continue  # C1 reports missing/malformed node entries
@@ -346,6 +398,17 @@ class BoardGraph:
             cn.source = str(ndata.get("source") or "").strip()
             cn.limits = dict(ndata.get("limits") or {})
             cn.pin_specs = dict(ndata.get("pin_specs") or {})
+            for key, val in cn.limits.items():  # a negative time or charge, or 90 for 90 %, would erase a loss without a trace
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 0:
+                    wrong.append(f"nodes.{ref}.limits.{key} cannot be negative (got {val!r})")
+            if cn.limits.get("efficiency") is not None and not 0.0 < float(cn.limits["efficiency"]) < 1.0:
+                wrong.append(f"nodes.{ref}.limits.efficiency must be a fraction between 0 and 1 (got {cn.limits['efficiency']!r})")
+        for b in self.blocks:
+            for key in ("current_a", "peak_a", "bus_current_a", "fsw_khz", "t_dead_ns", "overshoot_v", "damping_ohm", "damping_c_uf") if isinstance(b, dict) else ():
+                if b.get(key) is not None and float(b[key]) < 0:
+                    wrong.append(f"block {b.get('name')!r}: {key} cannot be negative (got {b[key]!r})")
+        if wrong:  # all of them at once, so one pass over the file fixes them
+            raise Uncheckable("; ".join(wrong))
 
     def coil_of(self, block: dict[str, Any]) -> tuple[str, str, str] | None:
         """Find the buck/boost inductor attached to the IC's switch pin: (inductor_ref, sw_net, other_net)."""
@@ -423,6 +486,27 @@ def check_c1_integrity(
         add("UNCHECKABLE", "board", "block-filter", f"--block {target_block!r} not found in blocks")
         return _summarize("c1_integrity", "C1 Integrity, Agreement & Coverage", findings, "0 blocks matched")
 
+    odd: list[str] = []
+    for ref, nd in (g.spec.get("nodes") or {}).items():
+        if isinstance(nd, dict):
+            odd += unknown_fields(f"nodes.{ref}", nd, "node") + unknown_fields(f"nodes.{ref}.limits", nd.get("limits"), "limits")
+            for pin, ps in (nd.get("pin_specs") or {}).items():
+                odd += unknown_fields(f"nodes.{ref}.pin_specs.{pin}", ps, "pin_specs")
+    for nname, nd in (g.spec.get("nets") or {}).items():
+        odd += unknown_fields(f"nets.{nname}", nd, "net")
+    for fam, fd in (g.spec.get("logic_families") or {}).items():
+        odd += unknown_fields(f"logic_families.{fam}", fd, "logic_families")
+        odd += [f"logic_families.{fam}.{k} is missing, so its margin cannot be calculated" for k in ("vil_max", "vih_min", "vol_max", "voh_min") if isinstance(fd, dict) and fd.get(k) is None]
+    for sname, sd in g.supplies.items():
+        odd += unknown_fields(f"supplies.{sname}", sd, "supply")
+    for b in selected_blocks:
+        odd += unknown_fields(f"block '{b['name']}'", b, "block")
+        for group, key in (("port", "ports"), ("critical_loops", "critical_loops")):
+            for item in b.get(key) or []:
+                odd += unknown_fields(f"block '{b['name']}'.{key}", item, group)
+    for text in odd:
+        add("UNCHECKABLE", "board", "unknown-field", text)
+
     # 2. Validate raw spec 'nodes' and 'nets' keys against the real netlist
     for ref, ndata in (g.spec.get("nodes") or {}).items():
         if ref not in g.nodes:
@@ -442,7 +526,7 @@ def check_c1_integrity(
             add("UNCHECKABLE", "board", "missing-source", f"nodes.{ref} defines limits without a datasheet 'source'")
         # Zero/negative/reversed limits would silently hide violations
         for lk, lv in limits.items():
-            if lv is None or isinstance(lv, bool):
+            if lv is None or isinstance(lv, bool) or lk == "i_max_from_r":
                 continue
             try:
                 lo, hi = parse_range(lv, f"{ref}.limits.{lk}")
@@ -464,6 +548,8 @@ def check_c1_integrity(
         for unit, keys in (("A", ("isat_a", "irms_a", "i_max_a")), ("V", ("vrwm",))):
             if m := re.search(rf"(?<![\w.])(\d+(?:\.\d+)?)\s*{unit}(?![A-Za-z])", vtxt):
                 sch_num = float(m[1])
+                if cn.is_a("L") and limits.get("isat_a") and limits.get("irms_a"):  # one printed current is the lower of the two
+                    keys = (min(("isat_a", "irms_a"), key=lambda k: parse_range(limits[k])[1]),) if all(isinstance(limits[k], (int, float)) for k in ("isat_a", "irms_a")) else ()
                 for k in keys:
                     if limits.get(k) is not None and not isinstance(limits[k], bool):
                         try:
@@ -521,10 +607,11 @@ def check_c1_integrity(
         "series": ("part", "in", "out"),
         "switch": ("part", "in"),
         "clamp": ("part", "in"),
-        "half_bridge": ("high", "low", "in"),
-        "three_phase_bridge": ("high_fets", "low_fets", "in"),
+        "half_bridge": ("high", "low", "in", "current_a", "fsw_khz"),
+        "three_phase_bridge": ("high_fets", "low_fets", "in", "current_a", "fsw_khz"),
         "filter": ("l", "in", "out"),
         "load": ("in",),
+        "led": ("parts", "r", "in"),
     }
 
     for b in selected_blocks:
@@ -575,8 +662,7 @@ def check_c1_integrity(
             if btype == "switch" and b.get("low_side"):
                 # Low-side switch connects to the load net (drain) and GND/shunt (source), not directly to the high-side rail
                 ends = []
-                if not any(is_ground(n) or "SONT" in short(n).upper() or "SHUNT" in short(n).upper() or "SENSE" in short(n).upper() for n in pin_nets):
-                    # Also accept any source pin connected via a small sense resistor (< 1 ohm) to GND
+                if not any(is_ground(n) for n in pin_nets):  # a net name is no proof of a return path; a < 1 ohm resistor to GND is
                     has_shunt = any(
                         g.nodes[t.ref].is_a("R") and (rv := ohms(g.nodes[t.ref].value)) is not None and rv < 1.0
                         and any(is_ground(x) for x in g.nodes[t.ref].other_nets(pn))
@@ -603,6 +689,15 @@ def check_c1_integrity(
                 if named and rnet not in named and rnet in pin_nets:
                     add("VIOLATION", name, "wiring-pin-role",
                         f"{prim} {side}put pin is on {', '.join(sorted(short(x) for x in named))}, not {short(rnet)}")
+            # A MOSFET switch whose body diode points from input to output can never turn off
+            if btype == "switch" and b.get("out") and (d := cn.pin_net(r"D\d?|DRAIN")) and (src := cn.pin_net(r"S\d?|SOURCE")):
+                try:
+                    ends = (g.resolve_net(str(b["in"])), g.resolve_net(str(b["out"])))
+                except Uncheckable:
+                    ends = ("", "")
+                p_type = cn.kind == "mosfet_p" or (cn.kind != "mosfet_n" and bool(re.search(r"PMOS|P-?CH|_P\b|PFET", f"{cn.about} {cn.value} {cn.sym}", re.I)))
+                if (d, src) == (ends if p_type else ends[::-1]):
+                    add("VIOLATION", name, "body-diode-bypass", f"{prim}: its body diode conducts from {short(ends[0])} to {short(ends[1])}, so the switch never opens (swap drain and source)")
             # Active-high EN/SHDN tied directly to GND keeps the rail permanently off
             if btype in ("buck", "boost", "linear", "series"):
                 for p in cn.pins.values():
@@ -622,11 +717,22 @@ def check_c1_integrity(
                 except Uncheckable:
                     pass
 
+        if btype == "boost" and b.get("ic") in g.nodes and b.get("in"):
+            hit = g.coil_of(b)
+            if not hit:
+                add("VIOLATION", name, "missing-inductor", f"no inductor found on switch pin of {b['ic']}")
+            else:
+                try:
+                    if hit[2] != (in_net := g.resolve_net(str(b["in"]))):
+                        add("VIOLATION", name, "inductor-input", f"{hit[0]} comes from {short(hit[2])}, not from {short(in_net)}")
+                except Uncheckable:
+                    pass
+
         # Required datasheet limits & provenance check per block
         check_pairs: list[tuple[str, str]] = []
         if btype in ("buck", "boost", "linear") and b.get("ic"):
             check_pairs.append((b["ic"], btype))
-            if btype == "buck" and (hit := g.coil_of(b)):
+            if btype in ("buck", "boost") and (hit := g.coil_of(b)):
                 check_pairs.append((hit[0], "inductor"))
         elif btype in ("series", "switch", "clamp") and b.get("part"):
             check_pairs.append((b["part"], btype))
@@ -692,6 +798,28 @@ def check_c1_integrity(
         if dup_owners:
             add("REVIEW", "board", "duplicate-owner", f"non-IC part(s) owned by multiple blocks: {', '.join(dup_owners[:8])}")
 
+        # Owning a part is not calculating it: name every power part no formula touches
+        by_name = {b["name"]: b for b in g.blocks}
+        used = {str(r) for b in g.blocks for k in ("ic", "part", "l", "high", "low") for r in [b.get(k)] if r and b.get("type") != "other"}
+        used |= {r for b in g.blocks if b.get("type") == "led" for r in g.block_members(b)}
+        used |= {str(r) for b in g.blocks for k in ("high_fets", "low_fets") for r in b.get(k) or []}
+        used |= {hit[0] for b in g.blocks if b.get("type") in ("buck", "boost") and (hit := g.coil_of(b))}
+        counts = ("load", *LOGIC_BLOCK_TYPES)  # a chip in one of these is covered by the current of the block
+        idle_by_block: dict[str, list[str]] = defaultdict(list)
+        for r in active:
+            if r in used or not owners.get(r) or (re.match(r"(U|IC|Y|RT)\d", r) and any(by_name[n].get("type") in counts for n in owners[r])):
+                continue
+            idle_by_block[owners[r][0]].append(r)
+        for name, refs in idle_by_block.items():
+            why = reasoned(by_name[name].get("reason"))
+            on_rail = [r for r in refs if any(p.net in rails and not is_ground(p.net) for p in g.nodes[r].pins.values())]
+            signal = [r for r in refs if r not in on_rail]
+            if on_rail:
+                add("REVIEW" if why else "MISSING", name, "uncalculated-parts",
+                    f"{len(on_rail)} part(s) on a power rail get no calculation: {', '.join(on_rail[:8])}" + (f" (reason: {why})" if why else "; give them a power block, or write 'reason' for leaving them out"))
+            if signal and not why:
+                add("REVIEW", name, "uncalculated-signal-parts", f"{len(signal)} small part(s) away from the rails are not calculated: {', '.join(signal[:8])}")
+
         # Unfed input rails (no block outputs them and not in supplies)
         unfed = set()
         for b in g.blocks:
@@ -707,7 +835,7 @@ def check_c1_integrity(
 
         # Multi-rail ICs must be counted on every power rail they draw from
         counted = set()
-        idle = {r for b in g.blocks if b.get("type") == "other" for r in g.block_members(b)}
+        idle = {r for r in owners if all(by_name[n].get("type") == "other" for n in owners[r])}
         for b in g.blocks:
             for side in ("in", "out"):
                 if b.get(side):
@@ -749,6 +877,44 @@ def _summarize(check: str, title: str, findings: list[Finding], coverage: str) -
     return CheckSummary(check=check, title=title, verdict=verdict, findings=findings, coverage=coverage)
 
 
+def note_if_nothing_checked(g: BoardGraph, add, check_id: str, what: str) -> None:
+    """A check that found nothing to look at is not a pass, unless the spec says in words why it does not apply."""
+    why = reasoned((g.spec.get("not_applicable") or {}).get(check_id))
+    if why:
+        add("INFO", "board", "not-applicable", why)
+    else:
+        add("MISSING", "board", "nothing-checked", f"{what}; if that is right, say why under not_applicable.{check_id}")
+
+
+def check_open_questions(g: BoardGraph, target_block: str | None = None) -> CheckSummary:
+    """List what C1-C7 cannot calculate and what was given instead. A file only shows that someone looked: REVIEW."""
+    findings: list[Finding] = []
+    add = lambda lv, sc, rule, txt: findings.append(Finding("open_questions", lv, sc, rule, txt))
+
+    def ask(scope: str, topic: str, given: Any, what: str) -> None:
+        reader = ""
+        if isinstance(given, dict):
+            reader, given = str(given.get("reviewed_by") or "").strip(), given.get("file")
+        text = str(given or "").strip()
+        if text.startswith("NA:") and reasoned(text):
+            add("INFO", scope, topic, f"not applicable: {reasoned(text)}")
+        elif text and (g.root / text).is_file() and (g.root / text).stat().st_size > 0:
+            add("INFO" if reader else "REVIEW", scope, topic, f"{text} read by {reader}" if reader else f"not calculated here, a person must read {text} (then: {{\"file\": ..., \"reviewed_by\": ...}})")
+        elif text.startswith("NA:"):
+            add("MISSING", scope, topic, f"{text!r} is too short to be a reason; say why this question does not apply")
+        else:
+            add("MISSING", scope, topic, f"evidence file not found: {text}" if text else f"{what}: no calculation and no evidence")
+
+    for b in g.blocks:
+        if target_block is None or b.get("name") == target_block:
+            for topic in OPEN_QUESTIONS.get(b.get("type"), ()):
+                ask(b["name"], topic, (b.get("evidence") or {}).get(topic), f"{topic} of this {b['type']} block")
+    if target_block is None:
+        for topic, what in BOARD_QUESTIONS.items():
+            ask("board", topic, (g.spec.get("evidence") or {}).get(topic), what)
+    return _summarize("open_questions", "Open Questions (not calculated by C1-C7)", findings, f"{len(findings)} question(s)")
+
+
 # ---------------------------------------------------------------------------
 # Draft & Migration commands
 # ---------------------------------------------------------------------------
@@ -780,7 +946,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
             in_s, out_s = short(vin), short(hit[2])
             blocks.append({
                 "name": f"{ref} {cn.value}", "type": "buck", "stage": "schematic",
-                "ic": ref, "in": in_s, "out": out_s, "sheet": cn.sheet,
+                "ic": ref, "in": in_s, "out": out_s,
                 "ports": [{"net": in_s, "dir": "in", "v_range": None}, {"net": out_s, "dir": "out", "v_range": None}],
             })
             nodes_spec[ref] = {"kind": "regulator_buck", "source": "", "limits": {**_blank_limits("buck"), "vref": None}, "pin_specs": {}}
@@ -792,7 +958,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
             in_s, out_s = short(vin), short(vout)
             blocks.append({
                 "name": f"{ref} {cn.value}", "type": "linear", "stage": "schematic",
-                "ic": ref, "in": in_s, "out": out_s, "sheet": cn.sheet,
+                "ic": ref, "in": in_s, "out": out_s,
                 "ports": [{"net": in_s, "dir": "in", "v_range": None}, {"net": out_s, "dir": "out", "v_range": None}],
             })
             nodes_spec[ref] = {"kind": "regulator_linear", "source": "", "limits": _blank_limits("linear"), "pin_specs": {}}
@@ -808,7 +974,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
             if short(a) in {blk["in"] for blk in blocks if blk.get("type") != "series"}:
                 a, b = b, a
             in_s, out_s = short(a), short(b)
-            blocks.append({"name": f"{ref} fuse", "type": "series", "stage": "schematic", "part": ref, "in": in_s, "out": out_s, "sheet": cn.sheet})
+            blocks.append({"name": f"{ref} fuse", "type": "series", "stage": "schematic", "part": ref, "in": in_s, "out": out_s})
             nodes_spec[ref] = {"kind": "fuse", "source": "", "limits": {**_blank_limits("series"), "r_mohm": None, "p_max_w": None}, "pin_specs": {}}
             taken.add(ref)
             nets_spec.setdefault(in_s, {"class": "power_rail", "v_range": None})
@@ -822,7 +988,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
             non_gnd = [n for n in pin_nets if not is_ground(n)]
             if len(non_gnd) == 1:
                 in_s = short(non_gnd[0])
-                blocks.append({"name": f"{ref} {cn.value}", "type": "clamp", "stage": "schematic", "part": ref, "in": in_s, "protects": [], "sheet": cn.sheet})
+                blocks.append({"name": f"{ref} {cn.value}", "type": "clamp", "stage": "schematic", "part": ref, "in": in_s, "protects": []})
                 nodes_spec[ref] = {"kind": "tvs", "source": "", "limits": _blank_limits("clamp"), "pin_specs": {}}
                 taken.add(ref)
                 nets_spec.setdefault(in_s, {"class": "power_rail", "v_range": None})
@@ -964,7 +1130,7 @@ def cmd_import_blocks(args: argparse.Namespace) -> int:
 # Check Runner
 # ---------------------------------------------------------------------------
 
-from bg_checks import check_c2_interface, check_c3_kcl_solver, check_c4_stress
+from bg_checks import check_c2_interface, check_c3_kcl_solver, check_c4_stress, solve_power_network  # noqa: F401 (also used by the tests)
 from bg_physics import check_c5_dynamics_spice, check_c6_electro_thermal
 from bg_postlayout import check_c7_pcb_and_fmea
 
@@ -976,7 +1142,20 @@ AVAILABLE_CHECKS = {
     "c5": "c5_dynamics_spice",
     "c6": "c6_electro_thermal",
     "c7": "c7_pcb_and_fmea",
+    "open": "open_questions",
 }
+
+
+def operating_point(g: BoardGraph) -> dict[str, Any]:
+    """Solved voltages, currents, copper, losses, and temperatures, so a reader does not have to parse sentences."""
+    sol = getattr(g, "solution", {}) or {}
+    corners = list((sol.get("corners") or {}).values())
+    nets: dict[str, Any] = {}
+    for net in sorted({n for c in corners for n in c["volts"]}):
+        v = [c["volts"][net] for c in corners if net in c["volts"]]
+        nets[net] = {"v": [round(min(v), 4), round(max(v), 4)], "i_a": round(max(c["amps"].get(net, 0.0) for c in corners), 4),
+                     "i_peak_a": round(sol.get("amps_peak", {}).get(net, 0.0), 4), "r_cu_mohm": g.nets[net].parasitics.get("r_mohm_total")}
+    return {"nets": nets, "parts": {r: {"tj_c": round(t, 1), "loss_w": round(w, 4)} for r, (t, w, _) in sorted(getattr(g, "junctions", {}).items())}}
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -1002,20 +1181,23 @@ def cmd_check(args: argparse.Namespace) -> int:
         summaries.append(check_c2_interface(g, target_block=args.block))
     if "c3" in requested:
         summaries.append(check_c3_kcl_solver(g, target_block=args.block))
+    if "c3" not in requested and {"c4", "c5", "c7"} & set(requested):  # they use its currents: its failure is theirs
+        c3 = check_c3_kcl_solver(g, target_block=args.block)
+        if c3.verdict not in ("PASS", "REVIEW"):
+            summaries.append(c3)
     if "c4" in requested:
-        if not getattr(g, "solution", None) and "c3" not in requested:
-            check_c3_kcl_solver(g, target_block=args.block)
         summaries.append(check_c4_stress(g, target_block=args.block))
     if "c5" in requested:
-        if not getattr(g, "solution", None) and "c3" not in requested:
-            check_c3_kcl_solver(g, target_block=args.block)
         summaries.append(check_c5_dynamics_spice(g, target_block=args.block, allow_no_spice=args.allow_no_spice))
-    if "c6" in requested:
-        summaries.append(check_c6_electro_thermal(g, target_block=args.block))
     if "c7" in requested:
-        if not getattr(g, "solution", None) and "c3" not in requested:
-            check_c3_kcl_solver(g, target_block=args.block)
         summaries.append(check_c7_pcb_and_fmea(g, board_path=args.board, target_block=args.block))
+    if "c6" in requested and args.block and args.checks:
+        raise Uncheckable("c6 solves the whole board; run it without --block")
+    if "c6" in requested and not args.block:  # after C7, so the copper it measured heats the board too; printed in order
+        c6 = check_c6_electro_thermal(g, include_copper=bool(args.board))
+        summaries.insert(next((i for i, s in enumerate(summaries) if s.check == "c7_pcb_and_fmea"), len(summaries)), c6)
+    if "open" in requested:
+        summaries.append(check_open_questions(g, target_block=args.block))
 
     # Print structured report
     for s in summaries:
@@ -1023,12 +1205,24 @@ def cmd_check(args: argparse.Namespace) -> int:
         for f in s.findings:
             print(f"  {f.level:<11} [{f.rule}] ({f.scope}) {f.text}")
 
+    accepted = g.spec.get("accepted_assumptions") or []
+    unread = [a for a in g.assumed if a not in accepted]
+    if g.assumed:
+        print("ASSUMED (replace with datasheet values, or list the id under accepted_assumptions):")
+        for key, text in g.assumed.items():
+            print(f"  - [{key}] {text}" + ("" if key in unread else " (accepted)"))
+    not_run = [c for c in AVAILABLE_CHECKS if c not in requested or (args.block and c == "c6")]
+    if not_run or args.block:
+        print("PARTIAL RUN: " + (f"only block '{args.block}'; whole-board current, heat, and coverage not judged; " if args.block else "") + f"not run: {', '.join(not_run) or 'none'}")
+
     verdicts = {s.verdict for s in summaries}
     if "FAIL" in verdicts:
         rc = 1
     elif "UNCHECKABLE" in verdicts:
         rc = 2
-    elif args.strict and "REVIEW" in verdicts:
+    elif not summaries:
+        rc = 2
+    elif args.strict and ("REVIEW" in verdicts or unread):
         rc = 2
     else:
         rc = 0
@@ -1037,7 +1231,7 @@ def cmd_check(args: argparse.Namespace) -> int:
               for lv in ("VIOLATION", "UNCHECKABLE", "MISSING", "REVIEW")}
     print(f"GRAPH VERDICT (rc={rc}): {len(summaries)} check(s) | "
           f"violations={counts['VIOLATION']} | uncheckable={counts['UNCHECKABLE']} | "
-          f"missing={counts['MISSING']} | review={counts['REVIEW']}")
+          f"missing={counts['MISSING']} | review={counts['REVIEW']} | unaccepted assumptions={len(unread)}")
 
     if args.out:
         out_path = Path(args.out)
@@ -1045,6 +1239,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         payload = {
             "verdict": rc,
             "scope": args.block or "whole_board",
+            "not_run": not_run,
+            "assumed": g.assumed,
+            "unaccepted_assumptions": unread,
+            "todo": [f"[{f.rule}] ({f.scope}) {f.text}" for s in summaries for f in s.findings if f.level in ("MISSING", "UNCHECKABLE")],
+            "operating_point": operating_point(g),
             "checks": [
                 {
                     "check": s.check, "title": s.title, "verdict": s.verdict, "coverage": s.coverage,
@@ -1084,7 +1283,7 @@ def main() -> int:
     p_c.add_argument("--block", help="Audit only one named block standalone before whole-board integration")
     p_c.add_argument("--checks", default="", help="Comma-separated check IDs (default: all implemented)")
     p_c.add_argument("--root", help="Project root for evidence files")
-    p_c.add_argument("--strict", action="store_true", help="Treat REVIEW findings as rc=2")
+    p_c.add_argument("--strict", action="store_true", help="Release gate: REVIEW findings and unaccepted assumptions also return 2")
     p_c.add_argument("--allow-no-spice", action="store_true", help="Downgrade missing libngspice from UNCHECKABLE to REVIEW")
     p_c.add_argument("--out", help="Write JSON report")
     p_c.set_defaults(func=cmd_check)

@@ -7,8 +7,11 @@ from __future__ import annotations
 import argparse
 import json
 import locale
+import math
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1311,7 +1314,7 @@ def test_board_graph(d: Path) -> list[tuple[str, bool]]:
     s_no_src = base_spec(); s_no_src["nodes"]["U1"]["source"] = ""
     s_zero_rth = base_spec(); s_zero_rth["nodes"]["U1"]["limits"]["rth_ja"] = 0
     s_inv_vin = base_spec(); s_inv_vin["nodes"]["U1"]["limits"]["vin_min"] = 120
-    s_contra_l = base_spec(); s_contra_l["nodes"]["L1"]["limits"]["isat_a"] = 5.0
+    s_contra_l = base_spec(); s_contra_l["nodes"]["L1"]["limits"].update(isat_a=5.0, irms_a=5.0)
     s_contra_c = base_spec(); s_contra_c["nodes"]["C1"] = {"kind": "capacitor", "source": "DS", "limits": {"c_eff_uf": 10.0}}
     s_ghost_pin = base_spec(); s_ghost_pin["nodes"]["U1"]["pin_specs"]["NO_SUCH_PIN"] = {"role": "input"}
     s_bad_conn = base_spec(); s_bad_conn["supplies"]["VIN"]["connector"] = "C1"
@@ -1407,10 +1410,10 @@ def test_board_graph(d: Path) -> list[tuple[str, bool]]:
          c_dr == 0 and c_dr_no_force == 2 and {"buck", "series", "clamp"} <= dr_types and "Traceback" not in e_dr and c_dr_chk == 2),
         ("graph C1: import-blocks migrates cleanly, blocks overwrite, passes check",
          c_imp == 0 and c_imp_nf == 2 and "IMPORTED" in o_imp and "Traceback" not in e_imp and c_imp_chk == 0 and "GRAPH VERDICT (rc=0)" in o_imp_chk),
-    ] + _test_board_graph_c2(d)
+    ]
 
 
-def _test_board_graph_c2(d: Path) -> list[tuple[str, bool]]:
+def test_graph_c2(d: Path) -> list[tuple[str, bool]]:
     # Build a small mixed-voltage MCU + 5V sensor + switched-rail netlist
     c2_xml = d / "iface.xml"
     c2_xml.write_text(
@@ -1466,8 +1469,10 @@ def _test_board_graph_c2(d: Path) -> list[tuple[str, bool]]:
     # 1. Clean 3.3V -> 3.3V interface passes
     s_clean = make_iface_spec(
         {"PA0": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3"}},
-        {"TX": {"role": "cmos_out", "domain": "+3V3", "logic": "CMOS_3V3"}},
+        {"TX": {"role": "cmos_out", "domain": "+5V", "logic": "CMOS_3V3"}},
     )
+    s_no_io_v = json.loads(json.dumps(s_clean))
+    s_clean["nodes"]["U2"]["limits"]["io_v"] = 3.3
     # 2. 3.3V CMOS output -> 5V CMOS input fails HIGH margin (2.90 V < 3.50 V)
     s_logic_bad = make_iface_spec(
         {"PA0": {"role": "cmos_out", "domain": "+3V3", "logic": "CMOS_3V3"}},
@@ -1491,6 +1496,10 @@ def _test_board_graph_c2(d: Path) -> list[tuple[str, bool]]:
     # 6. 5V -> 10k series resistor -> 3.3V pin: (5.25 - 3.53)/10k = 0.17 mA <= 2 mA -> REVIEW (rc 0 normal, rc 2 --strict)
     s_r10k = make_iface_spec(
         {"PA1": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3"}},
+        {"OUT2": {"role": "cmos_out", "domain": "+5V", "logic": "CMOS_5V"}},
+    )
+    s_r10k_ok = make_iface_spec(
+        {"PA1": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3", "clamp_max_ma": 1.0}},
         {"OUT2": {"role": "cmos_out", "domain": "+5V", "logic": "CMOS_5V"}},
     )
     # 7. 5V -> 100 ohm series resistor -> 3.3V pin: (5.25 - 3.53)/100 = 17.2 mA > 2 mA -> VIOLATION
@@ -1518,21 +1527,23 @@ def _test_board_graph_c2(d: Path) -> list[tuple[str, bool]]:
     ])
 
     return [
-        ("graph C2: matched 3.3V CMOS interface passes", run_c2(s_clean, 0, "GRAPH VERDICT (rc=0)")),
+        ("graph C2: a 5V module with its own 3.3V I/O supply passes, without io_v it counts as driving 5V",
+         run_c2(s_clean, 0, "GRAPH VERDICT (rc=0)") and run_c2(s_no_io_v, 1, "driven up to 5.25 V")),
         ("graph C2: 3.3V CMOS -> 5V CMOS fails HIGH margin (2.90 < 3.50 V)", run_c2(s_logic_bad, 1, "[logic-high-margin]")),
         ("graph C2: 3.3V CMOS -> 5V TTL passes HIGH margin (2.90 >= 2.00 V)", run_c2(s_ttl_ok, 0, "GRAPH VERDICT (rc=0)")),
         ("graph C2: direct 5V -> 3.3V pin caught as back-feed VIOLATION", run_c2(s_5v_direct, 1, "[back-feed]")),
         ("graph C2: 5V -> 5V-tolerant 3.3V pin passes when powered", run_c2(s_5v_tol, 0, "GRAPH VERDICT (rc=0)")),
-        ("graph C2: 5V -> 10k -> 3.3V pin gives REVIEW (0.17 mA) and rc 2 under --strict", run_c2(s_r10k, 0, "0.17 mA") and run_c2(s_r10k, 2, "[clamped-current-limited]", "--strict")),
+        ("graph C2: 5V -> 10k -> 3.3V pin fails (0.17 mA) when the datasheet allowance is not given", run_c2(s_r10k, 1, "0.17 mA through its protection diode")),
+        ("graph C2: the same pin with a datasheet clamp_max_ma gives REVIEW and rc 2 under --strict", run_c2(s_r10k_ok, 0, "0.17 mA") and run_c2(s_r10k_ok, 2, "[clamped-current-limited]", "--strict")),
         ("graph C2: 5V -> 100R -> 3.3V pin fails (17.2 mA > 2 mA)", run_c2(s_r100, 1, "17.2 mA")),
         ("graph C2: always-on signal into switched-off 3.3V rail caught as back-feed-power-off", run_c2(s_pwroff, 1, "[back-feed-power-off]")),
         ("graph C2: two push-pull drivers on same net caught as multi-driver", run_c2(s_multidrv, 1, "[multi-driver]")),
         ("graph C2: port contract catches voltage, ripple, and summed current overload",
          run_c2(s_port_v, 1, "[port-voltage-mismatch]") and run_c2(s_port_v, 1, "[port-ripple-mismatch]") and run_c2(s_port_v, 1, "[port-current-overload]")),
-    ] + _test_board_graph_c2_extra(d) + _test_board_graph_c3_c4(d)
+    ]
 
 
-def _test_board_graph_c2_extra(d: Path) -> list[tuple[str, bool]]:
+def test_graph_c2_extra(d: Path) -> list[tuple[str, bool]]:
     # Open-drain pull-up, LOW margin, undervoltage, undriven input, RC rise time, multi-producer port & port LOW mismatch
     ex_xml = d / "c2_ex.xml"
     ex_xml.write_text(
@@ -1590,7 +1601,7 @@ def _test_board_graph_c2_extra(d: Path) -> list[tuple[str, bool]]:
     ]
 
 
-def _test_board_graph_c3_c4(d: Path) -> list[tuple[str, bool]]:
+def test_graph_c3_c4(d: Path) -> list[tuple[str, bool]]:
     # 1. 3-resistor ladder MNA test: 24V -> R1(1k) -> MID1 -> R2(1k) -> MID2 -> R3(1k) -> GND
     # Hand calc: V(MID1) = 16.0 V, V(MID2) = 8.0 V; each R drops 8 V -> P = 64 mW (> 62.5 mW for 0402!); C_MID rated 10 V sees 16 V!
     mna_xml = d / "mna.xml"
@@ -1686,13 +1697,13 @@ def _test_board_graph_c3_c4(d: Path) -> list[tuple[str, bool]]:
          and "[cap-overvoltage]" in o_mna and "15.98 V" in o_mna
          and "[resistor-stress]" in o_mna and "R1" in o_mna
          and "[tvs-clamp-too-high]" in o_mna and "[tvs-standoff]" not in o_mna and "[fuse-i2t-too-slow]" in o_mna),
-        ("graph C3+C4: boost inductor saturation caught at V_in,min (4.41 A > 3.5 A)",
-         c_bst == 1 and "Traceback" not in e_bst and "[inductor-sat]" in o_bst and "4.41 A" in o_bst and "P_in=26.79 W" in o_bst),
+        ("graph C3+C4: boost inductor saturation caught at V_in,min with losses (5.05 A > 3.5 A)",
+         c_bst == 1 and "Traceback" not in e_bst and "[inductor-sat]" in o_bst and "5.05 A" in o_bst and "P_in=27.36 W" in o_bst),
         ("graph C3: power feedback loop caught as VIOLATION", c_lp == 1 and "power loop" in o_lp),
-    ] + _test_board_graph_c3_c4_physics(d) + _test_board_graph_c5_c6(d)
+    ]
 
 
-def _test_board_graph_c3_c4_physics(d: Path) -> list[tuple[str, bool]]:
+def test_graph_c3_c4_physics(d: Path) -> list[tuple[str, bool]]:
     # Full buck + series diode + LDO + 3-phase bridge + MNA r_tol corner + cap RMS + Arrhenius life + V_GS/gate-drive
     xml = d / "full_phys.xml"
     xml.write_text(
@@ -1765,13 +1776,13 @@ def _test_board_graph_c3_c4_physics(d: Path) -> list[tuple[str, bool]]:
          and "[vin-range]" in o and "[ldo-dropout]" in o and "[cap-ripple-current]" in o and "0.574 A" in o and "[cap-overvoltage]" in o
          and "[series-power]" in o and "[cap-short-life]" in o and "[cap-overtemp]" in o and "[vgs-overvoltage]" in o and "[gate-drive-current]" in o),
         ("graph C5+C6 physics: buck ESR ripple + startup-inrush + switching ngspice .tran + shared-heatsink 3-phase thermal",
-         c == 1 and "[ripple-exceeded]" in o and "336.2 mV" in o and "[startup-inrush]" in o
-         and (not has_spice or ("[spice-buck-verified]" in o and "[spice-power-verified]" in o and "I_rms=1.0" in o))
+         c == 1 and "[ripple-exceeded]" in o and "299.5 mV" in o and "[startup-inrush]" in o
+         and (not has_spice or ("[spice-buck-verified]" in o and "[spice-power-consistent]" in o and "I_rms=1.0" in o))
          and ("[over-temperature]" in o or "[thermal-runaway]" in o)),
-    ] + _test_board_graph_numeric_guards(d)
+    ]
 
 
-def _test_board_graph_numeric_guards(d: Path) -> list[tuple[str, bool]]:
+def test_graph_numeric_guards(d: Path) -> list[tuple[str, bool]]:
     # Hand-computed guards: buck efficiency=0.80 (P_in=6.25 W exact), ton_min violation, CMOS LDO scaling,
     # dual-FET half_bridge + overshoot_v > vds_max, hotplug > 0.1 J, 100nF excluded from buck C_out.
     xml = d / "num.xml"
@@ -1833,10 +1844,10 @@ def _test_board_graph_numeric_guards(d: Path) -> list[tuple[str, bool]]:
          and "[hotplug-inrush]" in o1 and "1.25 J" in o1 and "Q1: coupled T_J=" in o1),
         ("graph numeric: bipolar LDO (cmos_pass=False) does NOT scale dropout with current",
          c2 == 1 and "[ldo-dropout]" in o2),
-    ] + _test_board_graph_deep_physics(d)
+    ]
 
 
-def _test_board_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
+def test_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
     # Targets surviving physics mutants directly with exact hand-computed values:
     # 1) Q_rr loss + heatsink chain (rth_jc+rth_cs+rth_sa) + dual-FET mult=2 + shared thermal_group_rth exact T_J
     # 2) Resistor high-temperature derating at T_A = 120 C (0603: 100 mW * (155-120)/85 = 41.2 mW < 50 mW -> VIOLATION)
@@ -1860,8 +1871,7 @@ def _test_board_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
     )
     # 1a. Q_rr = 2000 nC @ 50 V, 50 kHz -> P_qrr = 2000e-9 * 50 * 50e3 = 5.0 W alone!
     #     With rds=0.1mOhm (negligible), t_on=t_off=0, rth_jc=2, rth_cs=1, rth_sa=7 -> R_th = 10 C/W, T_A = 50 C.
-    #     Dual-FET (high=Q1, low=Q1): mult=2 -> P_pkg = 10.0 W -> T_J = 50 + 10*10 = 150.0 C exact!
-    #     (If qrr_w * -> / or rth_cs + -> - or mult 2 -> 1, T_J changes dramatically!)
+    #     Dual-FET (high=Q1, low=Q1): the leg recovers once per cycle -> P_pkg = 5.0 W -> T_J = 50 + 5*10 = 100.0 C exact
     spec_qrr = {
         "schema_version": 1, "ambient_c": [0, 50],
         "supplies": {"VIN": {"connector": "J1", "v_range": [50.0, 50.0]}, "+3V3": {"connector": "J1", "v_range": [3.3, 3.3]}},
@@ -1869,7 +1879,7 @@ def _test_board_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
         "nodes": {
             "Q1": {"kind": "mosfet_n", "source": "DS", "limits": {
                 "vds_max": 100, "rds_hot_mohm": 0.1, "rds_is_hot": True, "t_on_ns": 0.001, "t_off_ns": 0.001,
-                "qg_nc": 10, "qrr_nc": 2000, "tj_max": 140, "rth_jc": 2.0, "rth_cs": 1.0, "rth_sa": 7.0,
+                "qg_nc": 10, "qrr_nc": 2000, "tj_max": 95, "rth_jc": 2.0, "rth_cs": 1.0, "rth_sa": 7.0,
             }},
             "J1": {"kind": "connector", "source": "DS", "limits": {"v_abs_max": 5.5},
                    "pin_specs": {"SIG_IN": {"role": "cmos_out", "logic": "CMOS_3V3", "r_source_ohm": 1000.0}}},
@@ -1886,7 +1896,7 @@ def _test_board_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
     p_qrr.write_text(json.dumps(spec_qrr), encoding="utf-8")
     c_qrr, o_qrr, e_qrr = run("board_graph.py", "check", str(p_qrr), str(xml), "--checks", "c2,c3,c6")
 
-    # 1b. Shared thermal group exact check: group_rth=5.0 C/W, local=rth_jc+rth_cs=3.0 C/W, P_pkg=10W -> T_island=50+50=100, T_J=100+30=130.0 C!
+    # 1b. Shared thermal group exact check: group_rth=5.0 C/W, local=rth_jc+rth_cs=3.0 C/W, P_pkg=5W -> T_island=50+25=75, T_J=75+15=90.0 C
     spec_grp = json.loads(json.dumps(spec_qrr))
     spec_grp["blocks"][0]["thermal_group_rth_c_per_w"] = 5.0
     p_grp = d / "grp.json"
@@ -1931,6 +1941,12 @@ def _test_board_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
         + '  (footprint "X:F" (layer "F.Cu") (at 20 10) (property "Reference" "F1") (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net 1 "VIN")) (pad "2" smd rect (at 4 0) (size 2 2) (layers "F.Cu") (net 2 "VBUS")))\n'
         + '  (footprint "X:SO8" (layer "F.Cu") (at 20 30) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "VBUS")) (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 3 "SW")))\n'
         + '  (footprint "X:L" (layer "F.Cu") (at 30 30) (property "Reference" "L1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "B.Cu") (net 3 "SW")) (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net 4 "+5V")))\n'
+        + '  (footprint "X:C" (layer "F.Cu") (at 40 30) (property "Reference" "C1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 4 "+5V")) (pad "2" smd rect (at 0 3) (size 1 1) (layers "F.Cu") (net 5 "GND")))\n'
+        + '  (footprint "X:U" (layer "F.Cu") (at 50 30) (property "Reference" "U2") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 4 "+5V")) (pad "2" smd rect (at 0 3) (size 1 1) (layers "F.Cu") (net 5 "GND")))\n'
+        + '  (segment (start 34 30) (end 50 30) (width 1.0) (layer "F.Cu") (net 4))\n'
+        + '  (segment (start 24 10) (end 24 20) (width 1.0) (layer "F.Cu") (net 2))\n'
+        + '  (segment (start 24 20) (end 20 20) (width 1.0) (layer "F.Cu") (net 2))\n'
+        + '  (segment (start 20 20) (end 20 30) (width 1.0) (layer "F.Cu") (net 2))\n'
         + '  (segment (start 10 10) (end 20 10) (width 2.0) (layer "F.Cu") (net 1))\n'
         + '  (via (at 26 30) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 3))\n'
         + '  (zone (net 3) (net_name "SW") (layer "F.Cu") (filled_polygon (layer "F.Cu") (pts (xy 21 28) (xy 28 28) (xy 28 32) (xy 21 32))))\n'
@@ -1957,23 +1973,23 @@ def _test_board_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
     p_cp.write_text(json.dumps(cspec), encoding="utf-8")
     c_cp7, o_cp7, e_cp7 = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--board", str(cpcb), "--checks", "c3,c7")
     c_irms, o_irms, _ = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--checks", "c3,c4")
-    c_blk, o_blk, _ = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--block", "5V buck", "--checks", "c2,c5,c7")
+    c_blk, o_blk, _ = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--block", "5V buck", "--checks", "c5,c7")
     has_spice_blk = "[spice-unavailable]" not in o_blk
 
     return [
-        ("graph deep: Q_rr=5W * dual-FET mult=2 * (rth_jc+cs+sa=10) -> exact T_J=150.0 C + r_source_ohm=1k limits back-feed to 3.00 mA",
-         c_qrr == 1 and "Traceback" not in e_qrr and "T_J=150.0 C" in o_qrr and "3.00 mA" in o_qrr and "[clamped-current-limited]" in o_qrr),
-        ("graph deep: shared thermal_group_rth=5.0 C/W -> exact T_J=130.0 C",
-         c_grp == 0 and "Traceback" not in e_grp and "T_J=130.0 C" in o_grp),
+        ("graph deep: Q_rr=5W * dual-FET once per leg * (rth_jc+cs+sa=10) -> exact T_J=100.0 C + r_source_ohm=1k limits back-feed to 3.00 mA",
+         c_qrr == 1 and "Traceback" not in e_qrr and "T_J=100.0 C" in o_qrr and "3.00 mA" in o_qrr and "[clamped-current-limited]" in o_qrr),
+        ("graph deep: shared thermal_group_rth=5.0 C/W -> exact T_J=90.0 C",
+         c_grp == 0 and "Traceback" not in e_grp and "T_J=90.0 C" in o_grp),
         ("graph deep: low_side switch passes C1 + 120C ambient derates 0603 R1 to 41 mW (< 50 mW VIOLATION)",
          c_der == 1 and "Traceback" not in e_der and "[wiring-mismatch]" not in o_der and "[resistor-stress]" in o_der and "41 mW" in o_der),
-        ("graph deep: clean PCB passes C3+C7 with F.Cu->B.Cu pour via share 100%, buck inductor-rms caught, standalone --block C2/C5/C7 runs",
+        ("graph deep: clean PCB passes C3+C7 with F.Cu->B.Cu pour via share 100%, buck inductor-rms caught, standalone --block C5/C7 runs",
          c_cp7 == 0 and "Traceback" not in e_cp7 and "max via share 100%" in o_cp7
          and c_irms == 1 and "[inductor-rms]" in o_irms and (c_blk == 0 if has_spice_blk else c_blk == 2) and "standalone" not in e_cp7),
     ]
 
 
-def _test_board_graph_c5_c6(d: Path) -> list[tuple[str, bool]]:
+def test_graph_c5_c6(d: Path) -> list[tuple[str, bool]]:
     # 1. C5: LC filter Middlebrook + live ngspice AC & DC/MNA cross-verification
     flt_xml = d / "flt.xml"
     flt_xml.write_text(
@@ -2050,17 +2066,17 @@ def _test_board_graph_c5_c6(d: Path) -> list[tuple[str, bool]]:
     return [
         ("graph C5: undamped LC filter caught as Middlebrook violation + ngspice AC/MNA/power verified",
          c_fb == 1 and "Traceback" not in e_fb and "[filter-unstable]" in o_fb
-         and (not has_spice or ("[spice-filter-verified]" in o_fb and "[spice-mna-verified]" in o_fb and "[spice-power-verified]" in o_fb))),
+         and (not has_spice or ("[spice-filter-verified]" in o_fb and "[spice-mna-verified]" in o_fb and "[spice-power-consistent]" in o_fb))),
         ("graph C5: damped LC filter passes Middlebrook + ngspice AC verification",
          (c_fo == 0 if has_spice else c_fo == 2) and "Traceback" not in e_fo and "[filter-damping]" in o_fo),
         ("graph C6: coupled R_DS(T_J) catches T_J=132.1 C > 125 C (where uncoupled 100 C would pass)",
          c_tov == 1 and "Traceback" not in e_tov and "[over-temperature]" in o_tov and "132.1 C" in o_tov),
         ("graph C6: positive-feedback thermal runaway detected explicitly",
          c_trn == 1 and "Traceback" not in e_trn and "[thermal-runaway]" in o_trn),
-    ] + _test_board_graph_crystals(d) + _test_board_graph_c7(d)
+    ]
 
 
-def _test_board_graph_crystals(d: Path) -> list[tuple[str, bool]]:
+def test_graph_crystals(d: Path) -> list[tuple[str, bool]]:
     # ST AN2867 crystal tests: good 16 MHz 9 pF (C1=C2=12pF -> CL=9pF) vs bad C_L (33pF -> 19.5pF), bad GM, overdrive
     def mk_crys(cval: str, extra_lim: dict, tag: str):
         xml = d / f"crys_{tag}.xml"
@@ -2105,7 +2121,7 @@ def _test_board_graph_crystals(d: Path) -> list[tuple[str, bool]]:
     ]
 
 
-def _test_board_graph_c7(d: Path) -> list[tuple[str, bool]]:
+def test_graph_c7(d: Path) -> list[tuple[str, bool]]:
     # 1. Single-fault FMEA: 56V battery sense divider -> MCU 3.3V ADC pin
     #    Case A: R_top=10k, R_bot=560 -> if R_bot opens, I_clamp = (56 - 3.6)/10k = 5.24 mA > 2 mA -> VIOLATION!
     #    Case B: R_top=100k, R_bot=5.6k -> if R_bot opens, I_clamp = (56 - 3.6)/100k = 0.52 mA <= 2 mA -> SAFE!
@@ -2206,10 +2222,10 @@ def _test_board_graph_c7(d: Path) -> list[tuple[str, bool]]:
         ("graph C7 PCB: thin SW track capacity + back-annotated R + hot-loop L*di/dt overvoltage caught",
          c_p7 == 1 and "Traceback" not in e_p7 and "[pcb-copper-capacity]" in o_p7
          and "[pcb-copper-backannotate]" in o_p7 and "[loop-inductance]" in o_p7 and "~51.0 nH" in o_p7 and "[pcb-ringing-overvoltage]" in o_p7),
-    ] + _test_board_graph_c7_extra(d)
+    ]
 
 
-def _test_board_graph_c7_extra(d: Path) -> list[tuple[str, bool]]:
+def test_graph_c7_extra(d: Path) -> list[tuple[str, bool]]:
     # 1. HV clearance (< 0.5 mm for 60 V) + multi-segment via path + copper R causing rail-drift + 2D pour back-annotation + buck FB FMEA
     xml = d / "c7_ex.xml"
     xml.write_text(
@@ -2233,7 +2249,7 @@ def _test_board_graph_c7_extra(d: Path) -> list[tuple[str, bool]]:
         encoding="utf-8",
     )
     # VIN: 160V segment passes 0.90 mm edge-to-edge from U2.2 (GND) pad -> hv-clearance VIOLATION (< 1.25 mm for >=150 V)!
-    # VIN also runs 100 mm on 0.1 mm F.Cu + via to B.Cu -> R_cu ~ 556.6 mOhm drops > 500 mV and triggers pcb-rail-drift-after-copper!
+    # VIN also runs 100 mm on 0.1 mm F.Cu + via to B.Cu -> R_cu ~ 545 mOhm drops > 240 mV and triggers pcb-rail-drift-after-copper!
     # SW uses a filled copper zone pour -> 2D KCL pour solver runs live!
     pcb = d / "c7_ex.kicad_pcb"
     pcb.write_text(
@@ -2286,20 +2302,618 @@ def _test_board_graph_c7_extra(d: Path) -> list[tuple[str, bool]]:
     sp_cl = d / "c7_cl.json"
     sp_cl.write_text(json.dumps(spec_cl), encoding="utf-8")
     c_cl, o_cl, _ = run("board_graph.py", "check", str(sp_cl), str(xml_cl), "--checks", "c3,c7")
+    spec_cl["nodes"]["D1"]["limits"]["p_max_w"] = 120.0  # 18 V * 6 A = 108 W for as long as the fault lasts
+    sp_cl.write_text(json.dumps(spec_cl), encoding="utf-8")
+    _, o_cw, _ = run("board_graph.py", "check", str(sp_cl), str(xml_cl), "--checks", "c3,c7")
 
     return [
-        ("graph C7 extra: 160V HV clearance (0.90 mm < 1.25 mm), exact R_cu=556.6 mOhm via path, rail-drift after copper, 2D KCL pour & FB open FMEA",
+        ("graph C7 extra: 160V HV clearance (0.90 mm < 1.25 mm), R_cu=545 mOhm via path (98 mm track less pads, one via), rail-drift after copper, 2D KCL pour & FB open FMEA",
          c == 1 and "Traceback" not in e and "VIOLATION   [hv-clearance]" in o and "1.25 mm" in o
-         and "[pcb-pour-backannotate]" in o and "R_cu=556." in o and "[pcb-rail-drift-after-copper]" in o and "[fmea-fb-open-overvoltage]" in o),
-        ("graph C7 FMEA: 18V clamp on +15V prevents 25V cap destruction on FB open",
-         c_cl == 0 and "[fmea-fb-open-overvoltage]" not in o_cl),
+         and "[pcb-pour-backannotate]" in o and "R_cu=545." in o and "[pcb-rail-drift-after-copper]" in o and "[fmea-fb-open-overvoltage]" in o),
+        ("graph C7 FMEA: a pulse-rated TVS is not credited against a lasting FB fault (108 W), a clamp that can take it is",
+         c_cl == 1 and "[fmea-fb-open-overvoltage]" in o_cl and "108 W" in o_cl and "[fmea-fb-open-overvoltage]" not in o_cw),
+    ]
+
+
+def test_graph_gaps(d: Path) -> list[tuple[str, bool]]:
+    """Inputs the first version of the graph engine called clean. Each must now raise the named rule, and the base design must stay clean."""
+    import board_graph as bg
+    import bg_checks as checks
+    import bg_physics as phys
+    import bg_postlayout as post
+    from pcb_audit import _pad_outline
+    comp = {"J1": "CONN", "J2": "OUT", "U1": "BUCK", "L1": "68uH 2A", "C1": "22uF 25V", "C2": "2.2uF 100V", "R1": "45.3k", "R2": "10k", "U2": "MCU"}
+    nets = {"VIN": "J1.1 U1.1:VIN:power_in C2.1", "SW": "U1.2:SW:power_out L1.1", "+5V": "L1.2 C1.1 R1.1 U2.1:VDD:power_in", "FB": "U1.5:FB:input R1.2 R2.1",
+            "GND": "J1.2 U1.3:GND:power_in C1.2 C2.2 R2.2 U2.2:GND:power_in J2.2"}
+    count = [0]
+
+    def design(change=None, parts: dict | None = None, wires: dict | None = None, sizes: dict | None = None):
+        """wires adds pins to a net ('+5V': 'U3.1') or creates it."""
+        c = {**comp, **(parts or {})}
+        n = {k: v + (" " + wires[k] if wires and k in wires else "") for k, v in nets.items()}
+        n.update({k: v for k, v in (wires or {}).items() if k not in nets})
+        text = "<export><components>" + "".join(f'<comp ref="{r}"><value>{v}</value><footprint>{(sizes or {}).get(r, "R_0603")}</footprint></comp>' for r, v in c.items()) + "</components><nets>"
+        for name, pins in n.items():
+            text += f'<net name="{name}">'
+            for tok in pins.split():
+                a = (tok.split(":") + ["", "passive"])[:3] if tok.count(":") < 2 else tok.split(":")
+                ref, pin = a[0].split(".")
+                text += f'<node ref="{ref}" pin="{pin}" pinfunction="{a[1]}" pintype="{a[2] or "passive"}"/>'
+            text += "</net>"
+        spec = {
+            "schema_version": 1, "ambient_c": [-10, 50], "copper_oz": [1, 0.5], "supplies": {"VIN": {"connector": "J1", "v_range": [12, 24], "i_max_a": 1}},
+            "nets": {"VIN": {"v_range": [12, 24]}, "+5V": {"v_range": [4.5, 6.9]}},
+            "nodes": {
+                "U1": {"kind": "regulator_buck", "source": "DS", "limits": {"vin_min": 6, "vin_max": 100, "iout_max": 1, "ilim_min": 1.25, "fsw_khz": [380, 420], "rds_hs_mohm": 725, "rds_ls_mohm": 330, "tj_max": 150, "rth_ja": 43.4, "vref": [1.18, 1.22], "t_ss_ms": 5}},
+                "L1": {"kind": "inductor", "source": "DS", "limits": {"isat_a": 2, "irms_a": 2, "dcr_mohm": 90}},
+                "C1": {"kind": "capacitor", "source": "DS", "limits": {"c_eff_uf": 18}},
+                "U2": {"kind": "ic", "source": "DS", "limits": {"v_abs_max": 30}, "pin_specs": {"VDD": {"role": "power_in", "v_abs_max": 30}}}},
+            "evidence": {k: "NA: bench prototype, used under supervision" for k in ("fault", "startup", "protection")},
+            "blocks": [{"name": "buck", "type": "buck", "ic": "U1", "in": "VIN", "out": "+5V", "evidence": {"stability": "NA: internally compensated part"}},
+                       {"name": "mcu", "type": "load", "in": "+5V", "parts": ["U2"], "current_a": 0.3, "source": "DS"}]}
+        if change:
+            change(spec)
+        count[0] += 1
+        x = d / f"g{count[0]}.xml"
+        x.write_text(text + "</nets></export>", encoding="utf-8")
+        return bg.BoardGraph(x, spec=spec, root=d)
+
+    def found(*a, **k) -> dict[str, str]:
+        """{rule: 'LEVEL text'} of a full run without a board and without SPICE, as the command would print it."""
+        try:
+            g = design(*a, **k)
+        except bg.Uncheckable as exc:
+            return {"rejected": f"UNCHECKABLE {exc}"}
+        runs = [bg.check_c1_integrity(g), bg.check_c2_interface(g), bg.check_c3_kcl_solver(g), bg.check_c4_stress(g),
+                bg.check_c5_dynamics_spice(g, allow_no_spice=True), bg.check_c6_electro_thermal(g), bg.check_c7_pcb_and_fmea(g), bg.check_open_questions(g)]
+        out: dict[str, str] = {}
+        for s in runs:
+            for f in s.findings:
+                out[f.rule] = out.get(f.rule, "") + f"{f.level} {f.text}\n"
+        return out
+
+    def hit(rule: str, level: str, needle: str = "", *a, **k) -> bool:
+        text = found(*a, **k).get(rule, "")
+        return any(ln.startswith(level) and needle in ln for ln in text.splitlines())
+
+    def node(ref: str, **limits):
+        return lambda s: s["nodes"].setdefault(ref, {"source": "DS", "limits": {}})["limits"].update(limits)
+
+    def pins(s: dict, ref: str, **specs) -> None:
+        s["nodes"].setdefault(ref, {"source": "DS", "limits": {}})["pin_specs"] = specs
+
+    def add_block(*blocks: dict, **limits: dict):
+        def change(s: dict) -> None:
+            s["blocks"].extend(blocks)
+            for ref, lim in limits.items():
+                s["nodes"].setdefault(ref, {"source": "DS"})["limits"] = lim
+        return change
+
+    clean = found()
+    bad = [f"{r}: {t}" for r, t in clean.items() if t.startswith(("VIOLATION", "UNCHECKABLE", "MISSING"))]
+    u3 = {"wires": {"+5V": "U3.1:VDD:power_in", "GND": "U3.2:GND:power_in"}, "parts": {"U3": "CHIP"}}
+    od = {"parts": {"U3": "LOGIC", "R3": "4.7k"}}
+    od_spec = lambda s: (pins(s, "U2", OD={"role": "open_drain", "logic": "I2C_3V3"}), pins(s, "U3", IN={"role": "cmos_in", "logic": "CMOS_3V3"}))
+    tvs = {"parts": {"D1": "TVS"}, "wires": {"+5V": "D1.1", "GND": "D1.2"}}
+    flt = {"parts": {"L2": "10uH", "C3": "10uF 50V", "U3": "LOAD"}, "wires": {"VIN": "L2.1", "VF": "L2.2 C3.1 U3.1:VDD:power_in", "GND": "C3.2 U3.2:GND:power_in"}}
+
+    def flt_spec(amps: float, **c3):
+        def change(s: dict) -> None:
+            add_block({"name": "f", "type": "filter", "l": "L2", "in": "VIN", "out": "VF"}, {"name": "fl", "type": "load", "in": "VF", "parts": ["U3"], "current_a": amps, "source": "DS"},
+                      L2={"dcr_mohm": 30, "isat_a": 3, "irms_a": 3}, C3={"c_eff_uf": 10, **c3})(s)
+            s["nets"]["VF"] = {"v_range": [11, 24.1]}
+        return change
+
+    bst = {"parts": {"U3": "BOOST", "L2": "47uH 6A", "C3": "47uF 50V"}, "wires": {"+5V": "U3.1:VIN:power_in L2.1", "LX": "U3.2:SW:power_out L2.2", "+24V": "U3.3:VOUT:power_out J2.1 C3.1", "GND": "U3.4:GND:power_in C3.2"}}
+
+    def bst_spec(**lim):
+        def change(s: dict) -> None:
+            add_block({"name": "b", "type": "boost", "ic": "U3", "in": "+5V", "out": "+24V"}, {"name": "bl", "type": "load", "in": "+24V", "current_a": 0.1, "source": "DS"},
+                      U3={"vin_min": 3, "vin_max": 12, "iout_max": 1, "ilim_min": 4, "fsw_khz": 500, "rds_ls_mohm": 50, "tj_max": 150, "rth_ja": 40, **lim},
+                      L2={"isat_a": 6, "irms_a": 5, "dcr_mohm": 40}, C3={"c_eff_uf": 30, "esr_mohm": 5})(s)
+            s["nets"]["+24V"] = {"v_range": [23.5, 24.5]}
+        return change
+
+    def pad(x, y, sx, sy, deg=0.0, kind="rect", ratio=0.0):
+        t = math.radians(deg)
+        return _pad_outline(["pad", "1", "smd", kind, ["roundrect_rratio", str(ratio)]], sx, sy, lambda u, v: (x + u * math.cos(t) + v * math.sin(t), y - u * math.sin(t) + v * math.cos(t)))
+
+    def line(x1, y1, x2, y2, r):
+        return [([(x1, y1), (x2, y2)], r)]
+    gap = post._shape_gap
+    near = lambda a, b: abs(a - b) < 1e-3
+    clear = post._min_hv_clearance_mm
+    rds = lambda lim: found(node("U1", **lim)).get("thermal-ok", "")
+    bridge = {"parts": {"Q1": "FET", "Q2": "FET"}, "wires": {"VIN": "Q1.3:D", "PH": "Q1.2:S Q2.3:D J2.1", "GND": "Q2.2:S"}}
+    fet = {"vds_max": 60, "rds_hot_mohm": 10, "t_on_ns": 20, "t_off_ns": 20, "qg_nc": 50, "tj_max": 150, "rth_ja": 30}
+
+    def pull(family: str, domain: str | None):
+        return lambda s: (pins(s, "U2", OD={"role": "open_drain", "logic": family}), pins(s, "U3", IN={"role": "cmos_in", "logic": "CMOS_3V3", "internal_pull_up": True, **({"domain": domain} if domain else {})}))
+
+    def loss(kind: str, **b) -> float:
+        """Conduction loss of a bridge at 20 A with 10 mOhm dies and no switching loss."""
+        die = {"vds_max": 60, "rds_hot_mohm": 10, "t_on_ns": 0, "t_off_ns": 0, "qg_nc": 1, "tj_max": 150, "rth_ja": 30}
+        refs = {f"Q{k}": "FET" for k in range(1, 7)}
+        g = design(add_block({"name": "h", "type": kind, "in": "VIN", "current_a": 20, "bus_current_a": 5, "fsw_khz": 10, "source": "DS", **b}, **{r: dict(die) for r in refs}),
+                   parts=refs, wires={"PH": " ".join(f"{r}.1" for r in refs)})
+        g.nets["VIN"].v_range = (24.0, 24.0)
+        return bg.solve_power_network(g)["corners"][1]["loss_by_block"]["h"]
+
+    def copper_case(kind: str) -> dict:
+        blk = {"name": "x", "type": kind, "in": "VIN", "out": "VX", "ic" if kind == "linear" else "part": "U3"}
+        g = design(add_block(blk, {"name": "xl", "type": "load", "in": "VX", "current_a": 10 if kind == "switch" else 1, "source": "DS"},
+                             U3={"vin_max": 60, "vdo_v": 0.5, "iout_max": 2, "tj_max": 150, "rth_ja": 50, "vds_max": 60, "rds_hot_mohm": 5}), parts={"U3": "X"}, wires={"VIN": "U3.1", "VX": "U3.2"})
+        g.blocks = [b for b in g.blocks if b["name"].startswith("x")]
+        g.nets["VIN"].v_range = (5.0, 5.0)
+        g.nets["VX"].v_range = (3.3, 3.3) if kind == "linear" else (4.0, 5.0)
+        g.nets["VIN"].parasitics["r_mohm_total"] = 1500.0 if kind == "linear" else 50.0
+        return bg.solve_power_network(g, include_copper_parasitics=True)["corners"][0]
+
+    rail_behind_copper = copper_case("linear")["volts"]["VX"]  # 5 V - 1 A * 1.5 ohm - 0.5 V drop-out
+    fet_heat = copper_case("switch")["ic_loss_by_ref"]["U3"]  # 10 A through 5 mOhm, not through 50 mOhm of copper
+
+    lg = {"parts": {"U3": "LOGIC"}, "wires": {"SIG": "U2.3:O:output U3.3:O:input"}}
+    fam = lambda low, high: {"vil_max": low, "vih_min": high, "vol_max": low, "voh_min": high, "vdd": 3.3}
+
+    def margins(vil: float, voh: float) -> list[str]:
+        """Driver V_OL 0.4 V and V_OH voh into an input with V_IH 2.0 V and V_IL vil."""
+        got = found(lambda s: (pins(s, "U2", O={"role": "cmos_out", "logic": {**fam(0.4, voh), "vol_max": 0.4}}), pins(s, "U3", O={"role": "cmos_in", "logic": {**fam(vil, 2.0)}})), **lg)
+        return sorted(f"{lv} {side}" for rule, text in got.items() if rule.startswith("logic-") for ln in text.splitlines() for lv in [ln.split()[0]] for side in ("HIGH", "LOW") if f"{side} margin" in ln)
+
+    def alone(block: str) -> tuple[bool, bool]:
+        """(the buck's overload is reported, its current is known) when only one block is audited."""
+        g = design(lambda s: s["nodes"]["U1"]["limits"].update(iout_max=0.1))
+        bg.check_c3_kcl_solver(g, target_block=block)
+        got = bg.check_c4_stress(g, target_block=block).findings
+        return any(f.rule == "iout-max" for f in got), g.solution["amps_cont"].get("+5V") == 0.3
+
+    ls = {"parts": {"Q1": "PFET", "U3": "LOAD"}, "wires": {"+5V": "Q1.1:S", "VSW": "Q1.2:D U3.1:VDD:power_in", "GND": "U3.2"}}
+
+    def ls_spec(amps: float):
+        def change(s: dict) -> None:
+            add_block({"name": "ls", "type": "switch", "part": "Q1", "in": "+5V", "out": "VSW", "overshoot_v": 1}, {"name": "lsl", "type": "load", "in": "VSW", "parts": ["U3"], "current_a": amps, "source": "DS"},
+                      Q1={"vds_max": 20, "rds_hot_mohm": 50, "tj_max": 150, "rth_ja": 60})(s)
+            s["nets"]["VSW"] = {"v_range": [4.4, 6.9]}
+        return change
+
+    def hb(**over):
+        return add_block({"name": "h", "type": "half_bridge", "high": "Q1", "low": "Q2", "in": "VIN", "current_a": 5, "bus_current_a": 0.5, "fsw_khz": 100, "overshoot_v": 5, "source": "DS",
+                          "evidence": {"turn-off": "NA: covered by bench capture"}, **over}, Q1=dict(fet), Q2=dict(fet))
+
+    def gate(ohm: str) -> tuple[float, float]:
+        g = design(lambda s: s["nodes"].update(Q8={"source": "DS", "limits": {"qg_nc": 100, "t_on_ns": 30, "t_off_ns": 30}}), parts={"Q8": "FET", "R8": ohm}, wires={"DRV8": "R8.1 J2.6", "G8": "R8.2 Q8.1:G", "SW": "Q8.3:S", "VIN": "Q8.2:D"})
+        return checks.gate_times_ns(g, {"vgs_drive_v": 10}, "Q8")
+
+    fused = lambda value: {"parts": {"F1": value}, "wires": {"VIN": "F1.1", "VF1": "F1.2 J2.3"}}
+    def fuse(limit: float, amps: float, top: float | None = None):
+        def change(s: dict) -> None:
+            s["nets"]["VF1"] = {"v_range": [11, 24]}
+            add_block({"name": "f", "type": "series", "part": "F1", "in": "VIN", "out": "VF1"},
+                      {"name": "fl", "type": "load", "in": "VF1", "current_a": amps, **({"peak_a": top} if top else {}), "source": "DS"}, F1={"i_max_a": limit, "r_mohm": 50, "p_max_w": 1})(s)
+            s["supplies"]["VIN"]["i_max_a"] = 5
+        return change
+
+    lit = {"parts": {"D9": "LED", "R9": "100"}, "wires": {"+5V": "R9.1", "LA": "R9.2 D9.2", "GND": "D9.1"}, "sizes": {"R9": "R_0603"}}
+    led = lambda top, **k: add_block({"name": "led", "type": "led", "in": "+5V", "r": "R9", "parts": ["R9", "D9"], "source": "DS", **k}, D9={"vf_v": [2.0, 2.2], "i_max_a": top})
+    levels = lambda text: [ln.split()[0] for ln in text.splitlines()]
+    trip = lambda wanted, hyst=False: levels(found(lambda s: pins(s, "U2", CMP={"role": "analog_in", "trip_v": [1.2, 1.2], "trips": {"net": "VIN", "range": wanted}}), parts={"R8": "90k", "R9": "10k", **({"R7": "1M"} if hyst else {})},
+                                                   wires={"VIN": "R8.1", "CM": "R8.2 R9.1 U2.7:CMP:input" + (" R7.1" if hyst else ""), "GND": "R9.2", **({"+5V": "R7.2"} if hyst else {})}).get("trip-point", ""))
+    strap = lambda want, to, parts={}, wires={}: (levels(found(lambda s: pins(s, "U2", BOOT={"role": "cmos_in", "strap": want, "logic": "CMOS_5V"}), parts={"R8": "10k", **parts}, wires={"BT": "R8.1 U2.7:BOOT:input", **wires, to: "R8.2"}).get("strap", "")) + [""])[0]
+    pmos = lambda drain, source: {"+5V": "Q1.1:" + ("D" if drain == "+5V" else "S"), "VSW": "Q1.2:" + ("D" if drain == "VSW" else "S") + " U3.1:VDD:power_in"}
+    boot = {"C8": "100nF 16V"}
+    drv = {"U7": "DRIVER"}
+    drv_w = lambda to: {"VCPN": "U7.1:VCP C8.1", "VIN": "U7.2:VM:power_in", **{k: v for k, v in {"GND": "U7.3:GND:power_in"}.items()}, to: ("U7.3:GND:power_in " if to == "GND" else "U7.2:VM:power_in ") + "C8.2"}
+    gated = lambda up, ser: {"parts": {"Q7": "AO3401", "Q8": "2N7002", "R7": up, "R8": ser}, "wires": {"+5V": "Q7.2:S R7.1", "G7": "Q7.1:G R7.2 R8.1", "D8": "R8.2 Q8.3:D", "GND": "Q8.2:S", "G8": "Q8.1:G J2.1", "SWO": "Q7.3:D J2.2"}}
+    bst_fb = {"parts": {**bst["parts"], "R8": "190k", "R9": "10k"}, "wires": {**bst["wires"], "+24V": bst["wires"]["+24V"] + " R8.1", "FB2": "R8.2 R9.1 U3.5:FB:input", "GND": bst["wires"]["GND"] + " R9.2"}}
+    wired = lambda base, parts, wires: {"parts": {**base["parts"], **parts}, "wires": {k: " ".join(x for x in (base["wires"].get(k), wires.get(k)) if x) for k in {**base["wires"], **wires}}}
+    dom33 = lambda **lim: lambda s: (s["nets"].update(V33={"v_range": [3.2, 3.4]}), pins(s, "U2", IO={"role": "cmos_in", "domain": "V33"}), s["nodes"]["U2"]["limits"].update(lim))
+    dom33w = {"wires": {"SIG": "U2.3:IO:input J2.1", "V33": "J2.5"}}
+    serw = lambda ref: {"parts": {ref: "x"}, "wires": {"VIN": f"{ref}.1", "VF1": f"{ref}.2 J2.3"}}
+
+    def ser(ref: str, limit: float, amps: float, top: float, **lim):
+        def change(s: dict) -> None:
+            fuse(limit, amps, top)(s)
+            s["nodes"][ref] = {"source": "DS", "limits": {**s["nodes"].pop("F1")["limits"], "p_max_w": 5, **lim}}
+            next(b for b in s["blocks"] if b["name"] == "f")["part"] = ref
+        return change
+
+    mod = lambda **lim: lambda s: (s["nets"].update(V33={"v_range": [3.2, 3.4]}), s["nodes"]["U2"]["limits"].update(lim), pins(s, "U2", TX={"role": "cmos_out", "domain": "+5V", "logic": "CMOS_3V3"}), pins(s, "U3", RX={"role": "cmos_in", "domain": "V33"}))
+    modw = {"parts": {"U3": "MCU33"}, "wires": {"V33": "J2.5 U3.1:VDD:power_in", "TXN": "U2.3:TX:output U3.3:RX:input", "GND": "U3.2:GND:power_in"}}
+    def example_board() -> bool:
+        folder = Path(bg.__file__).resolve().parents[3] / "examples" / "load-switch"
+        if not folder.is_dir():  # an installed skill comes without the examples of the repository
+            return True
+        text = (folder / "netlist.xml").read_text(encoding="utf-8")
+        for ref, old, new in (("R3", "10k", "100k"), ("R4", "100k", "10k"), ("R6", "4.7", "15")):
+            text = text.replace(f'<comp ref="{ref}"><value>{old}<', f'<comp ref="{ref}"><value>{new}<')
+        (d / "fixed.xml").write_text(text, encoding="utf-8")
+        bad, good = (run("board_graph.py", "check", str(folder / "board-graph.json"), str(x), "--allow-no-spice") for x in (folder / "netlist.xml", d / "fixed.xml"))
+        return bad[0] == 1 and "violations=3" in bad[1] and all(r in bad[1] for r in ("gate-drive", "led-peak", "resistor-heat")) and good[0] == 0
+
+    schema_doc = (Path(bg.__file__).parent.parent / "assets" / "board-graph-schema.md").read_text(encoding="utf-8")
+    example = json.loads(re.search(r"```json\n(.*?)```", schema_doc, re.S)[1])
+
+    return [
+        ("graph gaps: the base design is clean, and its assumptions are collected", not bad and len(design().blocks) == 2),
+        ("graph gaps: source current is compared with supplies.i_max_a", hit("supply-overload", "VIOLATION", "", lambda s: s["supplies"]["VIN"].update(i_max_a=0.05))),
+        ("graph gaps: a logic block draws its current like a load", hit("iout-max", "VIOLATION", "1.2 A", add_block({"name": "m", "type": "mcu", "in": "+5V", "parts": ["U3"], "current_a": 0.9, "source": "DS"}), **u3)),
+        ("graph gaps: a part parked in 'other' needs a written reason",
+         hit("uncalculated-parts", "MISSING", "U3", add_block({"name": "x", "type": "other", "parts": ["U3"]}), **u3)
+         and hit("uncalculated-parts", "REVIEW", "U3", add_block({"name": "x", "type": "other", "parts": ["U3"], "reason": "test socket, never fitted"}), **u3)),
+        ("graph gaps: misspelled fields are named with the nearest real one",
+         hit("unknown-field", "UNCHECKABLE", "did you mean v_abs_max", node("U2", v_abs_mx=3)) and hit("unknown-field", "UNCHECKABLE", "peak_a", lambda s: s["blocks"][1].update(peek_a=5))
+         and hit("unknown-field", "UNCHECKABLE", "v_abs_mx", lambda s: pins(s, "U2", VDD={"v_abs_mx": 3}))),
+        ("graph gaps: negative limits and a 90 instead of 0.9 efficiency are rejected",
+         "efficiency" in found(node("U1", efficiency=90)).get("rejected", "") and "negative" in found(node("U1", t_sw_ns=-5)).get("rejected", "")),
+        ("graph gaps: a pin limit without a known voltage is not a pass", hit("pin-voltage-unknown", "MISSING", "", lambda s: pins(s, "U2", IN={"v_abs_max": 3.6}), wires={"SIG": "J2.1 U2.3:IN:input"})),
+        ("graph gaps: open drain needs a pull-up, on this board or stated",
+         hit("open-drain-no-pull-up", "VIOLATION", "", od_spec, **od, wires={"SIG": "U2.3:OD:open_collector U3.3:IN:input"})
+         and hit("open-drain-no-pull-up", "MISSING", "", od_spec, **od, wires={"SIG": "U2.3:OD:open_collector U3.3:IN:input J2.1"})
+         and "open-drain-no-pull-up" not in found(od_spec, **od, wires={"SIG": "U2.3:OD:open_collector U3.3:IN:input R3.1", "+5V": "R3.2"})),
+        ("graph gaps: a net called I_SENSE is no proof of a ground return",
+         hit("low-side-return", "REVIEW", "", add_block({"name": "sw", "type": "switch", "part": "Q1", "in": "VIN", "low_side": True, "current_a": 0.1, "source": "DS", "overshoot_v": 5}, Q1=dict(fet)),
+             parts={"Q1": "NMOS"}, wires={"DR": "J2.1 Q1.3:D", "I_SENSE": "Q1.2:S J2.3"})),
+        ("graph gaps: port ranges and port currents are held against the net",
+         hit("port-net-mismatch", "VIOLATION", "input contract", lambda s: s["blocks"][1].update(ports=[{"net": "+5V", "dir": "in", "v_range": [5, 8]}]))
+         and hit("port-net-mismatch", "VIOLATION", "output contract", lambda s: s["blocks"][0].update(ports=[{"net": "+5V", "dir": "out", "v_range": [4.5, 7.5]}]))
+         and hit("port-current", "VIOLATION", "", lambda s: s["blocks"][0].update(ports=[{"net": "+5V", "dir": "out", "v_range": [4.5, 6.9], "i_max_a": 0.1}]))),
+        ("graph gaps: a check that saw nothing asks why, and accepts a reason",
+         hit("nothing-checked", "MISSING", "not_applicable.c2", lambda s: s["nodes"]["U2"].pop("pin_specs"))
+         and hit("not-applicable", "INFO", "", lambda s: (s["nodes"]["U2"].pop("pin_specs"), s.update(not_applicable={"c2": "no logic signals on this board"})))),
+        ("graph gaps: unanswered stability and start-up questions stay open; an evidence file is only REVIEW",
+         hit("stability", "MISSING", "", lambda s: s["blocks"][0].pop("evidence")) and hit("startup", "MISSING", "not found", lambda s: s["evidence"].update(startup="nowhere.md"))
+         and hit("startup", "REVIEW", "g1.xml", lambda s: s["evidence"].update(startup="g1.xml"))),
+        ("graph gaps: a feedback fault asks for v_abs_max of the chips on the rail; a project-wide rule makes it a violation",
+         hit("fmea-victim-unknown", "MISSING", "U2", lambda s: (s["nodes"]["U2"]["limits"].clear(), s.update(fmea_targets=["R1"])))
+         and hit("fmea-fb-open-overvoltage", "VIOLATION", "U2", lambda s: (s["nodes"]["U2"]["limits"].update(v_abs_max=14), s.update(single_fault_required=True)))
+         and hit("fmea-fb-open-overvoltage", "REVIEW", "U2", node("U2", v_abs_max=14))),
+        ("graph gaps: a pulse-rated TVS does not survive a lasting feedback fault",
+         hit("fmea-clamp-not-credited", "INFO", "15 W", lambda s: (add_block({"name": "t", "type": "clamp", "part": "D1", "in": "+5V", "protects": ["U2"]}, D1={"vrwm": 7.5, "vc_max": 12})(s)), **tvs)),
+        ("graph gaps: filter inductor current is judged", hit("inductor-rms", "VIOLATION", "L2", flt_spec(4.0), **flt) and not hit("inductor-rms", "VIOLATION", "L2", flt_spec(2.0), **flt)),
+        ("graph gaps: capacitor ESR damps the input filter",
+         hit("filter-unstable", "VIOLATION", "", flt_spec(2.0), **flt) and "filter-unstable" not in found(flt_spec(2.0, esr_mohm=1000), **flt)),
+        ("graph gaps: boost coil current includes the losses, and the switch pin must survive V_out",
+         hit("missing-vsw", "MISSING", "", bst_spec(), **bst) and hit("switch-voltage", "VIOLATION", "24.5 V", bst_spec(vsw_max=20), **bst)
+         and hit("inductor-rms", "VIOLATION", "L2", lambda s: (bst_spec(vsw_max=40, efficiency=0.5)(s), s["nodes"]["L2"]["limits"].update(irms_a=0.9)), **bst)
+         and not hit("inductor-rms", "VIOLATION", "L2", lambda s: (bst_spec(vsw_max=40, efficiency=0.95)(s), s["nodes"]["L2"]["limits"].update(irms_a=0.9)), **bst)),
+        ("graph gaps: a bulk capacitor without ESR leaves the ripple unanswered",
+         hit("dynamics-input", "UNCHECKABLE", "esr_mohm of C3", parts={"C3": "100uF 10V"}, wires={"+5V": "C3.1", "GND": "C3.2"})),
+        ("graph gaps: 100 nF with 5 mOhm does not short out the ESR of the bulk capacitor",
+         hit("ripple-exceeded", "VIOLATION", "", lambda s: (add_block(C1={"c_eff_uf": 100, "esr_mohm": 2000}, C3={"c_eff_uf": 0.1, "esr_mohm": 5})(s), s["blocks"][0].update(parts=["C1", "C3"], ripple_max_mv=60)),
+             parts={"C3": "100nF 50V"}, wires={"+5V": "C3.1", "GND": "C3.2"})),
+        ("graph gaps: a shunt between two rails needs a series block", hit("shunt-not-judged", "MISSING", "R3", lambda s: s["nets"].update({"VX": {"v_range": [12, 24]}}), parts={"R3": "0.01"}, wires={"VIN": "R3.1", "VX": "R3.2 J2.3"})),
+        ("graph gaps: an unreadable feedback network is reported, resistors in parallel are read",
+         hit("fb-not-read", "MISSING", "", parts={"R2": "DNP"}) and "fb-not-read" not in found(parts={"R3": "1M"}, wires={"FB": "R3.1", "GND": "R3.2"})),
+        ("graph gaps: resistor tolerance given for the board reaches the divider", hit("fb-divider", "VIOLATION", "", lambda s: (s.update(r_tol=0.2)))),
+        ("graph gaps: a divider to GND is not mistaken for back-feed",
+         not hit("back-feed", "VIOLATION", "", lambda s: pins(s, "U2", ADC={"role": "analog_in", "domain": "+5V", "clamp_max_ma": 0.1}), parts={"R3": "100k", "R4": "10k"}, wires={"VIN": "R3.1", "DIV": "R3.2 R4.1 U2.7:ADC:input", "GND": "R4.2"})),
+        ("graph gaps: an open lower divider leg reaches a pin behind a series resistor, with the real source resistance",
+         hit("fmea-divider-open-clamp", "VIOLATION", "R_th=2000 ohm", lambda s: pins(s, "U2", ADC={"role": "analog_in", "domain": "+5V"}), parts={"R3": "1k", "R4": "100", "R5": "1k"},
+             wires={"VIN": "R3.1", "MID": "R3.2 R4.1 R5.1", "ADC_NET": "R5.2 U2.7:ADC:input", "GND": "R4.2"})),
+        ("graph gaps: capacitor ratings are read in lower case, and unrated ones are listed",
+         hit("cap-overvoltage", "VIOLATION", "C2", parts={"C2": "10uF 6.3v"}) and hit("cap-unrated", "REVIEW", "C2", parts={"C2": "10uF"})),
+        ("graph gaps: bridge loss above its input power is a contradiction, not a balance", hit("power-solve", "UNCHECKABLE", "operating-point", hb(current_a=50), **bridge)),
+        ("graph gaps: gate current of a bridge counts each FET once", hit("gate-drive-current", "INFO", "10.0 mA", hb(), **bridge)),
+        ("graph gaps: a bridge counts every die: 6 dies, 3 dual FETs, and a half bridge with a sine give the hand values",
+         near(loss("three_phase_bridge", high_fets=["Q1", "Q2", "Q3"], low_fets=["Q4", "Q5", "Q6"]), 12.0) and near(loss("three_phase_bridge", high_fets=["Q1", "Q2", "Q3"], low_fets=["Q1", "Q2", "Q3"]), 12.0)
+         and near(loss("three_phase_bridge", high_fets=["Q1", "Q2", "Q3"], low_fets=["Q4", "Q5", "Q6"], stall_worst_case=False), 12.0) and near(loss("half_bridge", high="Q1", low="Q2", stall_worst_case=False), 4.0)),
+        ("graph gaps: copper in front of a regulator costs headroom, and its heat is not put on the FET",
+         near(rail_behind_copper, 3.0) and near(fet_heat, 0.5)),
+        ("graph gaps: a shunt or power resistor without a rating is asked for, a stated current is turned into heat",
+         hit("shunt-not-judged", "MISSING", "R3", parts={"R3": "0.01"}, wires={"SHUNT": "R3.1 J2.1", "GND": "R3.2"})
+         and hit("resistor-heat", "VIOLATION", "R3", node("R3", i_rms_a=5), parts={"R3": "0.01"}, wires={"SHUNT": "R3.1 J2.1", "GND": "R3.2"})
+         and "shunt-not-judged" not in found(parts={"R3": "0.5"}, wires={"DRV": "R3.1 U2.8", "GATE": "R3.2 J2.1"})
+         and hit("resistor-unrated", "MISSING", "R3", parts={"R3": "470"}, wires={"VIN": "R3.1", "GND": "R3.2"}, sizes={"R3": "AXIAL"})),
+        ("graph gaps: a capacitor between two independent sources sees opposite corners, one across a filter does not",
+         hit("cap-overvoltage", "VIOLATION", "C3", lambda s: (s["supplies"].update(VB={"v_range": [5, 9]}), s["nets"].update(VB={"v_range": [5, 9]})), parts={"C3": "1uF 16V"}, wires={"VIN": "C3.1", "VB": "C3.2 J2.1"})
+         and not hit("cap-overvoltage", "VIOLATION", "C9", flt_spec(1.0), parts={**flt["parts"], "C9": "1uF 6V"}, wires={**flt["wires"], "VIN": "L2.1 C9.1", "VF": flt["wires"]["VF"] + " C9.2"})),
+        ("graph gaps: a misspelled port net is not skipped", hit("port-net", "UNCHECKABLE", "", lambda s: s["blocks"][1].update(ports=[{"net": "+5V_TYPO", "dir": "in", "v_range": [4, 6]}]))),
+        ("graph gaps: a divider behind a filter resistor is no back-feed, with the real voltage",
+         not hit("back-feed", "VIOLATION", "", lambda s: pins(s, "U2", ADC={"role": "analog_in", "domain": "+5V", "clamp_max_ma": 0.1}), parts={"R3": "100k", "R4": "10k", "R5": "1k"},
+                 wires={"VIN": "R3.1", "DIV": "R3.2 R4.1 R5.1", "ADC_N": "R5.2 U2.7:ADC:input", "GND": "R4.2"})
+         and hit("back-feed", "VIOLATION", "6", lambda s: pins(s, "U2", ADC={"role": "analog_in", "domain": "+5V", "clamp_max_ma": 0.1}), parts={"R3": "10k", "R4": "10k", "R5": "1k"},
+                 wires={"VIN": "R3.1", "DIV": "R3.2 R4.1 R5.1", "ADC_N": "R5.2 U2.7:ADC:input", "GND": "R4.2"})),
+        ("graph gaps: an internal pull-up lifts the line to that pin's own supply",
+         not hit("logic-high-margin", "VIOLATION", "", pull("CMOS_1V8", "+5V"), **{**od, "wires": {"SIG": "U2.3:OD:open_collector U3.3:IN:input"}}) and hit("pull-up-voltage", "MISSING", "", pull("CMOS_1V8", None), **{**od, "wires": {"SIG": "U2.3:OD:open_collector U3.3:IN:input"}})),
+        ("graph gaps: owning a part is not calculating it, neither through 'parts' nor through a whole sheet",
+         hit("uncalculated-parts", "MISSING", "Q9", lambda s: s["blocks"][0].update(parts=["Q*"]), parts={"Q9": "FET"}, wires={"VIN": "Q9.1", "GATE9": "Q9.2 J2.1"})
+         and hit("uncalculated-parts", "MISSING", "Q9", lambda s: s["blocks"][0].update(sheet="/"), parts={"Q9": "FET"}, wires={"VIN": "Q9.1", "GATE9": "Q9.2 J2.1"})
+         and hit("uncalculated-signal-parts", "REVIEW", "Q9", lambda s: s["blocks"][1].update(parts=["U2", "Q9"]), parts={"Q9": "FET"}, wires={"SIG9": "Q9.1 J2.1", "GATE9": "Q9.2 U2.9"})),
+        ("graph gaps: evidence that a named person read counts, a bare file is a request to read it",
+         hit("startup", "INFO", "read by T. Ester", lambda s: s["evidence"].update(startup={"file": "g1.xml", "reviewed_by": "T. Ester"}))),
+        ("graph gaps: capital and unprefixed values are read", near(1e6 * bg.parse_si("10UF 25V", "F"), 10) and near(1e6 * bg.parse_si("X7R 10uF", "F"), 10) and near(bg.parse_si("1F 5.5V", "F"), 1)
+         and near(1e9 * bg.parse_si("4n7", "F"), 4.7) and near(1e6 * bg.parse_si("4.7UH 3A", "H"), 4.7) and bg.parse_si("10MF", "F") is None and bg.parse_si("DNP", "F") is None and near(1e9 * bg.parse_si("100n", "F"), 100)),
+        ("graph gaps: several wrong limits are reported in one go", found(lambda s: (node("U1", efficiency=90)(s), node("U2", t_sw_ns=-1)(s))).get("rejected", "").count(";") == 1),
+        ("graph gaps: a boost coil from the wrong rail and a misspelled logic family are caught",
+         hit("inductor-input", "VIOLATION", "L2", bst_spec(vsw_max=40), **{**bst, "wires": {**bst["wires"], "+5V": "U3.1:VIN:power_in", "VIN": "L2.1"}})
+         and hit("unknown-field", "UNCHECKABLE", "vih_min", lambda s: s.update(logic_families={"X": {"vdd": 3, "vil_max": 1, "vih_mn": 2, "vol_max": 0.4, "voh_min": 2.6}}))),
+        ("graph gaps: ripple of capacitor and ESR is added the way the waveform does (ngspice: 11.66, 3.45 mV)",
+         near(phys.ripple_pp(2.41, 11.55), 11.55) and near(phys.ripple_pp(3.31, 1.33), 3.4436) and near(phys.ripple_pp(30, 30), 37.5)),
+        ("graph gaps: a series diode without a power limit is not a pass",
+         hit("thermal-data", "MISSING", "D1", add_block({"name": "d", "type": "series", "part": "D1", "in": "VIN", "out": "VD"}, {"name": "dl", "type": "load", "in": "VD", "current_a": 1, "source": "DS"}, D1={"i_max_a": 3, "vf_v": 0.5}), parts={"D1": "SS34"}, wires={"VIN": "D1.1", "VD": "D1.2 J2.1"})),
+        ("graph gaps: logic margins: only inputs are judged, 0.15 V is tight on either side, 0.25 V is not",
+         not margins(0.9, 2.6) and margins(0.55, 2.6) == ["REVIEW LOW"] and margins(0.9, 2.15) == ["REVIEW HIGH"] and margins(0.3, 1.9) == ["VIOLATION HIGH", "VIOLATION LOW"]
+         and "logic-tight-margin" not in found(lambda s: (pins(s, "U2", O={"role": "cmos_out", "logic": fam(0.4, 2.4)}), pins(s, "U3", O={"role": "cmos_out", "logic": fam(0.4, 2.4)})), **lg)),
+        ("graph gaps: a port range is broken from below as well as from above",
+         all(hit("port-voltage-mismatch", "VIOLATION", "", lambda s, v=v: (s["blocks"][0].update(ports=[{"net": "+5V", "dir": "out", "v_range": [4.6, 6.8]}]), s["blocks"][1].update(ports=[{"net": "+5V", "dir": "in", "v_range": v}]), s["nets"].pop("+5V") and None,
+             s["nets"].update({"+5V": {"v_range": [4.5, 6.9]}}))) for v in ([4.7, 7.0], [4.4, 6.7]))),
+        ("graph gaps: gate drive above V_GS,max, FET current, and ringing above V_DS,max", hit("vgs-overvoltage", "VIOLATION", "", lambda s: (hb(vgs_drive_v=22)(s), s["nodes"]["Q1"]["limits"].update(vgs_max=20)), **bridge)
+         and "vgs-overvoltage" not in found(lambda s: (hb(vgs_drive_v=12)(s), s["nodes"]["Q1"]["limits"].update(vgs_max=20)), **bridge) and "vgs-overvoltage" not in found(lambda s: (hb()(s), s["nodes"]["Q1"]["limits"].update(vgs_max=20)), **bridge)
+         and hit("fet-current", "VIOLATION", "Q1", lambda s: (hb()(s), s["nodes"]["Q1"]["limits"].update(i_max_a=4)), **bridge) and hit("vds-max", "VIOLATION", "", hb(overshoot_v=40), **bridge)),
+        ("graph gaps: auditing one block alone ignores the faults of the others, and still knows its current",
+         alone("mcu") == (False, True) and alone("buck") == (True, True)),
+        ("graph gaps: a load switch hands its load current up the tree and heats with it",
+         hit("iout-max", "VIOLATION", "1.3 A", ls_spec(1.0), **ls) and hit("fet-current", "VIOLATION", "Q1", lambda s: (ls_spec(0.5)(s), s["nodes"]["Q1"]["limits"].update(i_max_a=0.4)), **ls) and hit("rail-voltage-drift", "VIOLATION", "VSW", lambda s: (ls_spec(0.5)(s), s["nodes"]["Q1"]["limits"].update(rds_hot_mohm=4000)), **ls)),
+        ("graph gaps: a boost input above its output, and start-up current of a large output capacitor",
+         hit("boost-vin-above-vout", "VIOLATION", "", lambda s: (bst_spec(vsw_max=40)(s), s["nets"].update({"+24V": {"v_range": [6.5, 7.2]}})), **bst)
+         and hit("startup-inrush", "VIOLATION", "", lambda s: s["nodes"]["U1"]["limits"].update(t_ss_ms=0.05)) and hit("startup-unknown", "REVIEW", "", lambda s: s["nodes"]["U1"]["limits"].pop("t_ss_ms"))),
+        ("graph gaps: a crystal without data or with one load capacitor is not a pass",
+         hit("crystal-data", "MISSING", "freq_mhz", lambda s: s["blocks"][1].update(parts=["U2", "Y1"]), parts={"Y1": "XTAL"}, wires={"XI": "Y1.1 U2.5:XI:input", "XO": "Y1.2 U2.6:XO:output"})
+         and hit("crystal-caps-missing", "VIOLATION", "1/2", lambda s: s["blocks"][1].update(parts=["U2", "Y1"]), parts={"Y1": "8MHz 18pF", "C5": "22pF"}, wires={"XI": "Y1.1 U2.5:XI:input C5.1", "XO": "Y1.2 U2.6:XO:output", "GND": "C5.2"})),
+        ("graph gaps: a hot R_DS(on) is scaled from 125 C with the slope defined at 25 C and a part without a slope stays put",
+         near(float(re.search(r"T_J=([\d.]+)", rds({"rds_is_hot": True, "rds_alpha": 0.0})[:200])[1]), float(re.search(r"T_J=([\d.]+)", rds({"rds_is_hot": False, "rds_alpha": 0.0})[:200])[1]))
+         and float(re.search(r"T_J=([\d.]+)", rds({"rds_is_hot": True}))[1]) < float(re.search(r"T_J=([\d.]+)", rds({"rds_is_hot": False}))[1])),
+        ("graph gaps: copper distance, track to the corner of a long pad (0.097 mm), pad to pad, rotated pad",
+         near(gap(line(0, 2, 3.5, 0.5, 0.1), pad(0, 0, 6, 1)), 0.0970) and near(gap(pad(0, 0, 1, 1), pad(1.4, 0, 1, 1)), 0.4) and near(gap(pad(0, 0, 1, 1, 45), pad(2, 0, 1, 1)), 0.7929)
+         and gap(line(-5, 0, 5, 0, 0.1), pad(0, 0, 1, 1)) < 0 and near(gap(line(0, 0, 9, 0, 0.1), line(0, 1, 9, 1, 0.2)), 0.7)
+         and near(gap(pad(0, 0, 2, 2, 0, "circle"), pad(2.1213, 2.1213, 2, 2, 0, "circle")), 1.0) and near(gap(pad(0, 0, 2, 1, 0, "oval"), pad(0, 2, 1, 1, 0, "roundrect", 0.5)), 1.0)),
+        ("graph gaps: a fitted gate resistor slows the FET: 22 ohm, 35 nC, 10 V drive, 4.5 V plateau is 140 ns on and 171 ns off",
+         [round(x) for x in gate("22")] == [140, 171] and gate("1") == (30.0, 30.0)),
+        ("graph gaps: a resettable fuse holds less when warm (1 A is 0.78 A at 50 C), and a short peak above the rating is reported",
+         hit("series-current", "VIOLATION", "0.784 A at 50", fuse(1.0, 0.9), **fused("PTC 1A")) and "series-current" not in found(fuse(1.0, 0.7), **fused("1A"))
+         and hit("series-peak", "REVIEW", "time-current", fuse(1.0, 0.7, 1.5), **fused("1A")) and "series-peak" not in found(fuse(1.0, 0.7, 0.9), **fused("1A"))),
+        ("graph gaps: the current limit set by a resistor (820 V / 1.2k = 0.683 A) replaces the part's own maximum",
+         hit("series-current", "VIOLATION", "limit set by R9", lambda s: (fuse(5.0, 0.9)(s), s["nodes"]["F1"]["limits"].update(i_max_from_r={"ref": "R9", "amp_ohm": 820})), **{**fused("EFUSE"), "parts": {"F1": "EFUSE", "R9": "1.2k"}})
+         and hit("series-peak", "VIOLATION", "0.683", lambda s: (fuse(5.0, 0.6, 0.8)(s), s["nodes"]["F1"]["limits"].update(i_max_from_r={"ref": "R9", "amp_ohm": 820})), parts={"F1": "x", "R9": "1.2k"}, wires={**fused("x")["wires"], "ILIM": "R9.1 J2.4"})),
+        ("graph gaps: an LED string counts in the rail current and in the ngspice copy of it alike", "VIOLATION" not in found(led(0.1, duty=0.5), **lit).get("spice-power-divergence", "")
+         and near(1e3 * checks.led_amps(design(led(0.1), **lit), {"name": "led", "r": "R9", "parts": ["R9", "D9"]}, 6.9), 49)),
+        ("graph gaps: LED string current is worked out from its resistor ((6.9 - 2.0) / 100 = 49 mA)",
+         hit("led-current", "VIOLATION", "0.049", led(0.03), **lit) and "led-current" not in {r for r, t in found(led(0.1), **lit).items() if "VIOLATION" in t} and hit("resistor-heat", "VIOLATION", "R9", led(0.1), **lit)
+         and "resistor-heat" not in {r for r, t in found(led(0.1, duty=0.1), **lit).items() if "VIOLATION" in t}),
+        ("graph gaps: a comparator threshold is compared with the wanted trip voltage (1.2 V behind 10:1 is 12 V +/- 1.8 %)",
+         trip([11, 13]) == ["INFO"] and trip([12.5, 13]) == ["VIOLATION"] and trip([11, 11.9]) == ["VIOLATION"]),
+        ("graph gaps: a boot strap must sit at its level at power-up, and one without a resistor is asked for",
+         strap("high", "+5V") == "" and strap("low", "+5V") == "VIOLATION" and strap("high", "GND") == "VIOLATION" and strap("low", "GND") == "" and strap("high", "J2X") == "MISSING"
+         and strap("high", "+5V", parts={"R7": "1k", "SW1": "BTN"}, wires={"BT": "R8.1 R7.1 U2.7:BOOT:input", "KEY": "R7.2 SW1.1", "GND": "SW1.2"}) == ""),
+        ("graph gaps: a pin domain other than the supply is wrong, unless the part makes its own I/O voltage below it",
+         hit("domain-supply", "VIOLATION", "VIN", lambda s: pins(s, "U2", IO={"role": "cmos_in", "domain": "VIN"}), wires={"SIG": "U2.3:IO:input J2.1"})
+         and hit("domain-supply", "VIOLATION", "io_v", dom33(), **dom33w) and "domain-supply" not in found(dom33(io_v=3.3), **dom33w)
+         and hit("domain-supply", "VIOLATION", "VIN", lambda s: (pins(s, "U2", IO={"role": "cmos_in", "domain": "VIN"}), s["nodes"]["U2"]["limits"].update(io_v=3.3)), wires={"SIG": "U2.3:IO:input J2.1"})),
+        ("graph gaps: a P-channel switch fitted the wrong way round conducts through its body diode",
+         hit("body-diode-bypass", "VIOLATION", "Q1", ls_spec(0.5), **{**ls, "parts": {**ls["parts"], "Q1": "PMOS"}, "wires": {**ls["wires"], **pmos("+5V", "VSW")}})
+         and "body-diode-bypass" not in found(ls_spec(0.5), **{**ls, "parts": {**ls["parts"], "Q1": "PMOS"}, "wires": {**ls["wires"], **pmos("VSW", "+5V")}})),
+        ("graph gaps: all capacitors of a rail count, and a regulator gets the output capacitance its datasheet asks for",
+         hit("min-output-cap", "VIOLATION", "", node("U1", c_out_min_uf=30)) and hit("min-output-cap", "REVIEW", "marked or effective", node("U1", c_out_min_uf=20))
+         and hit("min-output-cap", "REVIEW", "6.6 uF effective", lambda s: (node("U1", c_out_min_uf=20)(s), s["nodes"]["C1"]["limits"].pop("c_eff_uf"))) and hit("min-output-cap", "INFO", "", lambda s: (node("U1", c_out_min_uf=30)(s), node("C7", c_eff_uf=15)(s)), parts={"C7": "22uF 25V"}, wires={"+5V": "C7.1", "GND": "C7.2"})),
+        ("graph gaps: a rated capacitor on a net without a known voltage is listed", hit("cap-net-unknown", "REVIEW", "C8", parts={"C8": "100nF 16V"}, wires={"CPH": "C8.1 U1.9:CPH:passive", "CPL": "C8.2 U1.10:CPL:passive"})
+         and "cap-net-unknown" not in found(parts={"C8": "100nF 16V"}, wires={"BOOT": "C8.1 U1.9:BOOT:passive", "SW": "C8.2"}) and "cap-net-unknown" not in found()),
+        ("graph gaps: a 3.3 V output of a module fed from a higher rail does not count as driving that rail's voltage",
+         "VIOLATION" not in found(mod(io_v=3.3), **modw).get("back-feed", "") and hit("back-feed", "VIOLATION", "", mod(), **modw)),
+        ("graph gaps: the bootstrap capacitor must reach the switch node, also behind a 10 ohm resistor, and BOOT0 of a controller is something else",
+         hit("sch-bootstrap", "VIOLATION", "C8 goes to GND", parts=boot, wires={"BST": "U1.9:BST C8.1", "GND": "C8.2"}) and "sch-bootstrap" not in found(parts=boot, wires={"BST": "U1.9:BST C8.1", "SW": "C8.2"})
+         and "sch-bootstrap" not in found(parts={**boot, "R8": "10"}, wires={"BST": "U1.9:BST R8.1", "BSTR": "R8.2 C8.1", "SW": "C8.2"}) and "sch-bootstrap" not in found(wires={"B0": "U2.9:BOOT0:input J2.1"})),
+        ("graph gaps: a charge-pump capacitor to ground sees the motor supply plus 10 V (34 V), one to the supply does not",
+         hit("charge-pump-cap", "VIOLATION", "34 V", parts={**drv, "C8": "1uF 25V"}, wires=drv_w("GND")) and "charge-pump-cap" not in found(parts={**drv, "C8": "1uF 50V"}, wires=drv_w("GND"))
+         and hit("charge-pump-cap", "REVIEW", "unknown", parts={**drv, "C8": "1uF"}, wires=drv_w("GND")) and "charge-pump-cap" not in found(parts={**drv, "C8": "1uF 25V"}, wires=drv_w("VIN"))
+         and hit("charge-pump-cap", "VIOLATION", "34 V", parts={**drv, "C8": "1uF 25V"}, wires={**drv_w("GND"), "+5V": "U7.2:VM:power_in", "VIN": "U7.4:VDRAIN:passive"})),
+        ("graph gaps: a gate divider must turn the FET on: 100k over 10k leaves 4.1 of 4.5 V, swapped 0.41 V",
+         "gate-drive" not in found(**gated("100k", "10k")) and hit("gate-drive", "VIOLATION", "0.41 to", **gated("10k", "100k")) and hit("gate-drive", "REVIEW", "2.25 to", **gated("10k", "10k"))
+         and hit("gate-drive", "VIOLATION", "below its 2.4 V", node("Q7", vgs_th=[1.0, 2.4]), **gated("10k", "10k")) and hit("gate-drive", "VIOLATION", "limit 5 V", node("Q7", vgs_max=5), **gated("100k", "10k"))
+         and hit("gate-drive", "VIOLATION", "0.41 to", lambda s: pins(s, "U2", IO={"role": "cmos_out", "domain": "+5V"}), parts={"Q8": "NFET", "R7": "100k", "R8": "10k"}, wires={"IOX": "U2.3:IO:output R7.1", "G8": "R7.2 R8.1 Q8.1:G", "GND": "R8.2 Q8.2:S", "OUT8": "Q8.3:D J2.1"})),
+        ("graph gaps: gate drive: a clamp diode turns too much voltage into a question, an N-channel high side is not judged as a P-channel, and a module drives with its own I/O voltage",
+         hit("gate-drive", "REVIEW", "must clamp", node("Q7", vgs_max=4), **wired(gated("100k", "10k"), {"D9": "10V"}, {"+5V": "D9.1", "G7": "D9.2"}))
+         and "gate-drive" not in found(lambda s: s["nodes"].update(Q7={"kind": "mosfet_n", "source": "DS", "limits": {"vgs_max": 1}}), **gated("10k", "100k"))
+         and all(hit("gate-drive", "VIOLATION", "limit 4 V", lambda s: (pins(s, "U2", IO={"role": "cmos_out", "domain": "+5V"}), node("Q8", vgs_max=4)(s), s["nodes"]["U2"]["limits"].update(lim)), parts={"Q8": "NFET", "R7": "100"}, wires={"IOX": "U2.3:IO:output R7.1", "G8": "R7.2 Q8.1:G", "GND": "Q8.2:S", "OUT8": "Q8.3:D J2.1"}) is bad for lim, bad in (({}, True), ({"io_v": 3.3}, False)))),
+        ("graph gaps: overshoot adds to the switch voltage (24.5 + 5 V), ripple adds to the RMS current of 0.3 A",
+         hit("switch-voltage", "VIOLATION", "29.5 V", lambda s: (bst_spec(vsw_max=27)(s), next(b for b in s["blocks"] if b["name"] == "b").update(overshoot_v=5)), **bst) and "switch-voltage" not in found(bst_spec(vsw_max=27), **bst)
+         and hit("inductor-rms", "VIOLATION", "L1", node("L1", irms_a=0.302)) and not hit("inductor-rms", "VIOLATION", "L1", node("L1", irms_a=0.31))),
+        ("graph gaps: divider faults are injected only into the audited block, and a boost without over-voltage protection is a question or, where one fault must be survived, a gap",
+         [post._run_single_fault_fmea(design(), b, lambda *a: None) for b in ("mcu", "buck", None)] == [0, 1, 1]
+         and hit("fmea-boost-runaway", "REVIEW", "R8 open", bst_spec(vsw_max=40), **bst_fb) and all(hit("fmea-boost-runaway", "MISSING", "", lambda s, k=k, v=v: (bst_spec(vsw_max=40)(s), s.update({k: v})), **bst_fb) for k, v in (("single_fault_required", True), ("fmea_targets", ["R8"])))),
+        ("graph gaps: right-half-plane zero of a boost: 235 ohm x (4.5/24.5)^2 / (2 pi 47 uH) = 26.8 kHz", hit("boost-rhp-zero", "INFO", "26.8 kHz", bst_spec(vsw_max=40), **bst)),
+        ("graph gaps: a part with two supplies is not judged by one limit", "supply-overvoltage" not in found(node("U2", v_abs_max=3.6), wires={"VIN": "U2.4:VBAT:power_in"})),
+        ("graph gaps: air above a part's own limit, and a chip on a rail above its rating", hit("ambient-max", "VIOLATION", "40 C", node("U2", ta_max=40)) and "ambient-max" not in found(node("U2", ta_max=85))
+         and hit("supply-overvoltage", "VIOLATION", "3.6 V", node("U2", v_abs_max=3.6))),
+        ("graph gaps: a pulsed LED is judged by its average and by its pulse rating, an impossible duty is refused",
+         hit("led-peak", "MISSING", "i_peak_max_a", led(0.03, duty=0.2), **lit) and hit("led-peak", "VIOLATION", "D9", lambda s: (led(0.03, duty=0.2)(s), node("D9", i_peak_max_a=0.04)(s)), **lit)
+         and "VIOLATION" not in found(lambda s: (led(0.03, duty=0.2)(s), node("D9", i_peak_max_a=0.1)(s)), **lit).get("led-peak", "") and any("UNCHECKABLE" in t for t in found(led(0.1, duty=20), **lit).values())
+         and any("UNCHECKABLE" in t for t in found(led(0.1, parts=["R9", "D9", "D99"]), **lit).values())),
+        ("graph gaps: a short pulse through a diode is a question, through an electronic switch a violation, and i_peak_max_a answers it",
+         hit("series-peak", "REVIEW", "D7", ser("D7", 1.0, 0.5, 1.2), **serw("D7")) and hit("series-peak", "VIOLATION", "U7", ser("U7", 1.0, 0.5, 1.2), **serw("U7"))
+         and "series-peak" not in found(ser("D7", 1.0, 0.5, 1.2, i_peak_max_a=25), **serw("D7"))),
+        ("graph gaps: a trip point counts the offset a second rail adds, and a misspelled strap level or limit rule is refused",
+         trip([11, 12], hyst=True) == ["INFO"] and trip([11, 12]) == ["VIOLATION"] and strap("HIGH", "+5V") == "UNCHECKABLE"
+         and any("amp_ohm" in t for t in found(lambda s: (fuse(5.0, 0.9)(s), s["nodes"]["F1"]["limits"].update(i_max_from_r=25200)), **fused("x")).values())),
+        ("graph gaps: the public example fails on its three planted faults and passes once the resistors are right", example_board()),
+        ("graph gaps: the schema document names every field the engine reads, and its example has no unknown one",
+         not [k for v in bg.KNOWN_FIELDS.values() for k in v if not re.search(rf"(?<![\w]){k}(?![\w])", schema_doc)] and not [u for b in example["blocks"] for u in bg.unknown_fields("b", b, "block")] and not [u for n in example["nodes"].values() for u in bg.unknown_fields("n", n, "node") + bg.unknown_fields("n", n["limits"], "limits")]),
+        ("graph gaps: spacing keeps growing above 500 V, and inner layers, masked tracks, and soldered pads have their own rows",
+         near(clear(1000, False, "TP")[0], 5.0) and clear(48, False, "PP") == (0.40, 0.60) and clear(120, False, "TT")[0] == 0.40 and clear(48, False, "TT") == (0.13, 0.30) and clear(48, True, "TT")[0] == 0.10),
+    ]
+
+
+def test_graph_copper(d: Path) -> list[tuple[str, bool]]:
+    """Copper-side checks on boards built in memory, against hand-calculated distances, resistances, and currents."""
+    import bg_postlayout as post
+    import board_graph as bg
+    import copper_solver as cs
+    import pcb_audit as pa
+    RHO = post.RHO_CU_OHM_MM
+    square = lambda x, y, w=1.0: [([(x - w / 2, y - w / 2), (x + w / 2, y - w / 2), (x + w / 2, y + w / 2), (x - w / 2, y + w / 2)], 0.0)]
+
+    def board(pads: list[tuple], tracks: list[tuple] = (), vias: list[tuple] = (), zones: list[tuple] = ()):
+        """pads: (ref, num, x, y, net[, size[, layers]]); tracks: (net, x1, y1, x2, y2, width[, layer]); vias: (net, x, y, size, drill); zones: (net, layer, points)"""
+        fps: dict = {}
+        for ref, num, x, y, net, *more in pads:
+            w, layers = (more + [1.0, {"F.Cu"}][len(more):])[:2]
+            fps.setdefault(ref, pa.Footprint(ref, "", "F.Cu", x, y, 0.0)).pads.append(pa.Pad(ref, num, x, y, w, w, 0.0, set(layers), net, "smd", outline=square(x, y, w)))
+        segs = [pa.Segment(t[6] if len(t) > 6 else "F.Cu", *t[1:5], t[5], t[0]) for t in tracks]
+        return pa.Board(["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"], {}, fps, segs, [pa.Via(x, y, s, dr, ("F.Cu", "B.Cu"), n) for n, x, y, s, dr in vias], [], [],
+                        [pa.ZonePour({ly}, n, [(ly, pts)]) for n, ly, pts in zones])
+
+    def graph(nets: dict[str, str], volts: dict, blocks: list[dict], limits: dict | None = None, solution: dict | None = None, **top):
+        refs = sorted({tok.split(".")[0] for pins in nets.values() for tok in pins.split()})
+        text = "<export><components>" + "".join(f'<comp ref="{r}"><value>{"1uH" if r[0] == "L" else "x"}</value><footprint>F</footprint></comp>' for r in refs) + "</components><nets>"
+        for n, pins in nets.items():
+            rows = [(tok.split(":") + ["", ""])[:3] for tok in pins.split()]
+            text += f'<net name="{n}">' + "".join(f'<node ref="{a.split(".")[0]}" pin="{a.split(".")[1]}" pinfunction="{fn}" pintype="{ty}"/>' for a, fn, ty in rows) + "</net>"
+        x = d / f"c{abs(hash((text, str(blocks), str(top))))}.xml"
+        x.write_text(text + "</nets></export>", encoding="utf-8")
+        g = bg.BoardGraph(x, spec={"schema_version": 1, "ambient_c": 50, "copper_oz": [1, 0.5], "supplies": top.pop("supplies", {next(iter(nets)): {}}),
+                                   "nets": {n: v if isinstance(v, dict) else {"v_range": v} for n, v in volts.items()}, "nodes": {r: {"source": "DS", "limits": v} for r, v in (limits or {}).items()}, "blocks": blocks, **top})
+        g.solution = solution or {}
+        return g
+
+    def spacing(volts: dict, *a, blocks: list[dict] | None = None, nets: dict | None = None, **k) -> list[tuple[str, str]]:
+        got: list[tuple[str, str]] = []
+        names = sorted({x[4] for x in a[0]} | {t[0] for t in (a[1] if len(a) > 1 else [])})
+        g = graph(nets or {n: f"J{i + 1}.1" for i, n in enumerate(names)}, volts, blocks or [{"name": "o", "type": "other"}])
+        post._check_hv_clearance(g, board(*a, **k), lambda lv, sc, rule, text: got.append((lv, text)))
+        return got
+
+    only = lambda got, level, needle="": len(got) == 1 and got[0][0] == level and needle in got[0][1]
+    two = lambda gap, a="A", b="B": [("J1", "1", 0, 0, a), ("J2", "1", 1 + gap, 0, b)]
+    ohm = lambda b, src, dst, h=0.3, oz=(1, 0.5): cs.solve(cs.Net(b, "N", src, dst, 3 * h), h, [0.0348 * (oz[0] if i in (0, 3) else oz[1]) for i in range(4)], RHO, 0.018, 1.6, 60000)
+    close = lambda a, b, pct: abs(a - b) <= pct / 100 * b
+    per_mm = RHO / (0.25 * 0.0348)
+    ends = [("A", "1", 0, 0, "N"), ("B", "1", 50, 0, "N")]
+    straight = ohm(board(ends, [("N", 0, 0, 50, 0, 0.25)]), ["A.1"], ["B.1"])
+    poured = ohm(board(ends, [("N", 0, 0, 50, 0, 0.25)], zones=[("N", "F.Cu", [(0, -3), (10, -3), (10, 3), (0, 3)])]), ["A.1"], ["B.1"])
+    ring = ohm(board(ends, [("N", 0, 0, 20, 0, 0.25), ("N", 20, 0, 20, 5, 0.25), ("N", 20, 5, 30, 5, 0.25), ("N", 30, 5, 30, 0, 0.25), ("N", 20, 0, 50, 0, 0.25)]), ["A.1"], ["B.1"])
+    short_bits = ohm(board([("A", "1", 0, 0, "N", 4.0), ("B", "1", 36, 0, "N", 4.0)], [("N", 1.8 * k, 0, 1.8 * k + 1.8, 0, 4.0) for k in range(20)]), ["A.1"], ["B.1"])
+    swap = ohm(board([("A", "1", 0, 0, "N"), ("B", "1", 50, 0, "N", 1.0, {"B.Cu"})], [("N", 0, 0, 25, 0, 0.25), ("N", 25, 0, 50, 0, 0.25, "B.Cu")], [("N", 25, 0, 0.6, 0.3)]), ["A.1"], ["B.1"])
+    barrel = RHO * 1.6 / (math.pi * 0.318 * 0.018)
+
+    buck_nets = {"VIN": "J1.1 U1.1:VIN:power_in", "SW": "U1.2:SW:power_out L1.1", "+5V": "L1.2 U2.1:VDD:power_in U3.1:VDD:power_in", "GND": "J1.2 U1.3:GND U2.2 U3.2"}
+    buck = {"name": "buck", "type": "buck", "ic": "U1", "in": "VIN", "out": "+5V"}
+    jobs = lambda blocks, sol, nets=buck_nets, **k: {(b, n): (src, w) for b, n, src, w, _ in post._copper_jobs(graph(nets, {"VIN": [12, 24], "+5V": [4.9, 5.1]} if "VIN" in nets else {n: [11, 12] for n in nets}, blocks, solution=sol, **k), blocks, lambda *a: None)}
+    feed = {"supplies": {"VIN": {"connector": "J1"}}}
+    own = jobs([{**buck, "current_a": 2.0}], {"amps_cont": {}}, **feed)
+    split = jobs([buck, {"name": "l", "type": "load", "in": "+5V", "parts": ["U2", "U3"], "current_a": 3.0}], {"amps_cont": {"+5V": 3.0}}, **feed)
+
+    def mismatch(pads: list[tuple], nets: dict) -> list[str]:
+        got: list[str] = []
+        post._check_board_matches_netlist(graph(nets, {}, [{"name": "o", "type": "other"}]), board(pads), lambda lv, sc, rule, text: got.append(f"{lv} {rule} {text}"))
+        return got
+
+    rails = lambda *names: {n: f"J{i + 1}.1" for i, n in enumerate(names)}
+    sine = {"corners": {0: {"mna_volts": {"A": 48.0, "B": 47.5}}, 1: {"mna_volts": {"A": 56.0, "B": 55.5}}}}
+    tied: list = []
+    g_tied = graph(rails("A", "B"), {"A": [48, 56], "B": [47, 56]}, [{"name": "o", "type": "other"}], solution=sine)
+    post._check_hv_clearance(g_tied, board(two(0.1)), lambda *a: tied.append(a))
+    sw_nets = {"VIN": "J1.1 U1.1:VIN:power_in", "SW": "U1.2:SW L1.1", "+5V": "L1.2", "B": "J2.1"}
+    dual = {"VB": "Q1.1:D1 J1.1", "PH": "Q1.2:S1D2 J3.1", "GL": "Q1.3:G2 J2.1", "GND": "Q1.4:S2"}
+    hb = [{"name": "h", "type": "half_bridge", "in": "VB", "high": "Q1", "low": "Q1"}]
+    hv_of = lambda g: post._hv_nets(g)
+
+    wye = {"VB": "Q1.1:D J1.1", "PH": "Q1.2:S Q2.1:D R1.1", "OUT": "R1.2 J3.1", "GND": "Q2.2:S J1.2"}
+    legs = lambda shunt="0.002": {(b, n): (src, w) for b, n, src, w, _ in post._phase_jobs(valued(graph(wye, {"VB": [40, 56]}, [{"name": "h", "type": "half_bridge", "in": "VB", "high": "Q1", "low": "Q2", "current_a": 25.0}]), R1=shunt),
+                                                                                        {"name": "h", "in": "VB", "high": "Q1", "low": "Q2", "current_a": 25.0}, lambda *a: None)}
+
+    def valued(g, **values):
+        for ref, v in values.items():
+            g.nodes[ref].value = v
+        return g
+
+    def hot_loop(away: float, t_sw: float | None = None, v_max: float = 30.0, loops: list[dict] | None = None) -> list[str]:
+        """C1 sits `away` mm above the 4 mm wide buck U1: the loop is a rectangle of 2 x (4 + away) mm, 0.5 nH/mm."""
+        got: list[str] = []
+        pads = [("U1", "1", 0, 0, "VIN"), ("U1", "3", 4, 0, "GND"), ("C1", "1", 0, away, "VIN"), ("C1", "2", 4, away, "GND")]
+        g = valued(graph({"VIN": "J1.1 U1.1:VIN:power_in C1.1", "SW": "U1.2:SW L1.1", "+5V": "L1.2", "GND": "U1.3:GND C1.2 J1.2"}, {"VIN": [12, 24], "+5V": [4.9, 5.1]}, [{**buck, "current_a": 2.0, **({"critical_loops": loops} if loops else {})}],
+                         {"U1": {"v_abs_max": v_max, **({"t_edge_ns": t_sw} if t_sw else {})}}), C1="10uF 50V")
+        real, pa._load_checked = pa._load_checked, lambda *a, **k: board(pads)
+        try:
+            post._run_pcb_back_annotation(g, "x", "buck", lambda lv, sc, rule, text: rule == "input-loop" and got.append(f"{lv} {text}"))
+        finally:
+            pa._load_checked = real
+        return got
+
+    up = {"name": "b", "type": "boost", "ic": "U1", "in": "VIN", "out": "+24V"}
+    boost_loop = post._converter_loop(valued(graph({"VIN": "J1.1 L1.1", "SW": "U1.1:SW L1.2 D1.1:A", "+24V": "D1.2:K C1.1 U1.3:VOUT", "GND": "U1.2:GND C1.2"}, {"VIN": [4, 6], "+24V": [23, 25]}, [up]), C1="10uF"),
+                                      board([("U1", "1", 0, 0, "SW"), ("U1", "2", 0, 2, "GND"), ("U1", "3", -30, 0, "+24V"), ("D1", "1", 2, 0, "SW"), ("D1", "2", 4, 0, "+24V"), ("C1", "1", 4, 0, "+24V"), ("C1", "2", 4, 2, "GND")]), up)
+    boost_loop = (round(boost_loop[0], 3), round(boost_loop[1], 3), boost_loop[2])
+    fused_b = [{"name": "f", "type": "series", "part": "F1", "in": "A", "out": "B"}, {"name": "c", "type": "clamp", "part": "D1", "in": "B", "out": "B"}, {"name": "l", "type": "load", "in": "B", "parts": ["U2"], "current_a": 1.0}]
+    fuse_jobs = jobs(fused_b, {"amps_cont": {"A": 1.0, "B": 1.0}}, {"A": "J1.1 F1.1", "B": "F1.2 D1.1 U2.1:VDD:power_in"}, supplies={"A": {"connector": "J1", "v_range": [11, 12]}})
+
+    def drop(peak: float) -> list[str]:
+        """50 mm of 0.25 mm copper is 111 mOhm: 1 A loses 111 mV of 5 V (2.3 %), 2 A loses 4.5 %."""
+        got: list[str] = []
+        g = graph({"+5V": "J1.1 U2.1:VDD:power_in"}, {"+5V": [4.9, 5.1]}, [{"name": "l", "type": "load", "in": "+5V", "parts": ["U2"], "current_a": 1.0}], solution={"amps_cont": {"+5V": 1.0}, "amps_peak": {"+5V": peak}}, supplies={"+5V": {"connector": "J1"}})
+        real, pa._load_checked = pa._load_checked, lambda *a, **k: board([("J1", "1", 0, 0, "+5V"), ("U2", "1", 50, 0, "+5V")], [("+5V", 0, 0, 50, 0, 0.25)])
+        try:
+            post._run_pcb_back_annotation(g, "x", None, lambda lv, sc, rule, text: rule == "pcb-copper-overload" and got.append(f"{lv} {text}"))
+        finally:
+            pa._load_checked = real
+        return got
+
+    two_loads = [("A", "1", 0, 0, "N"), ("B", "1", 5, 0, "N"), ("C", "1", 50, 0, "N")]
+    spread = lambda near, far: cs.solve(cs.Net(board(two_loads, [("N", 0, 0, 50, 0, 0.25)]), "N", ["A.1"], [["B.1"], ["C.1"]], 0.9), 0.3, [0.0348, 0.0174, 0.0174, 0.0348], RHO, 0.018, 1.6, 60000, [near, far])
+    oz4 = [0.0348, 0.0174, 0.0174, 0.0348]
+    swapped = board([("A", "1", 0, 0, "N"), ("B", "1", 50, 0, "N", 1.0, {"B.Cu"})], [("N", 0, 0, 25, 0, 0.25), ("N", 25, 0, 50, 0, 0.25, "B.Cu")], [("N", 25, 0, 0.6, 0.3)])
+    twin = {"PH": "Q1.1:S1 Q1.2:D2 J3.1", "GH": "Q1.3:G1 U1.1", "GL": "Q1.4:G2 U1.2", "VB": "Q1.5:D1 J1.1", "GND": "Q1.6:S2 J1.2"}
+    twin_b = {"name": "h", "type": "half_bridge", "in": "VB", "high": "Q1", "low": "Q1", "current_a": 25.0}
+
+    return [
+        ("graph copper: a small load near the source does not hide the drop at a far one (50 mm of 0.25 mm: 97 mOhm, hand value)",
+         close(spread(0.01, 0.99)[0], (0.99 * 44 + 1.0 * 4.5) * per_mm, 3) and spread(0.01, 0.99)[3] == 1 and close(spread(0.99, 0.01)[0], (4.5 + 0.44) * per_mm, 8)),
+        ("graph copper: one load gives the same answer whether its sink is tied or draws a known current", all(close(x, y, 0.1) for x, y in zip(
+            cs.solve(cs.Net(swapped, "N", ["A.1"], ["B.1"], 0.9), 0.3, oz4, RHO, 0.018, 1.6, 60000)[1][:1] + (swap[0],), cs.solve(cs.Net(swapped, "N", ["A.1"], [["B.1"]], 0.9), 0.3, oz4, RHO, 0.018, 1.6, 60000, [1.0])[1][:1] + (swap[0],)))
+         and close(cs.solve(cs.Net(swapped, "N", ["A.1"], [["B.1"]], 0.9), 0.3, oz4, RHO, 0.018, 1.6, 60000, [1.0])[0], swap[0], 0.1)),
+        ("graph copper: a pad narrower than the grid is still found, and two thin tracks side by side are no wide copper",
+         all(isinstance(cs.solve(cs.Net(board([("A", "1", 0, 0, "N"), ("B", "1", 9, off, "N", 0.2)], zones=[("N", "F.Cu", [(-1, -2), (10, -2), (10, 2), (-1, 2)])]), "N", ["A.1"], [["B.1"]], 1.5), 0.5, oz4, RHO, 0.018, 1.6, 60000, [1.0]), tuple) for off in (0.0, 0.1, 0.2, 0.3, 0.4))
+         and ohm(board([("A", "1", 0, 0, "N"), ("B", "1", 0, 0.3, "N", 0.1)], [("N", 0, 0, 20, 0, 0.15), ("N", 20, 0, 20, 0.3, 0.15), ("N", 20, 0.3, 0.8, 0.3, 0.15)]), ["A.1"], ["B.1"])[2][0] < 1.1 / 0.15),
+        ("graph copper: a thin track between two pours that touch only at a grid corner still conducts",
+         all(ohm(board([("A", "1", -3, -3, "N"), ("B", "1", 3 + o, 3 + o, "N")], [("N", -3, -3, 3 + o, 3 + o, 0.15)], zones=[("N", "F.Cu", [(-4, -4), (0, -4), (0, 0), (-4, 0)]), ("N", "F.Cu", [(o, o), (4, o), (4, 4), (o, 4)])]), ["A.1"], ["B.1"]) is not None for o in (0.02, 0.1, 0.2, 0.3))),
+        ("graph copper: gate nets of a dual transistor are not motor phases", {j[1] for j in post._phase_jobs(graph(twin, {"VB": [40, 56]}, [twin_b]), twin_b, lambda *a: None)} == {"PH"}),
+        ("graph copper: a motor phase is followed from both transistors through its shunt to the connector, a 10 k resistor is not",
+         legs() == {("h", "PH"): (["Q1.2"], [(["R1.1"], 25.0)]), ("h (low side)", "PH"): (["Q2.1"], [(["R1.1"], 25.0)]), ("h", "OUT"): (["R1.2"], [(["J3.1"], 25.0)])} and legs("10k") == {}),
+        ("graph copper: input loop of a buck, 4 x 2 mm is 6 nH, and 4 x 20 mm is 24 nH whose 12.5 V spike on 24 V breaks 30 V",
+         hot_loop(2, 5, 40)[0].startswith("INFO") and "~6 nH" in hot_loop(2, 5, 40)[0] and hot_loop(20, 5)[0].startswith("VIOLATION") and "12.5 V spike" in hot_loop(20, 5)[0] and hot_loop(20, 30)[0].startswith("REVIEW")),
+        ("graph copper: the hot loop of a boost runs through its separate diode even when the chip senses V_out (4 x 2 mm, not the far sense pin)",
+         boost_loop == (6.0, 12.0, "C1")),
+        ("graph copper: a loop given by hand replaces the one found by itself", hot_loop(20, 5, loops=[{"pins": ["U1.1", "C1.1"], "max_l_nh": 99}]) == []),
+        ("graph copper: a fuse feeds its rail, a clamp does not", {k: src for k, (src, _) in fuse_jobs.items()} == {("board", "A"): ["J1.1"], ("f", "B"): ["F1.2"]}),
+        ("graph copper: an assumed switching time alone never makes a violation", hot_loop(20, None, 32.0)[0].startswith("REVIEW") and hot_loop(20, 5, 32.0)[0].startswith("VIOLATION")),
+        ("graph copper: the voltage lost at the load peak counts, not only the continuous one", drop(1.0) == [] and len(drop(2.0)) == 1 and "2.00 A peak" in drop(2.0)[0]),
+        ("graph copper: a 0.25 mm track is 1.9 % within its hand value, on any grid", close(straight[0], 49 * per_mm, 1.9) and close(straight[2][0], 4.0, 1)),
+        ("graph copper: the part of a track inside a pour is not counted twice", close(poured[0], 39.5 * per_mm, 4)),
+        ("graph copper: a closed ring of thin tracks shares the current", close(ring[0], (19.5 + 19.5 + 10 * 20 / 30) * per_mm, 2)),
+        ("graph copper: a wide track drawn in short pieces keeps its resistance", close(short_bits[0], 32 * RHO / (4 * 0.0348), 4)),
+        ("graph copper: a layer change adds one via barrel, which carries everything", close(swap[0], 49 * per_mm + barrel, 1.2) and close(swap[1][0], 1.0, 0.1)),
+        ("graph copper: an open path has no resistance", ohm(board(ends, [("N", 0, 0, 40, 0, 0.25)]), ["A.1"], ["B.1"]) is None),
+        ("graph copper: a block with its own current loads its input rail and its switch node",
+         own[("board", "VIN")][1][0][1] > 2.0 * 5.1 / 12 and own[("buck", "SW")][1] == [(["L1.1"], 2.0)] and own[("board", "VIN")][0] == ["J1.1"]),
+        ("graph copper: a load of two chips is split over both, and every rail gets a path",
+         split[("buck", "+5V")] == (["L1.2"], [(["U2.1"], 1.5), (["U3.1"], 1.5)]) and set(split) == {("buck", "SW"), ("buck", "+5V"), ("board", "VIN")}),
+        ("graph spacing: 48 V pads 0.35 mm apart fail, 0.55 mm asks about coating, 0.65 mm is fine",
+         only(spacing({"A": [48, 48], "B": [0, 5]}, two(0.35)), "VIOLATION", "0.350 mm < 0.4 mm") and only(spacing({"A": [48, 48], "B": [0, 5]}, two(0.55)), "REVIEW", "0.550") and not spacing({"A": [48, 48], "B": [0, 5]}, two(0.65))),
+        ("graph spacing: 400 V is measured beyond the nearest grid cell, and a low own clearance cannot hide it",
+         only(spacing({"A": {"v_range": [5, 5], "clearance_min_mm": 0.5}, "B": [400, 400]}, two(0.8)), "VIOLATION", "< 2.5 mm") and only(spacing({"A": [200, 200], "B": [-200, -200]}, two(1.5)), "VIOLATION", "dV=400 V")),
+        ("graph spacing: +24 V next to -24 V is a 48 V pair", only(spacing({"A": [24, 24], "B": [-24, -24]}, two(0.2)), "VIOLATION", "dV=48 V")),
+        ("graph spacing: an own clearance adds to low-voltage nets", only(spacing({"A": {"v_range": [5, 5], "clearance_min_mm": 0.5}, "B": [0, 0]}, two(0.4)), "VIOLATION", "< 0.5 mm") and not spacing({"A": [5, 5], "B": [0, 0]}, two(0.1))),
+        ("graph spacing: tracks, vias, and inner layers are measured too",
+         only(spacing({"A": [56, 56], "B": [0, 0]}, [], [("A", 0, 0, 10, 0, 0.2), ("B", 0, 0.3, 10, 0.3, 0.2)]), "VIOLATION", "0.100 mm < 0.13 mm")
+         and only(spacing({"A": [56, 56], "B": [0, 0]}, [], [("A", 0, 0, 10, 0, 0.2, "In1.Cu"), ("B", 0, 0.28, 10, 0.28, 0.2, "In1.Cu")]), "VIOLATION", "< 0.1 mm")
+         and not spacing({"A": [56, 56], "B": [0, 0]}, [], [("A", 0, 0, 10, 0, 0.2), ("B", 0, 0.3, 10, 0.3, 0.2, "B.Cu")])
+         and only(spacing({"A": [56, 56], "B": [0, 0]}, [], [("A", 0, 0, 10, 0, 0.2)], [("B", 5, 0.7, 0.6, 0.3)]), "REVIEW", "0.300 mm")),
+        ("graph spacing: pins of one package are its maker's business, rails tied by a diode differ by little",
+         not spacing({"A": [56, 56], "B": [0, 0]}, [("U1", "1", 0, 0, "A"), ("U1", "2", 1.2, 0, "B")]) and not tied),
+        ("graph spacing: a switch node swings to the input rail; in a dual FET the pin name tells it from the gate",
+         only(spacing({"VIN": [12, 48], "+5V": [5, 5], "B": [0, 0]}, two(0.3, "SW", "B"), nets=sw_nets, blocks=[buck]), "VIOLATION", "SW")
+         and {"PH", "VB"} <= set(hv_of(graph(dual, {"VB": [400, 400]}, hb))) and "GL" not in hv_of(graph(dual, {"VB": [400, 400]}, hb))),
+        ("graph board: a pad on another sheet's net, or on no net, is the wrong circuit; escaped slashes are not",
+         "VIOLATION board-netlist-mismatch 1 pad" in mismatch([("J1", "1", 0, 0, "/CH2/GATE")], {"/CH1/GATE": "J1.1"})[0] and "no net" in mismatch([("J1", "1", 0, 0, "")], {"/24V": "J1.1"})[0]
+         and not mismatch([("J1", "1", 0, 0, "Net-(U1-EN{slash}UV)")], {"Net-(U1-EN/UV)": "J1.1"}) and not mismatch([("J1", "1", 0, 0, "")], {"unconnected-(J1-Pad1)": "J1.1"})),
+        ("graph board: a missing chip is a violation, a missing test point a question",
+         mismatch([("J1", "1", 0, 0, "A")], {"A": "J1.1 U9.1"})[0].startswith("VIOLATION missing-footprint") and mismatch([("J1", "1", 0, 0, "A")], {"A": "J1.1 TP9.1"})[0].startswith("REVIEW missing-footprint")),
     ]
 
 
 def mutate(script: str, limit: int) -> int:
     """Break one line at a time in a copy of the scripts and see whether the tests notice."""
-    groups = {"block_check.py": "test_block_check", "board_graph.py": "test_board_graph", "bg_checks.py": "test_board_graph", "bg_physics.py": "test_board_graph", "bg_postlayout.py": "test_board_graph", "netlist_rules.py": "test_netlist_rules", "pcb_audit.py": "test_pcb_audit,test_field_checks", "gerber_audit.py": "test_gerber_audit",
-              "copper_solver.py": "test_field_checks", "run_checks.py": "test_field_checks", "drc_audit.py": "test_drc_audit", "assembly_prep.py": "test_assembly_prep", "gate_state.py": "test_gates", "intent_check.py": "test_intent"}
+    graph = ",".join(n for n in globals() if n.startswith(("test_board_graph", "test_graph_")))
+    groups = {"block_check.py": "test_block_check", "board_graph.py": graph, "bg_checks.py": graph, "bg_physics.py": graph, "bg_postlayout.py": graph, "netlist_rules.py": "test_netlist_rules", "pcb_audit.py": "test_pcb_audit,test_field_checks", "gerber_audit.py": "test_gerber_audit",
+              "copper_solver.py": "test_field_checks,test_graph_copper,test_block_check,test_board_graph", "run_checks.py": "test_field_checks", "drc_audit.py": "test_drc_audit", "assembly_prep.py": "test_assembly_prep", "gate_state.py": "test_gates", "intent_check.py": "test_intent"}
     if script not in groups:
         print(f"UNCHECKABLE: no test group for {script}; use {', '.join(groups)}")
         return 2
@@ -2318,20 +2932,29 @@ def mutate(script: str, limit: int) -> int:
     spots = spots[::step][:limit]
 
     def trial(spot):
-        i, at, a, b = spot
-        with tempfile.TemporaryDirectory() as t:
-            for f in S.glob("*.py"):
-                (Path(t) / f.name).write_bytes(f.read_bytes())
-            broken = lines[:]
-            broken[i] = broken[i][:at] + b + broken[i][at + len(a):]
-            (Path(t) / script).write_text("\n".join(broken), encoding="utf-8")
+        with tempfile.TemporaryDirectory() as root:
+            t = Path(root) / "scripts"
+            shutil.copytree(S, t, ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(S.parent / "assets", Path(root) / "assets")  # some tests read the documents
+            if spot:
+                i, at, a, b = spot
+                broken = lines[:]
+                broken[i] = broken[i][:at] + b + broken[i][at + len(a):]
+                (t / script).write_text("\n".join(broken), encoding="utf-8")
+            # Its own process group: a broken line can loop forever in a grandchild, which killing the child alone would leave running
+            p = subprocess.Popen([sys.executable, "-B", str(t / "run_tests.py"), "--only", groups[script]],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=os.name == "posix")
             try:
-                r = subprocess.run([sys.executable, "-B", str(Path(t) / "run_tests.py"), "--only", groups[script]], capture_output=True, timeout=120)
+                return p.wait(timeout=120) != 0
             except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL) if os.name == "posix" else p.kill()
+                p.wait()
                 return True
-            return r.returncode != 0
 
-    with ThreadPoolExecutor(max(2, (os.cpu_count() or 4) // 2)) as pool:
+    if trial(None):  # otherwise every broken line would look noticed
+        print(f"UNCHECKABLE: the tests already fail on the unbroken {script}")
+        return 2
+    with ThreadPoolExecutor(max(2, (os.cpu_count() or 4) // 4)) as pool:  # each trial already runs its groups side by side
         caught = list(pool.map(trial, spots))
     for (i, _, a, b), ok in zip(spots, caught):
         if not ok:
@@ -2361,7 +2984,8 @@ def main() -> int:
         return mutate(args.mutate, args.limit)
     with tempfile.TemporaryDirectory() as t, ThreadPoolExecutor(8) as pool:
         groups = (test_intent, test_gates, test_drc_audit, test_pcb_audit, test_assembly_prep, test_datasheet_lookup,
-                  test_gerber_audit, test_field_checks, test_netlist_rules, test_block_check, test_board_graph, test_empty_input, test_validator)
+                  test_gerber_audit, test_field_checks, test_netlist_rules, test_block_check, test_graph_gaps, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
+                  test_empty_input, test_validator)
         if args.only:
             groups = tuple(fn for fn in groups if fn.__name__ in args.only.split(","))
         jobs = []

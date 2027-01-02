@@ -1,0 +1,236 @@
+{
+  "schema_version": 1,
+  "ambient_c": [
+    0,
+    50
+  ],
+  "copper_oz": [
+    1,
+    0.5
+  ],
+  "r_tol": 0.01,
+  "supplies": {
+    "VIN_RAW": {
+      "connector": "J1",
+      "v_range": [
+        11.5,
+        24.5
+      ],
+      "i_max_a": 2
+    }
+  },
+  "nets": {
+    "VIN_RAW": {
+      "v_range": [
+        11.5,
+        24.5
+      ]
+    },
+    "VIN": {
+      "v_range": [
+        11.3,
+        24.5
+      ]
+    },
+    "+5V": {
+      "v_range": [
+        4.85,
+        5.4
+      ]
+    },
+    "+5V_RADIO": {
+      "v_range": [
+        4.6,
+        5.4
+      ]
+    }
+  },
+  "nodes": {
+    "F1": {
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "i_max_a": 1.5,
+        "r_mohm": 60,
+        "p_max_w": 0.4
+      }
+    },
+    "D1": {
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "vrwm": 26,
+        "vc_max": 42.1
+      }
+    },
+    "U1": {
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "vin_min": 4,
+        "vin_max": 36,
+        "v_abs_max": 45,
+        "iout_max": 2,
+        "ilim_min": 2.8,
+        "fsw_khz": [
+          380,
+          420
+        ],
+        "rds_hs_mohm": 110,
+        "rds_ls_mohm": 70,
+        "tj_max": 150,
+        "rth_ja": 45,
+        "vref": [
+          0.985,
+          1.0,
+          1.015
+        ],
+        "t_ss_ms": 4,
+        "t_sw_ns": 10,
+        "c_out_min_uf": 30
+      },
+      "pin_specs": {
+        "EN": {
+          "role": "en",
+          "v_abs_max": 40
+        }
+      }
+    },
+    "L1": {
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "isat_a": 3,
+        "irms_a": 2.6,
+        "dcr_mohm": 55
+      }
+    },
+    "C2": {
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "c_eff_uf": 16,
+        "esr_mohm": 3
+      }
+    },
+    "C3": {
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "c_eff_uf": 16,
+        "esr_mohm": 3
+      }
+    },
+    "C1": {
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "c_eff_uf": 4,
+        "esr_mohm": 4,
+        "i_rms_max_a": 3
+      }
+    },
+    "Q1": {
+      "kind": "mosfet_p",
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "vds_max": 30,
+        "vgs_max": 12,
+        "vgs_th": [
+          0.5,
+          1.3
+        ],
+        "i_max_a": 3.2,
+        "rds_hot_mohm": 80,
+        "tj_max": 150,
+        "rth_ja": 125
+      }
+    },
+    "D2": {
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "vf_v": [
+          1.3,
+          1.6
+        ],
+        "i_max_a": 0.1,
+        "i_peak_max_a": 0.5
+      }
+    },
+    "U2": {
+      "source": "example values for this demo, not a real datasheet",
+      "limits": {
+        "v_abs_max": 6
+      }
+    }
+  },
+  "blocks": [
+    {
+      "name": "input fuse",
+      "type": "series",
+      "part": "F1",
+      "in": "VIN_RAW",
+      "out": "VIN"
+    },
+    {
+      "name": "input clamp",
+      "type": "clamp",
+      "part": "D1",
+      "in": "VIN",
+      "protects": [
+        "U1"
+      ]
+    },
+    {
+      "name": "5 V buck",
+      "type": "buck",
+      "ic": "U1",
+      "in": "VIN",
+      "out": "+5V",
+      "ripple_max_mv": 50,
+      "evidence": {
+        "stability": "NA: demo file, a real board needs a loop measurement"
+      }
+    },
+    {
+      "name": "radio switch",
+      "type": "switch",
+      "part": "Q1",
+      "in": "+5V",
+      "out": "+5V_RADIO",
+      "overshoot_v": 1,
+      "evidence": {
+        "turn-off": "NA: demo file, resistive load"
+      }
+    },
+    {
+      "name": "radio",
+      "type": "load",
+      "in": "+5V_RADIO",
+      "parts": [
+        "U2"
+      ],
+      "current_a": 0.5,
+      "peak_a": 1.2,
+      "source": "example values for this demo, not a real datasheet"
+    },
+    {
+      "name": "ir led",
+      "type": "led",
+      "in": "+5V",
+      "r": "R6",
+      "parts": [
+        "D2",
+        "R6"
+      ],
+      "duty": 0.1,
+      "source": "38 kHz carrier, one third on, 30 % of the time"
+    },
+    {
+      "name": "control input",
+      "type": "other",
+      "parts": [
+        "Q2"
+      ],
+      "reason": "logic-level pull-down, carries 50 uA"
+    }
+  ],
+  "evidence": {
+    "fault": "NA: demo file, nothing is built from it",
+    "startup": "NA: demo file, nothing is built from it",
+    "protection": "NA: demo file, nothing is built from it"
+  }
+}

@@ -16,7 +16,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from bg_checks import _block_v_range, _node_limits, solve_power_network
+from bg_checks import NO_DRAW, _block_v_range, _boost_loss_w, _node_limits, is_sink, led_amps, solve_power_network
 from netlist_rules import Uncheckable, is_ground, ohms, short
 
 if TYPE_CHECKING:
@@ -125,6 +125,8 @@ def run_spice_real(netlist_text: str, vectors: list[str]) -> dict[str, list[floa
         if not ptr or not ptr.contents.n or not ptr.contents.real:
             raise Uncheckable(f"ngspice vector {v!r} missing: " + " | ".join(_NG_LOG[-6:]))
         out[v] = [float(ptr.contents.real[k]) for k in range(ptr.contents.n)]
+        if not all(map(math.isfinite, out[v])):  # every comparison with NaN is false, which would read as agreement
+            raise Uncheckable(f"ngspice returned no number for {v}")
     return out
 
 
@@ -144,7 +146,13 @@ def run_spice_ac_peak(netlist_text: str, vector: str) -> float:
     if not ptr or not ptr.contents.n or not ptr.contents.comp:
         raise Uncheckable(f"ngspice AC vector {vector!r} missing")
     comp = ctypes.cast(ptr.contents.comp, ctypes.POINTER(_NgComplex))
-    return max(math.hypot(comp[k].real, comp[k].imag) for k in range(ptr.contents.n))
+    sizes = [math.hypot(comp[k].real, comp[k].imag) for k in range(ptr.contents.n)]
+    if not all(map(math.isfinite, sizes)):
+        raise Uncheckable(f"ngspice returned no number for {vector}")
+    return max(sizes)
+
+
+BULK_CAP_RE = re.compile(r"CP_|tant|elec|polymer|alum", re.I)
 
 
 def _spice_node(name: str, mapping: dict[str, str]) -> str:
@@ -159,32 +167,63 @@ def _spice_node(name: str, mapping: dict[str, str]) -> str:
 # C5: Dynamics, Resonance, Inrush & Independent SPICE Cross-Verification
 # ---------------------------------------------------------------------------
 
-def _output_capacitance_f(g: BoardGraph, b: dict[str, Any], out_net: str) -> tuple[float, float, float]:
-    """Return (effective_c_f, nominal_c_f, parallel_esr_ohm) of ground-referenced capacitors on out_net."""
+def _marked_and_effective_f(g: BoardGraph, cn: Any) -> tuple[float, float]:
     from board_graph import parse_si
-    chosen = {r for r in g.block_members(b) if r.startswith("C")}
-    c_eff = c_nom = 0.0
-    esr_inv = 0.0
+    nom = parse_si(cn.value, "F") or 0.0
+    if (own := cn.limits.get("c_eff_uf")) is not None:
+        return nom, float(own) * 1e-6
+    if nom >= 1e-6 and not BULK_CAP_RE.search(f"{cn.value} {cn.footprint} {cn.about}"):
+        g.assume("dc-bias-30pct", "capacitors >= 1 uF keep 30% effective C under DC bias unless c_eff_uf is given")
+        return nom, 0.3 * nom
+    return nom, nom
+
+
+def _output_capacitance_f(g: BoardGraph, b: dict[str, Any], out_net: str, f_hz: float | None = None) -> tuple[float, float]:
+    """Return (c_f, esr_ohm) of the ground-referenced capacitors on out_net.
+
+    With f_hz both come from the complex parallel impedance at that frequency: a 100 nF part with 5 mOhm must not
+    short out the ESR of the bulk capacitor that really carries the ripple. Without f_hz: total C and the ESR of it all at high frequency.
+    """
+    caps: list[tuple[float, float]] = []
+    blind: list[str] = []
     for t in g.nets[out_net].terminals:
         cn = g.nodes[t.ref]
         if not cn.is_a("C") or len(cn.pins) != 2:
             continue
-        if chosen and t.ref not in chosen:
-            continue
         if not any(is_ground(x) for x in cn.other_nets(out_net)):
             continue
-        nom = parse_si(cn.value, "F") or 0.0
-        c_nom += nom
-        own = cn.limits.get("c_eff_uf")
-        if own is not None:
-            c_eff += float(own) * 1e-6
-        elif nom >= 1e-6:
-            c_eff += 0.3 * nom
-            g.assumed["capacitors >= 1 uF keep 30% effective C under DC bias unless c_eff_uf is given"] = None
-        if cn.limits.get("esr_mohm") is not None and float(cn.limits["esr_mohm"]) > 0:
-            esr_inv += 1.0 / (float(cn.limits["esr_mohm"]) / 1e3)
-    esr_eq = (1.0 / esr_inv) if esr_inv > 0 else 0.0
-    return c_eff, c_nom, esr_eq
+        nom, c = _marked_and_effective_f(g, cn)
+        if c <= 0:
+            continue
+        if cn.limits.get("esr_mohm") is None and (nom >= 47e-6 or BULK_CAP_RE.search(f"{cn.value} {cn.footprint} {cn.about}")):
+            blind.append(f"{t.ref} ({cn.value})")
+        caps.append((c, float(cn.limits.get("esr_mohm") or 0.0) / 1e3))
+    if sum(c for c, _ in caps) < 1e-6:
+        return 0.0, 0.0
+    if blind:
+        raise Uncheckable(f"esr_mohm of {', '.join(blind)} is needed: it sets the ripple and the damping on {short(out_net)}")
+    w = 2.0 * math.pi * (f_hz or 1.0 / (2.0 * math.pi * 1e-9))
+    z = 1.0 / sum(1.0 / complex(esr, -1.0 / (w * c)) for c, esr in caps)
+    return (-1.0 / (w * z.imag), z.real) if f_hz else (sum(c for c, _ in caps), z.real)
+
+
+def _check_min_cout(g: BoardGraph, b: dict[str, Any], out_net: str, add) -> None:
+    """Regulators are only stable above the output capacitance their datasheet asks for."""
+    need = g.nodes[b["ic"]].limits.get("c_out_min_uf")
+    if need is None:
+        return
+    caps = [_marked_and_effective_f(g, g.nodes[t.ref]) for t in g.nets[out_net].terminals if g.nodes[t.ref].is_a("C") and any(is_ground(x) for x in g.nodes[t.ref].other_nets(out_net))]
+    marked, have = (1e6 * sum(c[k] for c in caps) for k in (0, 1))
+    text = f"{short(out_net)} has {marked:.3g} uF marked and {have:.3g} uF effective, {b['ic']} needs at least {float(need):g} uF to stay stable"
+    if marked < float(need):
+        add("VIOLATION", b["name"], "min-output-cap", text)
+    else:
+        add("REVIEW" if have < float(need) else "INFO", b["name"], "min-output-cap", text + ("; read whether the datasheet means marked or effective" if have < float(need) else ""))
+
+
+def ripple_pp(cap_mv: float, esr_mv: float) -> float:
+    """Peak-to-peak ripple of a capacitor with ESR under a triangular current: the two parts peak at different moments."""
+    return esr_mv if esr_mv >= 2.0 * cap_mv else cap_mv + esr_mv ** 2 / (4.0 * cap_mv) if cap_mv > 0 else 0.0
 
 
 def _check_crystals(g: BoardGraph, target_block: str | None, add) -> int:
@@ -206,9 +245,10 @@ def _check_crystals(g: BoardGraph, target_block: str | None, add) -> int:
         cl_target_pf = float(lim["cl_pf"]) if lim.get("cl_pf") else None
         if cl_target_pf is None and (mc := re.search(r"(\d+(?:[.,]\d+)?)\s*pF", cn.value, re.I)):
             cl_target_pf = float(mc[1].replace(",", "."))
-        if f_hz is None and cl_target_pf is None:
-            continue
         checked += 1
+        lack = [n for n, v in (("freq_mhz", f_hz), ("cl_pf", cl_target_pf), ("esr_ohm", lim.get("esr_ohm")), ("c0_pf", lim.get("c0_pf")), ("gm_ma_v", lim.get("gm_ma_v"))) if not v]
+        if lack:
+            add("MISSING", scope, "crystal-data", f"{ref} ({cn.value}): {', '.join(lack)} needed for load capacitance and start-up margin")
         non_gnd_nets = list(dict.fromkeys(p.net for p in cn.pins.values() if not is_ground(p.net)))
         load_caps_pf: list[float] = []
         for xn in non_gnd_nets:
@@ -220,10 +260,13 @@ def _check_crystals(g: BoardGraph, target_block: str | None, add) -> int:
                         c_pin += cv * 1e12
             if c_pin > 0:
                 load_caps_pf.append(c_pin)
-        c_stray_pf = float(lim.get("c_stray_pf") or 3.0)
-        if len(load_caps_pf) == 2:
-            c1, c2 = load_caps_pf
-            cl_actual_pf = (c1 * c2) / (c1 + c2) + c_stray_pf
+        if lim.get("c_stray_pf") is None:
+            g.assume("crystal-stray-3pf", "3 pF stray capacitance at each crystal unless c_stray_pf is given")
+        c_stray_pf = 3.0 if lim.get("c_stray_pf") is None else float(lim["c_stray_pf"])
+        cl_actual_pf = c_stray_pf + float(lim.get("internal_load_pf") or 0.0)  # what the crystal really sees, never the wished value
+        if len(load_caps_pf) == 2 or (not load_caps_pf and lim.get("internal_load_pf")):
+            c1, c2 = load_caps_pf or (0.0, 0.0)
+            cl_actual_pf += (c1 * c2) / (c1 + c2) if c1 + c2 > 0 else 0.0
             if cl_target_pf is not None:
                 err = abs(cl_actual_pf - cl_target_pf) / cl_target_pf
                 if err > 0.20:
@@ -236,10 +279,8 @@ def _check_crystals(g: BoardGraph, target_block: str | None, add) -> int:
                     add("INFO", scope, "crystal-cl-ok",
                         f"{ref} ({cn.value}): effective C_L={cl_actual_pf:.1f} pF matches {cl_target_pf:g} pF target (C1={c1:g}, C2={c2:g} pF)")
         else:
-            cl_actual_pf = cl_target_pf or 0.0
-            if cl_target_pf is not None:
-                add("REVIEW", scope, "crystal-caps-missing",
-                    f"{ref} ({cn.value}): found {len(load_caps_pf)}/2 GND-referenced load capacitors on crystal pins")
+            add("MISSING" if not load_caps_pf else "VIOLATION", scope, "crystal-caps-missing",
+                f"{ref} ({cn.value}): found {len(load_caps_pf)}/2 GND-referenced load capacitors on crystal pins (set limits.internal_load_pf when the chip or the resonator has them inside)")
         if f_hz and cl_actual_pf > 0 and lim.get("esr_ohm") and lim.get("c0_pf"):
             esr = float(lim["esr_ohm"])
             c_tot = (float(lim["c0_pf"]) + cl_actual_pf) * 1e-12
@@ -265,19 +306,20 @@ def _spice_verify_buck_switching(
     vin: float, vout: float, i_out: float, ind: float, dcr: float, f_hz: float, c_eff: float, esr: float
 ) -> tuple[float, float, float, float]:
     """Run switched-mode transient buck simulation in libngspice; return (ripple_i, peak_i, rms_i, v_ripple_mv)."""
-    duty = min(0.95, max(0.05, (vout / vin) * (1.0 + dcr * i_out / max(vout, 1e-3))))
+    duty = min(0.99, max(0.002, (vout / vin) * (1.0 + dcr * i_out / max(vout, 1e-3))))
     period = 1.0 / f_hz
     r_load = vout / max(i_out, 1e-6)
+    edge = min(1e-9, 0.1 * duty * period)
     n_cyc = 250
     esr_val = max(esr, 1e-6)
     net = (
         f"vin in 0 {vin:.9g}\n"
-        f"vg g 0 pulse(0 1 0 1n 1n {duty * period - 1e-9:.9g} {period:.9g})\n"
+        f"vg g 0 pulse(0 1 0 {edge:.9g} {edge:.9g} {duty * period - edge:.9g} {period:.9g})\n"
         f"s1 in sw g 0 ms1\n"
         f"s2 sw 0 0 g ms2\n"
         f".model ms1 sw(vt=.5 vh=.01 ron=1u roff=1e9)\n"
         f".model ms2 sw(vt=-.5 vh=.01 ron=1u roff=1e9)\n"
-        f"l1 sw lx {ind:.9g} ic={i_out:.9g}\n"
+        f"l1 sw lx {ind:.9g} ic={i_out - (vin - vout) * duty * period / ind / 2.0:.9g}\n"  # start at the valley, as in steady state
         f"rdcr lx out {max(dcr, 1e-6):.9g}\n"
         f"resr out ctop {esr_val:.9g}\n"
         f"c1 ctop 0 {c_eff:.9g} ic={vout:.9g}\n"
@@ -288,7 +330,11 @@ def _spice_verify_buck_switching(
     t, il, vo = r["time"], r["i(l1)"], r["v(out)"]
     dt_tot = max(t[-1] - t[0], 1e-18)
     il_rms = math.sqrt(sum((il[k] * il[k] + il[k - 1] * il[k - 1]) / 2.0 * (t[k] - t[k - 1]) for k in range(1, len(t))) / dt_tot)
-    return max(il) - min(il), max(il), il_rms, 1e3 * (max(vo) - min(vo))
+    # Output ripple of the last full cycle, without the slow LC settling that still runs underneath it
+    k0 = next(k for k in range(len(t)) if t[k] >= t[-1] - period)
+    slope = (vo[-1] - vo[k0]) / max(t[-1] - t[k0], 1e-18)
+    flat = [vo[k] - slope * (t[k] - t[k0]) for k in range(k0, len(t))]
+    return max(il) - min(il), max(il), il_rms, 1e3 * (max(flat) - min(flat))
 
 
 def check_c5_dynamics_spice(
@@ -296,7 +342,7 @@ def check_c5_dynamics_spice(
     target_block: str | None = None,
     allow_no_spice: bool = False,
 ) -> CheckSummary:
-    from board_graph import Finding, _summarize, parse_range, parse_si
+    from board_graph import Finding, _summarize, note_if_nothing_checked, parse_range, parse_si
 
     findings: list[Finding] = []
     scope = target_block or "board"
@@ -314,7 +360,7 @@ def check_c5_dynamics_spice(
 
     # 1. Analytic dynamics: buck ripple & resonance, LC filter Middlebrook damping, start-up inrush, hot-plug energy, crystals
     dyn_count = 0
-    spice_filter_checks: list[tuple[str, float, float, float, float | None, float | None, float]] = []
+    spice_filter_checks: list[tuple[str, float, float, float, float, float | None, float | None, float]] = []
     spice_buck_checks: list[tuple[str, float, float, float, float, float, float, float, float, float]] = []
     crys_count = _check_crystals(g, target_block, add)
 
@@ -349,22 +395,24 @@ def check_c5_dynamics_spice(
                 if parse_range(p["fsw_khz"])[0] == parse_range(p["fsw_khz"])[1]:
                     fmin *= 0.85
                 l_tol = float(q.get("tol", 0.2))
-                ripple = vmax * (1.0 - vmax / hi) / (ind * (1.0 - l_tol) * fmin) if hi > vmax else 0.0
-                c_eff, _, esr_eq = _output_capacitance_f(g, b, out_net)
+                v_rip = min(vmax, max(vmin, hi / 2.0))  # ripple peaks at half the input
+                ripple = v_rip * (1.0 - v_rip / hi) / (ind * (1.0 - l_tol) * fmin) if hi > v_rip else 0.0
+                c_eff, esr_eq = _output_capacitance_f(g, b, out_net, fmin)
                 if c_eff <= 0:
                     add("VIOLATION", name, "no-output-cap", f"no effective output capacitor >= 1 uF on {short(out_net)}")
                 else:
                     rip_cap_mv = 1e3 * ripple / (8.0 * fmin * c_eff)
                     rip_esr_mv = 1e3 * ripple * esr_eq
-                    rip_mv = rip_cap_mv + rip_esr_mv
+                    rip_mv = ripple_pp(rip_cap_mv, rip_esr_mv)
                     rip_lim = float(b.get("ripple_max_mv") or 10.0 * vmax)
                     if b.get("ripple_max_mv") is None:
-                        g.assumed["buck ripple limit defaults to 1% of V_out unless ripple_max_mv is given"] = None
-                    if rip_mv > rip_lim:
+                        g.assume("buck-ripple-1pct", "buck ripple limit defaults to 1% of V_out unless ripple_max_mv is given")
+                    if ripple_pp(rip_cap_mv, rip_esr_mv) > rip_lim:
                         add("VIOLATION", name, "ripple-exceeded",
                             f"output ripple {rip_mv:.1f} mV (cap {rip_cap_mv:.1f} + ESR {rip_esr_mv:.1f} mV) > limit {rip_lim:g} mV")
                     elif rip_mv > 0.8 * rip_lim:
                         add("REVIEW", name, "ripple-tight", f"output ripple {rip_mv:.1f} mV of {rip_lim:g} mV")
+                    _check_min_cout(g, b, out_net, add)
                     f0_khz = 1.0 / (2.0 * math.pi * math.sqrt(ind * c_eff)) / 1e3
                     add("INFO", name, "lc-resonance", f"output LC resonance {f0_khz:.1f} kHz with {c_eff * 1e6:.1f} uF effective")
                     i_c = out_i(b, False)
@@ -376,15 +424,59 @@ def check_c5_dynamics_spice(
                         spice_buck_checks.append((name, hi, v_nom, i_c, ind, dcr_ohm, f_nom, c_eff, esr_eq, an_rip_nom))
                 # Start-up soft-start inrush peak
                 t_ss = p.get("t_ss_ms")
-                if t_ss:
+                if not t_ss:
+                    add("REVIEW", name, "startup-unknown", f"{ic}: t_ss_ms (soft-start time) is not given, so the start-up current into {1e6 * nom_cap_by_net.get(out_net, 0.0):.0f} uF was not judged")
+                else:
                     c_tot = nom_cap_by_net.get(out_net, 0.0)
                     i_load_ss = float(b.get("startup_load_a", out_i(b, False)))
                     i_ss = c_tot * vmax / (float(t_ss) / 1e3) + i_load_ss + ripple / 2.0
                     i_cap = min(float(p["ilim_min"]), float(q["isat_a"]))
                     if i_ss > i_cap:
-                        lv = "REVIEW" if b.get("startup_load_a") is None else "VIOLATION"
+                        bare = c_tot * vmax / (float(t_ss) / 1e3) + ripple / 2.0
+                        lv = "REVIEW" if b.get("startup_load_a") is None and bare <= i_cap else "VIOLATION"
                         add(lv, name, "startup-inrush",
                             f"start-up peak {i_ss:.2f} A ({c_tot * 1e6:.0f} uF in {t_ss:g} ms + load + ripple/2) exceeds {i_cap:.2f} A")
+
+            elif bt == "boost":
+                dyn_count += 1
+                ic = b["ic"]
+                p = _node_limits(g, ic, "boost")
+                hit = g.coil_of(b)
+                ind = parse_si(g.nodes[hit[0]].value, "H") if hit else None
+                if not ind:
+                    raise Uncheckable(f"{ic}: no boost inductor with a readable value")
+                lo = _block_v_range(g, str(b["in"]))[0]
+                out_net = g.resolve_net(str(b["out"]))
+                vmin, vmax = _block_v_range(g, out_net)
+                f_lo, f_hi = parse_range(p["fsw_khz"], f"{ic}.fsw_khz")
+                fmin = f_lo * 1e3 * (0.85 if f_lo == f_hi else 1.0)
+                c_eff, esr_eq = _output_capacitance_f(g, b, out_net, fmin)
+                i_o = out_i(b, True)
+                duty = 1.0 - lo / vmax
+                if c_eff <= 0:
+                    add("VIOLATION", name, "no-output-cap", f"no effective output capacitor >= 1 uF on {short(out_net)}")
+                elif duty <= 0 or i_o <= 0:
+                    raise Uncheckable(f"no load current on {short(out_net)}, or V_in is not below V_out")
+                else:  # the capacitor alone feeds the load while the switch is on
+                    ic_w, l_w, _ = _boost_loss_w(g, b, i_o, lo, vmax)
+                    l_tol = float(g.nodes[hit[0]].limits.get("tol", 0.2))
+                    i_pk = (vmax * i_o + ic_w + l_w) / lo + lo * duty / (2.0 * ind * (1.0 - l_tol) * fmin)
+                    rip_mv = 1e3 * (i_o * duty / (fmin * c_eff) + i_pk * esr_eq)
+                    rip_lim = float(b.get("ripple_max_mv") or 10.0 * vmax)
+                    if b.get("ripple_max_mv") is None:
+                        g.assume("boost-ripple-1pct", "boost ripple limit defaults to 1% of V_out unless ripple_max_mv is given")
+                    add("VIOLATION" if rip_mv > rip_lim else "REVIEW" if rip_mv > 0.8 * rip_lim else "INFO", name, "boost-ripple",
+                        f"output ripple {rip_mv:.1f} mV of {rip_lim:g} mV at V_in={lo:g} V (D={duty:.2f})")
+                    _check_min_cout(g, b, out_net, add)
+                    f_rhp = (vmin / i_o) * (1.0 - duty) ** 2 / (2.0 * math.pi * ind) / 1e3
+                    add("INFO", name, "boost-rhp-zero", f"right-half-plane zero at {f_rhp:.1f} kHz: loop crossover must stay well below it")
+
+            elif bt == "linear":
+                _check_min_cout(g, b, g.resolve_net(str(b["out"])), add)
+                dyn_count += g.nodes[b["ic"]].limits.get("c_out_min_uf") is not None
+
+            elif bt in ("half_bridge", "three_phase_bridge"):
+                add("REVIEW", name, "bridge-dynamics", "DC-link ripple current, dead time, and turn-off overshoot are not calculated here; simulate or measure them")
 
             elif bt == "filter":
                 dyn_count += 1
@@ -392,7 +484,8 @@ def check_c5_dynamics_spice(
                 p = _node_limits(g, lref, "filter")
                 ind = parse_si(g.nodes[lref].value, "H")
                 out_net = g.resolve_net(str(b["out"]))
-                c_eff, _, _ = _output_capacitance_f(g, b, out_net)
+                c_eff = _output_capacitance_f(g, b, out_net)[0]
+                esr_eq = _output_capacitance_f(g, b, out_net, 1.0 / (2.0 * math.pi * math.sqrt(ind * c_eff)))[1] if ind and c_eff > 0 else 0.0
                 if not ind or c_eff <= 0:
                     raise Uncheckable(f"filter '{name}' needs inductance on {lref} and >=1 uF capacitance on {short(out_net)}")
                 i_pk = amps_peak.get(out_net, 0.0) or float(b.get("current_a") or 0.0)
@@ -408,7 +501,7 @@ def check_c5_dynamics_spice(
                 peak_z = 0.0
                 for k in range(-300, 301):
                     w = w0 * 10.0 ** (k / 200.0)
-                    y = 1.0 / complex(r_l, w * ind) + complex(0.0, w * c_eff)
+                    y = 1.0 / complex(r_l, w * ind) + 1.0 / complex(esr_eq, -1.0 / (w * c_eff))
                     if r_d is not None and c_d is not None:
                         y += 1.0 / complex(r_d, -1.0 / (w * c_d))
                     peak_z = max(peak_z, 1.0 / abs(y))
@@ -419,7 +512,7 @@ def check_c5_dynamics_spice(
                     add("REVIEW", name, "filter-damping-tight", f"filter |Z_out| peak {peak_z:.2f} ohm > 50% of |Z_in| {z_in:.2f} ohm")
                 else:
                     add("INFO", name, "filter-damping", f"filter |Z_out| peak {peak_z:.2f} ohm <= 50% of |Z_in| {z_in:.2f} ohm (f0={w0 / 2 / math.pi / 1e3:.1f} kHz)")
-                spice_filter_checks.append((name, ind, r_l, c_eff, r_d, c_d, peak_z))
+                spice_filter_checks.append((name, ind, r_l, c_eff, esr_eq, r_d, c_d, peak_z))
         except Uncheckable as exc:
             add("UNCHECKABLE", name, "dynamics-input", str(exc))
 
@@ -466,8 +559,9 @@ def check_c5_dynamics_spice(
                 if not cn.is_a("R") or len(cn.pins) != 2:
                     continue
                 rv = ohms(cn.value)
-                if rv is None or rv <= 0:
+                if rv is None or rv < 0:
                     continue
+                rv = max(rv, 1e-6)
                 ends = [p.net for p in cn.pins.values()]
                 if ends[0] in mna_v and ends[1] in mna_v and ends[0] != ends[1]:
                     rcnt += 1
@@ -500,7 +594,7 @@ def check_c5_dynamics_spice(
                                 f"MNA vs ngspice mismatch on {short(u)}: MNA={mv:.4f} V, ngspice={sv:.4f} V (diff={diff:.4f} V)")
                     spice_checks_done += 1
                     add("INFO", "board", "spice-mna-verified",
-                        f"ngspice independently verified {len(vecs)} MNA node(s) (max diff {max_diff:.5f} V on {worst_net})")
+                        f"ngspice solved the same resistor network for {len(vecs)} MNA node(s) (max diff {max_diff:.5f} V on {worst_net})")
                 except Uncheckable as exc:
                     add("UNCHECKABLE", "board", "spice-mna-error", str(exc))
 
@@ -527,14 +621,15 @@ def check_c5_dynamics_spice(
                     bidx += 1
                     sp_lines.append(f"vreg{bidx} {out_n} 0 {vreg:.9g}")
                     # Input current drawn by converter = (P_out + P_loss) / V_in (buck/boost) or I_out + I_q (linear)
-                    i_out = c1["amps"].get(net, 0.0)
+                    amps_here = f"(-i(vreg{bidx}))"  # taken from the SPICE solution, so a load C3 forgot shows up as a difference
+                    if float(blk.get("current_a") or 0.0) > c1["amps"].get(net, 0.0):
+                        sp_lines.append(f"iown{bidx} {out_n} 0 {float(blk['current_a']) - c1['amps'].get(net, 0.0):.9g}")
                     p_loss = c1["loss_by_block"].get(blk["name"], 0.0)
                     if bt in ("buck", "boost"):
-                        p_tot = vreg * i_out + p_loss
-                        sp_lines.append(f"bconv{bidx} {in_n} 0 i=({p_tot:.9g})/v({in_n})")
+                        sp_lines.append(f"bconv{bidx} {in_n} 0 i=({vreg:.9g}*{amps_here}+{p_loss:.9g})/v({in_n})")
                     else:
                         iq = float((g.nodes[blk["ic"]].limits.get("iq_ma") if blk.get("ic") in g.nodes else 0) or 0) / 1e3
-                        sp_lines.append(f"iconv{bidx} {in_n} 0 {i_out + iq:.9g}")
+                        sp_lines.append(f"bconv{bidx} {in_n} 0 i={amps_here}+{iq:.9g}")
                 else:
                     pref = blk.get("part") or blk.get("l") or ""
                     p = g.nodes[pref].limits if pref in g.nodes else {}
@@ -542,6 +637,8 @@ def check_c5_dynamics_spice(
                     r_ohm = max(float(p.get(r_key) or 0.0) / 1e3, 1e-6)
                     vf = float(p.get("vf_v") or 0.0)
                     bidx += 1
+                    if float(blk.get("current_a") or 0.0) > c1["amps"].get(net, 0.0):
+                        sp_lines.append(f"iown{bidx} {out_n} 0 {float(blk['current_a']) - c1['amps'].get(net, 0.0):.9g}")
                     if vf > 0:
                         mid = f"smid{bidx}"
                         sp_lines.append(f"vdrop{bidx} {in_n} {mid} {vf:.9g}")
@@ -551,12 +648,12 @@ def check_c5_dynamics_spice(
             # Sink blocks (loads, half_bridge, three_phase_bridge, terminal switch)
             for idx, blk in enumerate(g.blocks):
                 bt = blk["type"]
-                if not blk.get("in") or bt in ("clamp", "other", "mcu", "interface", "sensor", "analog"):
-                    continue
-                if blk.get("out") and bt not in ("half_bridge", "three_phase_bridge"):
+                if not blk.get("in") or bt in NO_DRAW or not is_sink(blk):
                     continue
                 in_net = g.resolve_net(str(blk["in"]))
-                amps_val = float(blk.get("bus_current_a", blk.get("current_a")) or 0.0)
+                amps_val = float((blk.get("current_a") if blk.get("bus_current_a") is None else blk["bus_current_a"]) or 0.0)
+                if bt == "led":
+                    amps_val = led_amps(g, blk, _block_v_range(g, in_net)[1]) * float(blk.get("duty", 1.0))
                 if amps_val > 0:
                     sp_lines.append(f"iload{idx} {_spice_node(in_net, nmap)} 0 {amps_val:.9g}")
             if feed_vsrcs:
@@ -571,13 +668,13 @@ def check_c5_dynamics_spice(
                     add("VIOLATION", "board", "spice-power-divergence",
                         f"whole-board P_in mismatch: C3={p_c3:.3f} W vs ngspice={p_spice:.3f} W ({100 * rel:.1f}%)")
                 else:
-                    add("INFO", "board", "spice-power-verified",
-                        f"ngspice independently verified whole-board P_in: C3={p_c3:.3f} W vs ngspice={p_spice:.3f} W ({100 * rel:.2f}% diff)")
+                    add("INFO", "board", "spice-power-consistent",
+                        f"ngspice reproduces the C3 operating point: {p_c3:.3f} W vs {p_spice:.3f} W ({100 * rel:.2f}% diff); it uses the same loss estimates, so it proves the current sums, not the losses")
         except Uncheckable as exc:
             add("UNCHECKABLE", "board", "spice-power-error", str(exc))
 
     # 2c) Cross-check LC filter peak impedance in libngspice AC sweep
-    for fname, ind, r_l, c_eff, r_d, c_d, analytic_pk in spice_filter_checks:
+    for fname, ind, r_l, c_eff, esr_eq, r_d, c_d, analytic_pk in spice_filter_checks:
         f0 = 1.0 / (2.0 * math.pi * math.sqrt(ind * c_eff))
         f_lo = max(1.0, f0 / 30.0)
         f_hi = f0 * 30.0
@@ -585,7 +682,8 @@ def check_c5_dynamics_spice(
             "i1 0 o ac 1",
             f"l1 o a {ind:.9g}",
             f"r1 a 0 {max(r_l, 1e-6):.9g}",
-            f"c1 o 0 {c_eff:.9g}",
+            f"resr o e {max(esr_eq, 1e-6):.9g}",
+            f"c1 e 0 {c_eff:.9g}",
         ]
         if r_d is not None and c_d is not None:
             ac_lines += [f"r2 o b {r_d:.9g}", f"c2 b 0 {c_d:.9g}"]
@@ -611,6 +709,9 @@ def check_c5_dynamics_spice(
             rel_i = abs(sp_rip - an_rip) / max(sp_rip, 1e-6)
             rel_pk = abs(sp_pk - an_pk) / max(sp_pk, 1e-6)
             spice_checks_done += 1
+            v_calc = ripple_pp(1e3 * an_rip / (8.0 * f_nom * c_eff), 1e3 * an_rip * esr_eq)
+            if abs(sp_vrip - v_calc) > 0.15 * v_calc + 0.5:
+                add("VIOLATION", bname, "spice-buck-divergence", f"output ripple: ngspice {sp_vrip:.1f} mV, calculated {v_calc:.1f} mV")
             if rel_i > 0.08 or rel_pk > 0.05:
                 add("VIOLATION", bname, "spice-buck-divergence",
                     f"switched buck ngspice mismatch: dI analytic={an_rip:.3f} A vs ngspice={sp_rip:.3f} A, peak {an_pk:.3f} vs {sp_pk:.3f} A")
@@ -620,18 +721,20 @@ def check_c5_dynamics_spice(
         except Uncheckable as exc:
             add("UNCHECKABLE", bname, "spice-buck-error", str(exc))
 
+    if not dyn_count and not crys_count and not spice_checks_done:
+        note_if_nothing_checked(g, add, "c5", "no converter, filter, crystal, or solvable network")
     return _summarize("c5_dynamics_spice", "C5 Dynamics, Resonance & SPICE Cross-Check", findings,
-                      f"{dyn_count} dynamic blocks, {crys_count} crystal(s), {spice_checks_done} independent ngspice run(s)")
+                      f"{dyn_count} dynamic blocks, {crys_count} crystal(s), {spice_checks_done} ngspice run(s)")
 
 
 # ---------------------------------------------------------------------------
 # C6: Coupled Electro-Thermal Fixed-Point Solver & Thermal Runaway Detection
 # ---------------------------------------------------------------------------
 
-def check_c6_electro_thermal(g: BoardGraph, target_block: str | None = None, include_copper: bool = False) -> CheckSummary:
+def check_c6_electro_thermal(g: BoardGraph, include_copper: bool = False) -> CheckSummary:
     """Solve coupled P_loss(T_J) <-> T_J = T_ambient + dT_enclosure + R_thJA * P_loss iteratively.
 
-    R_DS(on)(T_J) = R_DS(25C) * (1 + alpha * (T_J - 25)) (or referenced to 125C if rds_is_hot=True).
+    R_DS(on)(T_J) = R_DS(T_ref) * (1 + alpha * (T_J - 25)) / (1 + alpha * (T_ref - 25)); T_ref is 25 C, or 125 C for a hot value.
     Detects positive-feedback thermal runaway when T_J diverges or exceeds 300 C.
     """
     from board_graph import Finding, _summarize
@@ -639,49 +742,57 @@ def check_c6_electro_thermal(g: BoardGraph, target_block: str | None = None, inc
     findings: list[Finding] = []
     add = lambda lv, sc, rule, txt: findings.append(Finding("c6_electro_thermal", lv, sc, rule, txt))
 
-    if target_block is not None:
-        add("INFO", target_block, "thermal-scope", "coupled whole-board thermal loop runs in full-board mode; standalone block skipped")
-        return _summarize("c6_electro_thermal", "C6 Coupled Electro-Thermal Network", findings, "standalone skipped")
-
     ta_max = g.ambient_c[1] if g.ambient_c else 25.0
     enc_rth = float(g.spec.get("enclosure_c_per_w") or 0.0)
 
-    def _eff_rth(lim: dict[str, Any]) -> float | None:
+    def _eff_rth(lim: dict[str, Any], in_group: bool = False) -> float | None:
         """Return effective junction-to-ambient thermal resistance from rth_ja OR (rth_jc + rth_cs + rth_sa)."""
         if lim.get("rth_jc") is not None and lim.get("rth_sa") is not None:
             return float(lim["rth_jc"]) + float(lim.get("rth_cs") or 0.0) + float(lim["rth_sa"])
         if lim.get("rth_ja") is not None:
             return float(lim["rth_ja"])
+        if in_group and lim.get("rth_jc") is not None:
+            return float(lim["rth_jc"]) + float(lim.get("rth_cs") or 0.0)
         return None
 
     # Identify all thermal-tracked semiconductor refs, dual-die packages, and shared-heatsink/copper thermal groups
-    thermal_refs: dict[str, tuple[str, dict[str, Any], float, float]] = {}  # ref -> (block_name, limits, die_mult, rth_eff)
+    thermal_refs: dict[str, tuple[str, dict[str, Any], float]] = {}  # ref -> (block_name, limits, rth_eff)
     block_group_rth: dict[str, float] = {}
     for b in g.blocks:
         bt, name = b["type"], b["name"]
-        if b.get("thermal_group_rth_c_per_w") is not None:
+        grouped = b.get("thermal_group_rth_c_per_w") is not None
+        if grouped:
             block_group_rth[name] = float(b["thermal_group_rth_c_per_w"])
         if bt in ("buck", "boost", "linear") and b.get("ic") in g.nodes:
             lim = g.nodes[b["ic"]].limits
-            if (rth := _eff_rth(lim)) and lim.get("tj_max"):
-                thermal_refs[b["ic"]] = (name, lim, 1.0, rth)
+            if (rth := _eff_rth(lim, grouped)) and lim.get("tj_max"):
+                thermal_refs[b["ic"]] = (name, lim, rth)
         elif bt in ("series", "switch") and b.get("part") in g.nodes:
             lim = g.nodes[b["part"]].limits
-            if (rth := _eff_rth(lim)) and lim.get("tj_max"):
-                thermal_refs[b["part"]] = (name, lim, 1.0, rth)
+            if (rth := _eff_rth(lim, grouped)) and lim.get("tj_max"):
+                thermal_refs[b["part"]] = (name, lim, rth)
         elif bt == "half_bridge":
             hi_r, lo_r = b.get("high"), b.get("low")
-            mult = 2.0 if hi_r and hi_r == lo_r else 1.0
             for r in dict.fromkeys(x for x in (hi_r, lo_r) if x and x in g.nodes):
                 lim = g.nodes[r].limits
-                if (rth := _eff_rth(lim)) and lim.get("tj_max"):
-                    thermal_refs[r] = (name, lim, mult, rth)
+                if (rth := _eff_rth(lim, grouped)) and lim.get("tj_max"):
+                    thermal_refs[r] = (name, lim, rth)
         elif bt == "three_phase_bridge":
             for r in dict.fromkeys((b.get("high_fets") or []) + (b.get("low_fets") or [])):
                 if r in g.nodes:
                     lim = g.nodes[r].limits
-                    if (rth := _eff_rth(lim)) and lim.get("tj_max"):
-                        thermal_refs[r] = (name, lim, 1.0, rth)
+                    if (rth := _eff_rth(lim, grouped)) and lim.get("tj_max"):
+                        thermal_refs[r] = (name, lim, rth)
+
+    for b in g.blocks:
+        refs = [b.get(k) for k in ("ic", "high", "low")] + list(b.get("high_fets") or []) + list(b.get("low_fets") or [])
+        if b["type"] in ("buck", "boost", "linear", "switch", "half_bridge", "three_phase_bridge"):
+            for r in dict.fromkeys(x for x in refs + [b.get("part")] if x and x not in thermal_refs):
+                add("MISSING", b["name"], "thermal-data", f"{r}: tj_max and rth_ja (or rth_jc + rth_sa) are needed; its temperature is not judged")
+        elif b["type"] == "series" and b.get("part") in g.nodes and b["part"] not in thermal_refs:
+            lim = g.nodes[b["part"]].limits
+            if not lim.get("p_max_w") and not g.nodes[b["part"]].is_a("F"):
+                add("MISSING" if lim.get("vf_v") or lim.get("r_mohm") else "REVIEW", b["name"], "thermal-data", f"{b['part']}: no p_max_w and no tj_max + rth_ja; its heat is not judged")
 
     if not thermal_refs:
         add("UNCHECKABLE", "board", "no-thermal-nodes", "no components with rth_ja and tj_max found for electro-thermal loop")
@@ -690,19 +801,21 @@ def check_c6_electro_thermal(g: BoardGraph, target_block: str | None = None, inc
     # Coupled electro-thermal iteration for worst corner across (0, 1)
     tj_by_ref: dict[str, float] = {r: ta_max for r in thermal_refs}
     worst_tj: dict[str, tuple[float, float, float]] = {}  # ref -> (tj, watts, t_air)
-    runaway_refs: set[str] = set()
 
+    burnt: set[str] = set()
     for corner in (0, 1):
+        runaway_refs: set[str] = set()
         tj = {r: ta_max for r in thermal_refs}
         converged = False
         last_sol: dict[str, Any] | None = None
         t_air = ta_max
         for _ in range(35):
             rds_scale: dict[str, float] = {}
-            for r, (_, lim, _, _) in thermal_refs.items():
-                alpha = float(lim.get("rds_alpha") or 0.006)
-                t_ref = float(lim.get("rds_ref_c") or (125.0 if lim.get("rds_is_hot") else 25.0))
-                rds_scale[r] = max(0.5, 1.0 + alpha * (tj[r] - t_ref))
+            for r, (_, lim, _) in thermal_refs.items():
+                alpha = 0.006 if lim.get("rds_alpha") is None else float(lim["rds_alpha"])
+                # rds_hot_mohm is a hot value by name: scaling it again from 25 C would count the heating twice
+                t_ref = float(lim["rds_ref_c"]) if lim.get("rds_ref_c") is not None else (125.0 if lim.get("rds_is_hot", lim.get("rds_hot_mohm") is not None) else 25.0)
+                rds_scale[r] = max(0.3, 1.0 + alpha * (tj[r] - 25.0)) / (1.0 + alpha * (t_ref - 25.0))  # alpha is defined at 25 C
             try:
                 sol = solve_power_network(g, rds_scale_by_ref=rds_scale, include_copper_parasitics=include_copper)
             except Uncheckable as exc:
@@ -712,13 +825,13 @@ def check_c6_electro_thermal(g: BoardGraph, target_block: str | None = None, inc
             last_sol = c
             t_air = ta_max + c["p_loss"] * enc_rth
             group_watts: dict[str, float] = defaultdict(float)
-            for r, (bname, _, mult, _) in thermal_refs.items():
+            for r, (bname, _, _) in thermal_refs.items():
                 if bname in block_group_rth:
-                    group_watts[bname] += c["ic_loss_by_ref"].get(r, 0.0) * mult
+                    group_watts[bname] += c["ic_loss_by_ref"].get(r, 0.0)
             new_tj: dict[str, float] = {}
             max_step = 0.0
-            for r, (bname, lim, mult, rth_eff) in thermal_refs.items():
-                watts = c["ic_loss_by_ref"].get(r, 0.0) * mult
+            for r, (bname, lim, rth_eff) in thermal_refs.items():
+                watts = c["ic_loss_by_ref"].get(r, 0.0)
                 if bname in block_group_rth:
                     rth_local = float(lim["rth_jc"]) + float(lim.get("rth_cs") or 0.0) if lim.get("rth_jc") is not None else rth_eff * 0.25
                     t_island = t_air + group_watts[bname] * block_group_rth[bname]
@@ -739,25 +852,29 @@ def check_c6_electro_thermal(g: BoardGraph, target_block: str | None = None, inc
         if runaway_refs or not converged:
             culprits = sorted(runaway_refs) if runaway_refs else sorted(tj, key=lambda r: -tj[r])[:3]
             for r in culprits:
-                bname, lim, _, _ = thermal_refs[r]
+                if r in burnt:
+                    continue
+                burnt.add(r)
+                bname, lim, _ = thermal_refs[r]
                 add("VIOLATION", bname, "thermal-runaway",
                     f"{r}: electro-thermal loop diverged (T_J -> {tj[r]:.0f} C, positive R_DS(on) feedback runaway; limit {lim['tj_max']:g} C)")
         elif last_sol is not None:
-            for r, (bname, lim, mult, _) in thermal_refs.items():
-                watts = last_sol["ic_loss_by_ref"].get(r, 0.0) * mult
+            for r, (bname, lim, _) in thermal_refs.items():
+                watts = last_sol["ic_loss_by_ref"].get(r, 0.0)
                 prev = worst_tj.get(r)
                 if prev is None or tj[r] > prev[0]:
                     worst_tj[r] = (tj[r], watts, t_air)
 
+    g.junctions = worst_tj
     if enc_rth > 0 and worst_tj:
         max_air = max(v[2] for v in worst_tj.values())
         add("INFO", "board", "enclosure-temp", f"enclosure internal air rises from {ta_max:g} C to {max_air:.1f} C ({enc_rth:g} C/W)")
 
-    g.assumed["R_thJA is a datasheet test-board figure; real PCB copper area changes junction temperature"] = None
+    g.assume("rth-ja-test-board", "R_thJA is a datasheet test-board figure; real PCB copper area changes junction temperature")
     for r, (tj_val, watts, t_air) in sorted(worst_tj.items()):
-        if r in runaway_refs:
+        if r in burnt:
             continue
-        bname, lim, _, rth_eff = thermal_refs[r]
+        bname, lim, rth_eff = thermal_refs[r]
         tj_max = float(lim["tj_max"])
         if tj_val > tj_max:
             add("VIOLATION", bname, "over-temperature",

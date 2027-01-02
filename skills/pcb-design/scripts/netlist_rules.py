@@ -230,8 +230,13 @@ def check_power_parts(d: Netlist, rails: dict):
         for pin, (net, fn, typ) in d.pins[ref].items():
             peers = [n for n in d.net[net] if n[0] != ref and not n[0].startswith("TP")]
             if re.fullmatch(r"V?B(?:OO)?ST\d?|BOOT\d?|CB(?:OOT)?|BS", fn) and re.search(r"SW|LX|PH", " ".join(f for _, f, _ in d.pins[ref].values())):
-                if not any(d.is_a(r, "C") for r, *_ in peers):
+                switch = {n for n, f, _ in d.pins[ref].values() if re.fullmatch(r"(?:SW|LX|PH|PHASE|VSW)\d?", f)}
+                near = [net] + [x for r, *_ in peers if d.is_a(r, "R") and (v := ohms(d.value[r])) is not None and v <= 100 for x in d.others(r, net)]  # a small resistor for EMI is common
+                caps = [(r, x) for n in near for r, *_ in d.net[n] if d.is_a(r, "C") for x in d.others(r, n)]
+                if not caps:
                     yield "VIOLATION", "bootstrap", ref, f"pin {pin} ({fn}) has no bootstrap capacitor"
+                elif switch and not any(x in switch for _, x in caps):
+                    yield "VIOLATION", "bootstrap", ref, f"pin {pin} ({fn}): {caps[0][0]} goes to {short(caps[0][1])} instead of the switch node, so the high-side switch cannot turn on"
             if re.fullmatch(r"~?\{?(?:EN|ENABLE|CHIP_PU|N?RST|N?RESET|RESETN|SHDN)\}?N?", fn, re.I) and "output" not in typ and not is_ground(net) and not d.is_supply(net):
                 holds = [r for r, _, f, t in peers if r[0] in "RUQJSKD" or "output" in t]
                 if not holds:
