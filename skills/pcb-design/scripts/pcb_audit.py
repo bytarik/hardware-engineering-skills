@@ -29,6 +29,7 @@ SKIP_BBOX_RE = re.compile(r"^(H\d+|FID\d*|MH\d*|TP\d*)$", re.IGNORECASE)
 SENSE_PIN_RE = re.compile(r"V?O?_?(SNS|SENSE)\w*|V?FB\d?|VOUT_?S\w*", re.I)
 SUPPLY_NAME_RE = re.compile(r"V\+|\+VS|[ADP]?VDD\w*|[ADP]?VCC\w*|P?VIN\d?|VBAT\w?|VMOT|VM|VS\+?|VBUS|VSUP\w*", re.I)
 READY_BOARD_RE = re.compile(r"WeAct|Mini ?Core|Blue ?Pill|Black ?Pill|NUCLEO|Feather|Teensy|dev(elopment)?[ -]?(board|kit)|breakout|RaspberryPi_Pico|Raspberry Pi Pico|Arduino[_ ](Nano|Uno|Mega|Micro)", re.I)  # plugged or soldered on as a whole
+SWITCH_PIN_RE = re.compile(SWITCH_NODE.pattern, re.I)
 SWITCH_END_RE = re.compile(r"D(RAIN)?[_\d]*|S(OURCE)?[_\d]*|L[12][AB]?", re.I)
 PUMP_PIN_RE = re.compile(r"V?CP\d?|CP[HLNP]\d?|CP\d?[+-]|V?B(OO)?ST\d?|BOOST\d?|V?BST_(BK|[A-D1-4])|C?BOOT\d?", re.I)  # their capacitor goes to the supply or the switch node, not to ground
 
@@ -1532,7 +1533,7 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
         grounds = {p.pinfunction.upper(): p.net for p in fp.pads if p.net and re.fullmatch(r"[ADP]?GND\w*|VSS\w?|V?IN-|RTN", p.pinfunction, re.I)}
         floating = {p.net for p in fp.pads if p.net and re.fullmatch(r"COM[AB12]?", p.pinfunction, re.I) and not LIVE_NAME.match(_short(p.net, board)) and (kind(p).startswith("power") or any(re.fullmatch(r"VEE[AB12]?", q.pinfunction, re.I) for q in fp.pads))}
         own = set(grounds.values()) | floating  # an isolated side has a ground of another name
-        other = lambda p: any(rx.fullmatch(p.pinfunction) for rx in (PUMP_PIN_RE, SWITCH_NODE, SENSE_PIN_RE)) or bool(SWITCH_END_RE.fullmatch(p.pinfunction or _short(p.net, board)))
+        other = lambda p: any(rx.fullmatch(p.pinfunction) for rx in (PUMP_PIN_RE, SWITCH_PIN_RE, SENSE_PIN_RE)) or bool(SWITCH_END_RE.fullmatch(p.pinfunction or _short(p.net, board)))
         by_name = not any(kind(p).startswith("power_in") and p.net and p.net not in own and not _is_ground(p.net, board) and not other(p) for p in fp.pads)  # many makers deliver symbols whose pins are all "passive"
         for p in fp.pads:
             if (SUPPLY_NAME_RE.fullmatch(p.pinfunction) if by_name else kind(p).startswith("power_in")) and p.net and not _is_ground(p.net, board) and p.net not in own and not other(p) and not (half_bridge and p.pinfunction.upper() in ("VS", "VS1", "VS2", "VSA", "VSB")):
@@ -1569,7 +1570,7 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
             if far:
                 gap, pin, ref = max(far)
                 clamp = bool(re.search(r"\bTVS\b|\bESD\b|USBLC|SRV05|TPD\dE|PRTR", f"{fp.value} {about.get(fp.ref, '')}", re.I))
-                fast = len(own) > 1 or any(re.fullmatch(r"(BST|BOOT|VB|HB|HO|LO|HG|LG|GATE|OUT[HL]|DR[VN])_?\w?\d?", p.pinfunction, re.I) or SWITCH_NODE.fullmatch(p.pinfunction) for p in fp.pads) or re.search(r"buck|boost|step-?(down|up)|switching|gate.?driver|isolat", about.get(fp.ref, ""), re.I)
+                fast = len(own) > 1 or any(re.fullmatch(r"(BST|BOOT|VB|HB|HO|LO|HG|LG|GATE|OUT[HL]|DR[VN])_?\w?\d?", p.pinfunction, re.I) or SWITCH_PIN_RE.fullmatch(p.pinfunction) for p in fp.pads) or re.search(r"buck|boost|step-?(down|up)|switching|gate.?driver|isolat", about.get(fp.ref, ""), re.I)
                 slow = clamp or gap <= (1.2 if fast else 1.5 if len({p.num for p in fp.pads if p.num}) >= 16 else 2) * args.max_mm  # an amplifier lives with more distance than a controller, a converter or an isolator with next to none
                 bad += not slow
                 print(f"{'REVIEW' if slow else 'VIOLATION'} {fp.ref} {_short(net, board)}: {len(far)} of {len(pads)} supply pin(s) too far, worst pin {pin}: nearest is {ref} at {gap:.1f} mm (> {args.max_mm:g} mm)")
@@ -1725,8 +1726,8 @@ def symbol_pins(top: Path) -> tuple[dict[str, dict[str, tuple[str, str]]], dict[
                 placed.append(node)
         for node in placed:
             pins, words = library.get(str((_child(node, "lib_name") or _child(node, "lib_id") or ["", ""])[1]), ({}, ""))
-            refs = {str((_child(p, "reference") or ["", ""])[1]) for prj in _children(_child(node, "instances") or [""], "project") for p in _children(prj, "path")} - {""}
-            refs = refs or {str(p[2]) for p in _children(node, "property") if len(p) > 2 and str(p[1]) == "Reference"}  # only a template when the sheet is used several times
+            refs = {str((_child(p, "reference") or ["", ""])[1]) for prj in _children(_child(node, "instances") or [""], "project") for p in _children(prj, "path")}
+            refs = {r for r in refs if r and not r.endswith("?")} or {str(p[2]) for p in _children(node, "property") if len(p) > 2 and str(p[1]) == "Reference"}  # only a template when the sheet is used several times
             for key in {str((_child(node, "uuid") or ["", ""])[1]), *refs} if pins else ():
                 if key and not key.endswith("?"):
                     found[key], about[key] = pins, words

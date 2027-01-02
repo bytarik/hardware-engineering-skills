@@ -1053,6 +1053,8 @@ def _buck_loss_w(
     if p.get("rds_ls_mohm") is None and not free:
         raise Uncheckable(f"{ic}: missing rds_ls_mohm")
     vf = float(p.get("diode_vf_v") or g.nodes[free].limits.get("vf_v") or 0.5) if free else 0.0
+    if free and not p.get("diode_vf_v") and not g.nodes[free].limits.get("vf_v"):
+        g.assume(f"{free}:diode-0.5v", f"{free}: drops 0.5 V (vf_v)")
     diode_w = vf * i_out * (1.0 - duty)
     cond = i_out * i_out * (duty * float(p["rds_hs_mohm"]) + (1.0 - duty) * float(p.get("rds_ls_mohm") or 0.0)) / 1e3 * hot
     sw = 0.5 * vin * i_out * t_sw * 1e-9 * f_hz + 0.8 * i_out * 60e-9 * f_hz + c_sw * 1e-12 * vin * vin * f_hz
@@ -1582,13 +1584,23 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 _limit_check(add, name, "ilim-min", f"{coil_ref} peak vs {ic} I_lim,min", pk_total, float(p["ilim_min"]), "A")
                 _limit_check(add, name, "inductor-sat", f"{coil_ref} peak vs I_sat", pk_total, float(q["isat_a"]), "A")
                 _limit_check(add, name, "inductor-rms", f"{coil_ref} RMS", math.sqrt(i_c * i_c + ripple * ripple / 12.0), float(q["irms_a"]), "A")
-                if p.get("rds_ls_mohm") is None and (free := g.freewheel(b)):
+                free = g.freewheel(b)
+                if free and (g.is_gnd_net(g.nodes[free].pin_net(r"K\d?|C") or "") or g.nodes[free].pin_net(r"A\d?") == coil_hit[1]):
+                    add("VIOLATION", name, "freewheel-reversed", f"{free} has its cathode on ground: it shorts the switch node each time the switch closes")
+                if p.get("rds_ls_mohm") is None and free:
                     fl = g.nodes[free].limits
                     if fl.get("i_max_a") is None or fl.get("v_abs_max") is None:
                         add("MISSING", name, "missing-limits", f"{free} ({g.nodes[free].value}) carries the coil current while the switch is off: give i_max_a and v_abs_max (reverse voltage)")
                     else:
                         _limit_check(add, name, "freewheel-current", f"{free} average current", i_c * (1.0 - min(1.0, vmin / hi)), float(fl["i_max_a"]), "A")
                         _limit_check(add, name, "freewheel-voltage", f"{free} reverse voltage", hi, float(fl["v_abs_max"]), "V", tight=0.8)
+                        hot_w = i_c * (1.0 - min(1.0, vmin / hi)) * float(fl.get("vf_v") or p.get("diode_vf_v") or 0.5)
+                        if fl.get("p_max_w"):
+                            _limit_check(add, name, "freewheel-heat", f"{free} loss", hot_w, float(fl["p_max_w"]), "W")
+                        elif fl.get("rth_ja") and fl.get("tj_max"):
+                            _limit_check(add, name, "freewheel-heat", f"{free} junction", ta_max + hot_w * float(fl["rth_ja"]), float(fl["tj_max"]), "C", tight=0.9)
+                        elif hot_w > 0.25:
+                            add("REVIEW", name, "freewheel-heat", f"{free} turns {hot_w:.2f} W into heat and nobody gave p_max_w, or rth_ja and tj_max")
                 if p.get("ton_min_ns") and vmin / hi / fmax * 1e9 < float(p["ton_min_ns"]):
                     note = f"t_on {vmin / hi / fmax * 1e9:.0f} ns at {hi:g} V < t_on,min {p['ton_min_ns']:g} ns"
                     if p.get("f_foldback"):  # the datasheet says the chip slows down by itself and keeps regulating
@@ -1820,6 +1832,20 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
     shunts: list[str] = []
     bare_res: list[str] = []
     in_series = {r for b in g.blocks if b.get("type") == "series" for r in g.twins(b)}
+    is_gate = lambda t: g.nodes[t.ref].is_a("Q") and bool(re.fullmatch(r"G\d?|GATE\d?", t.fn, re.I))
+
+    def only_gate(net: str, ref: str, rv: float) -> bool:
+        """Behind this resistor lie gates, capacitors, clamps, a turn-off path, and pull resistors so large that no steady current matters."""
+        def harmless(t: Any) -> bool:
+            cn = g.nodes[t.ref]
+            if t.ref == ref or cn.is_a("(C|D|TP)") or is_gate(t):
+                return True
+            if not cn.is_a("R"):
+                return False
+            behind = [q for x in cn.other_nets(net) for q in g.nets[x].terminals if q.ref != t.ref]
+            return (ohms(cn.value) or 0.0) >= 20 * rv or bool(behind) and all(g.nodes[q.ref].is_a("D") for q in behind)
+        return any(is_gate(t) for t in g.nets[net].terminals) and all(harmless(t) for t in g.nets[net].terminals)
+
     for ref, cn in sorted(g.nodes.items()):
         if allowed_refs is not None and ref not in allowed_refs:
             continue
@@ -1832,8 +1858,7 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
             ends = cn.ends
             if not rv:
                 continue
-            if any(any(g.nodes[t.ref].is_a("Q") and re.fullmatch(r"G\d?|GATE", t.fn, re.I) for t in g.nets[e].terminals) and all(
-                    t.ref == ref or g.nodes[t.ref].is_a("(C|D|TP)") or g.nodes[t.ref].is_a("Q") and re.fullmatch(r"G\d?|GATE", t.fn, re.I) for t in g.nets[e].terminals) for e in ends):
+            if any(only_gate(e, ref, rv) for e in ends):
                 res_checked += 1
                 continue  # in series with a gate: only charging pulses flow, two voltage ranges say nothing about them
             if cn.limits.get("i_rms_a") is not None and (size_m or cn.limits.get("p_max_w")):
@@ -1864,6 +1889,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 dv = sol["standalone_mna"][1][ref][0]
             else:
                 dv = max(abs(v_hi_map[ends[0]] - v_lo_map[ends[1]]), abs(v_hi_map[ends[1]] - v_lo_map[ends[0]]))
+                if not any(g.is_gnd_net(x) for x in ends) and (ridden := g.ride_dv(*ends)) is not None:
+                    dv = ridden  # gate and source of an upper transistor move together
             size = size_m[1] if size_m else "no chip size"
             p_max, v_max = CHIP_RESISTOR[size] if size_m else (0.0, math.inf)
             if "@" in ref:  # one element of a pack: a 4 x 0603 pack is rated 62.5 mW each, its neighbours heat it

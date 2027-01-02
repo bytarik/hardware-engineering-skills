@@ -1517,7 +1517,7 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
             "nodes": {"U1": {"source": "x", "limits": {**buck_ic, **ic}}, "L1": {"source": "x", "limits": {"isat_a": 2.5, "irms_a": 1.8, "dcr_mohm": 170}}, "D3": {"source": "x", "limits": free}},
             "blocks": [{"name": "buck", "type": "buck", "stage": "schematic", "ic": "U1", "in": "VIN", "out": "+5V"}, {"name": "load", "type": "load", "stage": "schematic", "in": "+5V", "parts": ["R1"], "current_a": 0.5, "source": "x"}]})
         good, weak, blank = say("dbuck1", {"vf_v": 0.6, "i_max_a": 1.0, "v_abs_max": 60}), say("dbuck2", {"vf_v": 0.6, "i_max_a": 0.2, "v_abs_max": 20}), say("dbuck3", {})
-        return "rds_ls_mohm" not in good + blank and "VIOLATION" not in good and "VIOLATION   [freewheel-current]" in weak and "VIOLATION   [freewheel-voltage]" in weak and "missing D3.vf_v" in blank
+        return "rds_ls_mohm" not in good + blank and "VIOLATION" not in good and "VIOLATION   [freewheel-current]" in weak and "VIOLATION   [freewheel-voltage]" in weak and "D3.vf_v" in blank and "D3.i_max_a" in blank and "VIOLATION   [freewheel-heat]" in say("dbuck4", {"vf_v": 0.6, "i_max_a": 1.0, "v_abs_max": 60, "rth_ja": 600, "tj_max": 125})
 
     def small_things() -> bool:
         parts = {"U1": "MCU", "D4": "LED", "R23": "1k", "Q1": "N-Channel 2N7002", "R16": "10", "C1": "10u", "J1": "IN", "R5": "100k"}
@@ -1527,6 +1527,47 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
             "blocks": [{"name": "led", "type": "led", "stage": "schematic", "in": "LED_OUT", "r": "R23", "parts": ["D4", "R23"]}, {"name": "mcu", "type": "load", "stage": "schematic", "in": "+3V3", "parts": ["U1"], "current_a": 0.05, "source": "x"}]}, {"C1": "10u,50V X7R"})
         good, hot = say("led1"), say("led2", R23="10")
         return not any(w in good for w in ("orphan-rail", "collapsed", "resistor-stress", "cap-unrated", "VIOLATION   [led")) and "VIOLATION   [led" in hot
+
+    def unreadable() -> bool:
+        parts = {**{f"R{k}": "to be chosen" for k in range(1, 9)}, "J1": "USB", "U1": "MCU", "U2": "EEPROM", "Q1": "AO3401A", "Q2": "AO3401A", "U3": "BUCK", "C1": "100n"}
+        nets = {"A": "J1.1/D+/bidirectional R1.1", "B": "R1.2 U1.1/D-/bidirectional", "G1": "Q1.1/G R2.1", "G2": "Q2.1/G R3.1", "DRV": "R2.2 R3.2 U1.2/PA0/bidirectional", "VIN": "Q1.2/S R4.1", "MID": "Q1.3/D Q2.2/S", "LOAD": "Q2.3/D",
+                "SDA": "U1.3/SDA/bidirectional U2.5/SDA/bidirectional R5.1", "+3V3": "R5.2 U1.4/VDD/power_in U2.8/VCC/power_in", "EN": "U3.1/EN/input R6.1 U1.5/PA1/bidirectional", "BST": "U3.2/BST/input R7.1", "BC": "R7.2 C1.1", "SW": "C1.2 U3.3/SW/output", "CC1": "J1.A5/CC1 R8.1", "GND": "R6.2 R8.2 R4.2 U1.6/VSS/power_in U2.4/VSS/power_in U3.4/GND/power_in"}
+        code, said, err = run("netlist_rules.py", xml("unread", parts, nets))
+        return "NETLIST RULES" in said and "Traceback" not in said + err and "pair-one-way" not in said and "usb-crossed" not in said
+
+    def packs_and_marks() -> bool:
+        import xml.etree.ElementTree as ET
+        from netlist_rules import array_parts, read_xml
+        marked = Path(xml("marks", {"R1": "DNP", "R2": "10k"}, {"A": "R1.1 R2.1"}))
+        text = marked.read_text(encoding="utf-8")
+        once = [len(c.findall("property")) for c in read_xml(str(marked)).iter("comp")]
+        marked.write_text(text.replace("<value>DNP</value>", '<value>DNP</value><property name="DNP"/>'), encoding="utf-8")
+        again = [len(c.findall("property")) for c in read_xml(str(marked)).iter("comp")]
+        pack = lambda *names: array_parts({str(k): n for k, n in enumerate(names)})
+        return once == again == [1, 0] and len(pack("R1.1", "R1.2", "R2.1", "R2.2")) == 4 and not pack("R1.1", "R1.2", "R2.1", "COM") and not pack("R1.1", "R2.1", "R3.1", "R4.1")
+
+    def phases_of(name: str, per_phase: int, phases: int) -> list[str]:
+        nets, parts, k = {"VBAT": "J1.1", "GND": "J1.2"}, {"J1": "IN"}, 0
+        for ph in range(phases):
+            nets[f"PH{ph}"], nets[f"GH{ph}"], nets[f"GL{ph}"] = f"J1.{ph + 3}", "", ""
+            for _ in range(per_phase):
+                h, low, k = f"Q{k + 1}", f"Q{k + 2}", k + 2
+                parts |= {h: "CSD18540Q5B", low: "CSD18540Q5B"}
+                nets["VBAT"] += f" {h}.3/D"
+                nets["GND"] += f" {low}.2/S"
+                nets[f"PH{ph}"] += f" {h}.2/S {low}.3/D"
+                nets[f"GH{ph}"] += f" {h}.1/G"
+                nets[f"GL{ph}"] += f" {low}.1/G"
+        go("board_graph.py", "draft", xml(name, parts, nets), "--out", str(d / f"{name}.json"))
+        return sorted(b["type"] for b in json.loads((d / f"{name}.json").read_text(encoding="utf-8"))["blocks"] if "bridge" in b["type"])
+
+    def gate_network() -> bool:
+        """10 ohm in front of a gate with a pull-down and a turn-off diode: no steady heat, but a 10 ohm 'pull-down' has it."""
+        parts = {"U1": "DRV", "Q1": "N-Channel 2N7002", "R1": "10", "R2": "10k", "R3": "4.7", "D1": "1N4148", "J1": "IN"}
+        nets = {"+12V": "J1.1 U1.1/VDD/power_in", "GND": "J1.2 U1.2/VSS/power_in Q1.2/S R2.2", "HO": "U1.3/OUT/output R1.1 D1.1/K", "T": "D1.2/A R3.1", "G": "R1.2 R3.2 R2.1 Q1.1/G", "LOAD": "Q1.3/D J1.3"}
+        say = lambda name, **r: graph_of(name, {**parts, **r}, nets, {"supplies": {"+12V": {"connector": "J1", "v_range": [11, 13]}}, "nets": {"+12V": {"v_range": [11, 13]}, "HO": {"v_range": [0, 12]}, "G": {"v_range": [0, 12]}},
+            "blocks": [{"name": "drv", "type": "load", "stage": "schematic", "in": "+12V", "parts": ["U1"], "current_a": 0.05, "source": "x"}]}).replace("resistor-unrated", "resistor-stress")
+        return "R1 " not in "".join(x for x in say("gn1").splitlines() if "resistor-stress" in x) and "resistor-stress" in say("gn2", R2="10")
 
     def undriven_ok() -> bool:
         net = xml("und", {"U1": "LNK3202", "U2": "PC817", "U3": "STM32F030", "C1": "100n", "U4": "PAM8403", "C2": "1u", "U5": "X", "C3": "1n", "J1": "P"},
@@ -1651,13 +1692,21 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
          and "VIOLATION U1" in go("pcb_audit.py", "decoupling", board("nearsw", fp("U1", "X", 4.3, 10, pad("1", "+3V3", 0, "VIN", "power_in"), pad("2", "S", 0, "SW", "output")), cap))[1]),
         ("netlist from a board without names: a template reference of a repeated sheet and a symbol without identity lend their pins to nobody else", lent_right()),
         ("rules: VDD_CORE and a switch node are no far ground, LOAD-1 is no negative supply, VBAT_SENSE is no supply", [Netlist(xml(f"fg{k}", {"U1": "X", "Q1": "2N7002", "L1": "10u", "C1": "1u", "J1": "B"}, {n: "U1.1/GND/power_in C1.1 " + rest, "+5V": "U1.2/VDD/power_in"})).is_gnd(n) for k, (n, rest) in enumerate((("VDD_CORE", ""), ("NODE", "L1.1"), ("NODE", "Q1.3/D"), ("FAR", "J1.1")))] == [False, False, False, True]
-         and [bool(__import__("netlist_rules").LIVE_NAME.match(n)) for n in ("VCC_ISO", "VBUS_PROT", "+5V", "AMP_-5V", "MAIN_12V", "LOAD-1", "VBAT_SENSE", "VBUS_DET", "VIN_EN", "VSYNC")] == [True] * 5 + [False] * 5),
+         and [bool(__import__("netlist_rules").LIVE_NAME.match(n)) for n in ("VCC_ISO", "VBUS_PROT", "+5V", "AMP_-5V", "MAIN_12V", "VDD_ADC", "LOAD-1", "CH_-1", "VBAT_SENSE", "VBUS_DET", "VIN_EN", "VSYNC", "VBAT_ADC", "VBUS_GND", "12V_GND")] == [True] * 6 + [False] * 9
+         and not any(__import__("netlist_rules").LIVE_NAME.search(n) for n in ("ADC_12V", "SENS_5V", "MON_-12V", "EN_12V", "DET_NEG"))),
         ("rules: V+ and V- on one negative rail is a short, VDD on EARTH too", "[supply-pin] U1" in rules(xml("vmm", {"U1": "TL071", "J1": "X"}, {"-5V": "U1.4/V-/power_in U1.7/V+/power_in J1.1"})) and "[supply-pin] U1" in rules(xml("vea", {"U1": "X", "J1": "P"}, {"EARTH": "U1.1/VDD/power_in J1.1"}))),
         ("layout-diff: a planned move that did not happen fails also on an unchanged board, a planned pin opens its own net only", plan_holes()),
         ("rules: back to back P channels with the resistor at the supply side are a question at most, a resistor without a value proves nothing",
          "VIOLATION [fet-reversed]" not in rules(xml("bb", {"Q1": "AO3401A", "Q2": "AO3401A", "R1": "100k", "U1": "M"}, {"VIN": "Q1.3/D/passive R1.1", "MID": "Q1.2/S/passive Q2.2/S/passive", "VOUT": "Q2.3/D/passive", "G": "Q1.1/G/input Q2.1/G/input R1.2 U1.1/OUT/output"}))),
         ("rules: an ESD array whose pins are all called I/O does not join D+ and D-, a camera plug is no USB", "usb-crossed" not in rules(xml("io4", {"J1": "USB", "U1": "MCU", "U2": "SRV05-4 ESD"}, {"A": "J1.1/D+/bidirectional U2.1/IO/passive U1.1/D+/bidirectional", "B": "J1.2/D-/bidirectional U2.3/IO/passive U1.2/D-/bidirectional", "NC1": "U2.4/IO/passive", "NC2": "U2.6/IO/passive"}))
          and "usb-crossed" not in rules(xml("camx", {"J1": "MIPI CAM", "U1": "STM32G431"}, {"A": "J1.1/D+/bidirectional U1.33/PA11/bidirectional"}))),
+        ("rules: a clamp of three pins across D+ and D- is no way from one to the other", "usb-crossed" not in rules(xml("aac", {"J1": "USB", "U1": "MCU", "D1": "PESD5V0S2BT ESD"}, {"A": "J1.1/D+/bidirectional D1.1/A1/passive U1.1/D+/bidirectional", "B": "J1.2/D-/bidirectional D1.2/A1/passive U1.2/D-/bidirectional", "GND": "D1.3/K/passive"}))),
+        ("rules: an N channel with resistor and clamp at the drain is found too, a pair of P channels drain to drain is a question at most", "REVIEW [fet-reversed]" in rules(xml("nrd", {"Q1": "2N7002", "R1": "10k", "D1": "BZT52C12", "U1": "M"}, {"LOAD": "Q1.3/D/passive R1.1 D1.1", "OUT": "Q1.2/S/passive", "G": "Q1.1/G/input R1.2 D1.2 U1.1/OUT/output"}))
+         and "VIOLATION [fet-reversed]" not in rules(xml("dd", {"Q1": "AO3401A", "Q2": "AO3401A", "R1": "100k", "U1": "M"}, {"VIN": "Q1.2/S/passive", "MID": "Q1.3/D/passive Q2.3/D/passive R1.1", "VOUT": "Q2.2/S/passive", "G": "Q1.1/G/input Q2.1/G/input R1.2 U1.1/OUT/output"}))),
+        ("parts: a module on pin sockets stays a chip, a battery plug numbered U6 does not", (lambda k: k("U1", "TMC2209_Module", "C:PinSocket_2x08_P2.54mm", "", list("abcdefgh")) == "U" and k("U6", "XT30PW", "C:AMASS_XT30PW-M", "", ["", ""]) == "J")(__import__("netlist_rules").part_kind)),
+        ("rules: resistors without a readable value, in every place where a rule looks through one, prove nothing and stop nothing", unreadable()),
+        ("rules: a part marked do not fit by its value is taken out once, and a pack is taken apart only when every resistor has its two ends", packs_and_marks()),
+        ("values: two package names and no value do not hang", plain_value("R_0402_0603") == "R_0402_0603"),
         ("rules: a VOUT of a converter with passive pins is a signal, of a regulator a supply", [Netlist(xml(f"vo{k}", {"U1": "X", "C1": "1u"}, {"OUT": "U1.1/VOUT/passive C1.1", "GND": "U1.2/GND/passive C1.2", "+5V": f"U1.3/{f}/passive"})).is_supply("OUT") for k, f in enumerate(("VDD", "VIN"))] == [False, True]),
         ("rules: BAT_GND and 48V_GND are grounds", all(__import__("netlist_rules").is_ground(n) for n in ("BAT_GND", "MOT_GND", "48V_GND", "RS485_GND"))),
         ("rules: names that differ only by the sign in the middle are different lines", "mate-names" in rules(xml("sg1", {"J1": "H", "U1": "X"}, {"GND": "J1.1 U1.1/GND/power_in", "USB_D+_CON": "J1.2", "MAIN_-12V": "J1.3", "I2C-SDA": "J1.4"}), "--mate", xml("sg2", {"J9": "H", "U3": "X"}, {"GND": "J9.1 U3.1/GND/power_in", "USB_D-_CON": "J9.2", "12V": "J9.3", "I2C_SDA": "J9.4"}), "J1:J9") and "2 of 4 pins" in rules(str(d / "sg1.xml"), "--mate", str(d / "sg2.xml"), "J1:J9")),
@@ -1667,8 +1716,8 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         ("values: a package name without a value stays a name; the clamp from EN to the supply holds nothing", plain_value("R_0402") == "R_0402" and "[floating-control]" in rules(xml("clv", {"U1": "MCU", "D1": "BAT54", "J1": "P"}, {"EN": "U1.1/EN/input D1.1/A", "+5V": "D1.2/K J1.1 U1.2/VDD/power_in"}))),
         ("project scan: a parts list in the top folder belongs to the board beside it", (lambda o, a, b: o(Path("/r/bom.csv"), [a, b]) == [a])(__import__("project_scan").owners, Path("/r/controller.kicad_pcb"), Path("/r/sub/display.kicad_pcb"))),
         ("outline: the radius of an arc does not depend on where its middle point lies", all(abs(__import__("pcb_audit")._arc_radius((10 * math.cos(a), 10 * math.sin(a)), (10 * math.cos(b), 10 * math.sin(b)), (10 * math.cos(c), 10 * math.sin(c))) - 10) < 1e-9 for a, b, c in ((0, 0.3, 3), (0, 1.5, 3), (0, 4, 5)))),
-        ("rules: crossed USB is found behind an ESD array and at a controller pin that is named after its port", "usb-crossed" in rules(xml("esdx", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/I/O2", "OUT": "U2.4/I/O2 U1.33/PA11/bidirectional"}))
-         and "usb-crossed" not in rules(xml("esdy", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/I/O2", "OUT": "U2.4/I/O2 U1.34/PA12/bidirectional"}))),
+        ("rules: crossed USB is found behind an ESD array and at a controller pin that is named after its port", "usb-crossed" in rules(xml("esdx", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/IO2", "IN-": "U2.1/IO1", "GND": "U2.2/GND/passive", "VBUS": "U2.5/VBUS/passive", "OUT": "U2.4/IO2 U1.33/PA11/bidirectional"}))
+         and "usb-crossed" not in rules(xml("esdy", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/IO2", "IN-": "U2.1/IO1", "GND": "U2.2/GND/passive", "VBUS": "U2.5/VBUS/passive", "OUT": "U2.4/IO2 U1.34/PA12/bidirectional"}))),
         ("rules: NRST of an STM32 with its capacitor is complete, on another chip it is a question, without anything a violation", "floating-control" not in rules(xml("rs1", {"U1": "STM32F030", "C1": "100n"}, {"R": "U1.1/NRST/input C1.1"}))
          and "REVIEW [floating-control]" in rules(xml("rs2", {"U1": "XYZ", "C1": "100n"}, {"R": "U1.1/RST/input C1.1"})) and "VIOLATION [floating-control]" in rules(xml("rs3", {"U1": "XYZ"}, {"R": "U1.1/RST/input"}))),
         ("rules: a regulator buffered against the negative bus rides on it, its ground on a live rail stays a fault", "supply-pin" not in rules(xml("rd1", {"U1": "LDO", "C1": "1u", "U2": "X"}, {"HV_DCN": "U1.3/GND/power_in C1.2 U2.1/Z/power_in", "VISO": "U1.1/IN/power_in C1.1"}))
@@ -1677,6 +1726,8 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         ("one command: two versions of one board are not plugged into each other", "MATES" not in go("run_checks.py", folder("twins", {n: plug_part("J1", "GND", "+3V3", "SIG_A", "SIG_B", "SIG_C") + cap + res for n in ("full", "lite")}))[1]),
         ("draft: three half-bridges with shunts are one three-phase bridge, the clamp protects the driver too, a battery plug called U6 is an input, and a converter's own pair is no bridge", sketch_bridge()),
         ("draft: one bead is one block, also when it is reached from both sides", sketch_bead()),
+        ("draft: three transistors in parallel on one phase are three half-bridges, two per phase on three phases two three-phase bridges", phases_of("par1", 3, 1) == ["half_bridge"] * 3 and phases_of("par3", 2, 3) == ["three_phase_bridge"] * 2 and phases_of("par2", 1, 2) == ["half_bridge"] * 2),
+        ("graph: the network in front of a gate has no steady heat, a wrong pull-down has", gate_network()),
         ("graph: a buck with a diode instead of a lower transistor is calculated, its diode is judged for current and reverse voltage, and a wrong diode fails", diode_buck()),
         ("graph: an LED on a controller pin is calculated, a resistor in front of a gate has no steady heat, and '10u,50V' in the description is a rating", small_things()),
         ("graph: an input that only an optocoupler without pin types can drive is a question, NRST of an STM32 with its capacitor is none, an unused audio input on a capacitor neither", undriven_ok()),
