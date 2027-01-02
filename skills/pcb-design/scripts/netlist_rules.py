@@ -764,7 +764,10 @@ def check_power_parts(d: Netlist, rails: dict):
                     yield "VIOLATION", "bootstrap", ref, f"pin {pin} ({fn}): {caps[0][0]} goes to {short(caps[0][1])} instead of the switch node, so the high-side switch cannot turn on"
             if re.fullmatch(r"~?\{?(?:EN|ENABLE|CHIP_PU|N?RST|N?RESET|RESETN|SHDN)\}?N?", fn, re.I) and "output" not in typ and not d.is_gnd(net) and not d.is_supply(net):
                 holds = [r for r, _, f, t in peers if d.letter(r) in "RUQJSKDPXC" and not d.is_a(r, "C") and not (d.is_a(r, "D") and all(x == net or d.is_gnd(x) or f2 == "K" and d.is_supply(x) for x, f2, _ in d.pins[r].values())) or "output" in t]  # a clamp to ground holds nothing
-                if not holds and "no_connect" in typ:
+                own = next((f for n, f, _ in d.pins[ref].values() if n == net and re.fullmatch(r"V(?:INA|REG\w?|REF\w?|DRV|L)|INTVCC|LDO\w*|1V8|3V3(?:OUT)?", f, re.I)), None)
+                if not holds and own:  # the datasheet of the TPS63020 draws VINA with a capacitor only, and EN joined to it
+                    yield "REVIEW", "floating-control", ref, f"pin {pin} ({fn}) is held by nothing but {own} of the same chip: right only if the chip feeds that pin itself, see its datasheet"
+                elif not holds and "no_connect" in typ:
                     yield "REVIEW", "floating-control", ref, f"pin {pin} ({fn}) is left open on purpose: right only if the datasheet names a pull inside the chip"
                 elif not holds and re.search(r"RST|RESET", fn, re.I) and (peers or typ == "passive"):
                     if not re.search(r"(STM32|GD32|CH32|AT32|APM32|N32)\w", f"{d.value[ref]} {d.about[ref]}") or not peers:  # these have a pull-up inside, and the maker draws a capacitor only

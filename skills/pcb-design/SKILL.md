@@ -9,8 +9,8 @@ description: >-
   Altium. Not for mechanical CAD, FPGA code, or price quotes.
 license: MIT
 compatibility: >-
-  Python 3.10+ (standard library only). KiCad 9 or 10 for netlist and board checks; ngspice is used when KiCad or the
-  system provides it.
+  Python 3.10+ (standard library only). Reads files of KiCad 5 to 10; netlist export, ERC, and DRC need kicad-cli 9 or 10.
+  ngspice is used when KiCad or the system provides it.
 metadata:
   author: bytarik
   version: "1.3.1"
@@ -25,6 +25,8 @@ Goal: a board that is shown to work by numbers, files, and measurements, not one
 1. **A script that could not check something has not passed it.** Exit code `2`, "0 violations" with low coverage, and an empty input all mean *not done*.
 2. **Blocks first, then the whole.** Calculate each supply, switch, and motor stage alone, then all of them together at the lowest and highest input voltage.
 3. **Someone else looks.** Confirm the results that decide the design with a method that shares no formula with the first, and let a second reader try to break it.
+
+**A single question or one small check?** Go straight to [the table in section 1](#1-mode-selection-avoid-over-process) and skip the rest of this page.
 
 **First command on any KiCad project: finished, half drawn, or scattered**
 
@@ -54,9 +56,26 @@ Do not run all 11 phases on every task; select the mode based on objective risk 
 
 | Mode | Objective Trigger | Path |
 |---|---|---|
-| **Mode A — Quick / Simple** | Single calculation, part/datasheet question, narrow schematic/PCB review, or low-risk simple board (`<= 2 layers`, `<= 30 V DC`, `<= 2 A`, no mains/BMS/safety/volume production) | Load only the **1–2 relevant references** and `scripts/pcb_calc.py`; do not initialize `gate_state.py`. |
+| **Mode A — Quick / Simple** | Single calculation, part/datasheet question, narrow schematic/PCB review, or low-risk simple board (`<= 2 layers`, `<= 30 V DC`, `<= 2 A`, no mains/BMS/safety/volume production) | Use the table below: one script and at most one or two references. Do not initialize `gate_state.py`, and leave out the loop above. |
 | **Mode B — Revision / Release Gate** | Existing board revision, pre-order audit, Gerber/ODB++/BOM/CPL check, or factory EQ review | If `program-state.json` exists, run `status` (or `invalidate` after changes). If **no state exists, do not auto-`init`** — inventory current artifacts and propose `init`. Do not skip historical phases: record existing artifacts as `PASS`, and audit any phase lacking evidence now. |
 | **Mode C — Critical / Production** | Any new or redesigned board exceeding Mode A (`>= 3 layers`, `> 30 V DC / 30 V AC`, `> 2 A continuous`, mains/isolation, Li-ion/BMS, safety function, BGA/HDI, or commercial EVT/DVT/PVT) | Start with `gate_state.py init`; advance **Phase 0 → Phase 10** sequentially with evidence (`PASS` or justified `NA`). |
+
+**Mode A, which script and file for which question.** `<script> --help` lists the options; open a reference only when the script does not answer the question. Scripts that read a netlist need KiCad XML: `kicad-cli sch export netlist --format kicadxml`, or `pcb_audit.py netlist` from a board file.
+
+| The user asks about | Run | Read if needed |
+|---|---|---|
+| Via, trace, heat sink, divider, buck, filter, crystal, snubber, creepage, skew, PDN | `pcb_calc.py` | [09, section 2](references/09-commands.md#2-calculators) |
+| A small KiCad project, "is it all right?" | `run_checks.py <folder>` | [09, section 0](references/09-commands.md#0-whole-project-scan-one-command-ledgers) |
+| A wrong or doubtful connection | `netlist_rules.py`, `intent_check.py` | [05](references/05-eda-pitfalls-and-tooling.md) |
+| One regulator, switch, or motor stage on a real board | `board_graph.py draft`, then `check --block NAME` | [board-graph-schema](assets/board-graph-schema.md) |
+| Stackup, ground, placement, power copper | `pcb_audit.py`, `copper_solver.py` for pours and necks | [03](references/03-stackup-placement-power-routing.md) |
+| A design "rule" that sounds old, or two rules that disagree | | [01](references/01-physics-and-myth-filter.md) |
+| EMC and ESD | `pcb_calc.py emc`, `pcb_audit.py esd-ground`, `noisy-plane`, `return-path` | [04](references/04-emc-adversarial-fab-bringup.md) |
+| A board that overheats, resets, or fails on the bench | | [06](references/06-advanced-tricks-and-failure-analysis.md) |
+| Choosing or replacing a part | | [02](references/02-architecture-parts-schematic-simulation.md) |
+| Datasheet, stock, price, supplier | `datasheet_lookup.py`, `assembly_prep.py lcsc-check` | [08](references/08-global-sourcing-datasheets-and-research.md) |
+| One Gerber, BOM, or CPL file (before an order: Mode B) | `drc_audit.py`, `gerber_audit.py`, `assembly_prep.py` | [09, section 6](references/09-commands.md#6-layout-drc-gerber-bom-cpl-assembly-datasheets) |
+| A board from EasyEDA Pro or Altium | `pcb_calc.py` | [05, section 3](references/05-eda-pitfalls-and-tooling.md#3-cross-eda-platform-mapping-kicad--easyeda-pro--altium) |
 
 ## 2. Eleven Non-Negotiable Red Lines
 

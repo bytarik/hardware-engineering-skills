@@ -8,7 +8,7 @@
 [![CI](https://github.com/bytarik/hardware-engineering-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/bytarik/hardware-engineering-skills/actions/workflows/ci.yml)
 [![Listed in Awesome Agent Skills](https://sagargupta.online/awesome-skills/badge.svg)](https://github.com/Sagargupta16/awesome-skills)
 
-Ask an AI model to review a schematic and it will say something plausible. This skill makes it read your KiCad netlist, solve the board, and show the number that breaks the limit. It works with Claude Code, Codex, Gemini, and other agents that read the [Agent Skills format](https://agentskills.io), and every script also runs on its own. Python 3.10+, nothing to `pip install`.
+Ask an AI model to review a schematic and it will say something plausible. The `pcb-design` skill makes it read your KiCad netlist, calculate voltages, currents, and heat, and show the number that breaks a limit. A second skill covers cost, sourcing, and compliance of a product. Both work with Claude Code, Codex, Gemini CLI, and other agents that read the [Agent Skills format](https://agentskills.io), and every script also runs on its own. Python 3.10+, nothing to `pip install`.
 
 ```bash
 npx skills add bytarik/hardware-engineering-skills
@@ -16,22 +16,26 @@ npx skills add bytarik/hardware-engineering-skills
 
 Then ask your agent: *"Use pcb-design to review this KiCad board."*
 
-## One command for a whole project
+**On this page:** [where to start](#where-to-start) · [example](#example-three-wrong-resistors) · [whole project](#one-command-for-a-whole-project) · [how well it finds faults](#how-well-does-it-find-faults) · [what is inside](#what-is-inside) · [scripts](#use-the-scripts-directly) · [limits](#limits)
 
-```bash
-python3 skills/pcb-design/scripts/run_checks.py path/to/kicad-project
-```
+## Where to start
 
-It finds the boards and every sheet, compares schematic, layout, and netlist, runs ERC and DRC, and then runs **both once more on a copy where the rules against shorts, bad holes, and open pins are back on** if the project had switched off, lowered, or hidden them. It ends with a list of what was not done. Without a board graph and a pin ledger that list is not empty, and the exit code is 2, not 0.
+All scripts named here are in `skills/pcb-design/scripts/`.
 
-That second DRC was added after reading about a real failure. Version 0.4.0 of a public 100 A battery board ([LibreSolar BMS C1](https://github.com/LibreSolar/bms-c1)) had copper 0.1 mm from a locating hole, and DRC said nothing because its copper-to-hole rule was 0. In one user's batch [that hole was plated and shorted 3.3 V to ground](https://github.com/LibreSolar/bms-c1/issues/55):
+| You have | Ask your agent, or run it yourself | You get |
+|---|---|---|
+| A KiCad project, finished or half drawn | *"Review this board"*, or `run_checks.py <folder>` | Wiring, ERC, DRC, decoupling, and a list of what nobody checked |
+| Only a netlist | `netlist_rules.py netlist.xml` | Wiring mistakes, without any other input |
+| A regulator, motor stage, or power switch to judge | *"Calculate the power blocks"*, or `board_graph.py draft netlist.xml`, fill in the limits, `board_graph.py check` | Voltages, currents, heat, and margins, with the numbers that fail |
+| One question ("is this via enough for 5 A?") | `pcb_calc.py via --drill 0.3 --current 5` | One calculation |
+| A change to an existing board | *"Check my revision against the plan"*, or `run_checks.py <folder>` with the old netlist, the old board, and `change-plan.json` in `design/` | What changed in netlist and copper, and what of it nobody planned |
+| Gerber, BOM, and CPL files before an order | *"Check the release files"*, or `drc_audit.py gerber-match` and `bom-cpl-match`, `gerber_audit.py` | Gerbers that do not belong to the board, parts missing in one list, open vias in pads |
+| A new board to design | *"Design a board that ..."* | Quick checks for a simple low-voltage board, 11 phases with evidence for a critical one |
+| A product, not only a board | *"Use hardware-product-engineering to ..."* | Market and review research, parts quotes, cost and margin, which rules apply, firmware and factory checks |
 
-```text
-REVIEW  [weak-rule] copper to hole (min_hole_clearance) is 0, so DRC does not test it
-[ERROR] hole_clearance (151.53, 107.89): hole clearance 0.2000 mm; actual 0.1050 mm
-```
+Files of KiCad 5 to 10 are read directly. ERC and DRC need a `kicad-cli` (9 or 10) that is not older than the project. For EasyEDA Pro and Altium, use the calculators and the review guide, and the wiring checks if you can export a netlist as KiCad XML.
 
-## See it work in ten seconds
+## Example: three wrong resistors
 
 The repository has a [small example board](examples/load-switch): 12-24 V in, a 5 V buck, a switched radio supply, and an infrared LED. Three resistors have the wrong value, which an electrical rules check cannot see.
 
@@ -48,11 +52,26 @@ REVIEW    [fmea-fb-open-overvoltage] single fault (R1 open or R2 short) drives +
 GRAPH VERDICT (rc=1): violations=3
 ```
 
-Swap `R3` and `R4`, make `R6` 15 ohm, and it returns 0. (`ngspice` comes with KiCad and is used for a second opinion; without it, add `--allow-no-spice`.)
+Swap `R3` and `R4`, make `R6` 15 ohm, and it returns 0; what is only a question (`REVIEW`) stays listed. (`ngspice` comes with KiCad and is used for a second opinion; without it, add `--allow-no-spice`.)
+
+## One command for a whole project
+
+```bash
+python3 skills/pcb-design/scripts/run_checks.py path/to/kicad-project
+```
+
+It finds the boards and every sheet, compares schematic, layout, and netlist, and runs ERC and DRC. If the project had switched off, lowered, or hidden rules against shorts, bad holes, or open pins, it runs **both once more on a copy with those rules back on**. It ends with a list of what was not done. Until the power blocks (`board-graph.json`) and the pins (`ledger.json`) have been gone through, that list is not empty, and the exit code is 2, not 0.
+
+That second DRC was added after reading about a real failure. Version 0.4.0 of a public 100 A battery board ([LibreSolar BMS C1](https://github.com/LibreSolar/bms-c1)) had copper 0.1 mm from a locating hole, and DRC said nothing because its copper-to-hole rule was 0. In one user's batch [that hole was plated and shorted 3.3 V to ground](https://github.com/LibreSolar/bms-c1/issues/55):
+
+```text
+REVIEW  [weak-rule] copper to hole (min_hole_clearance) is 0, so DRC does not test it
+[ERROR] hole_clearance (151.53, 107.89): hole clearance 0.2000 mm; actual 0.1050 mm
+```
 
 ## How well does it find faults?
 
-Measured blind. People who write a checker always find the faults they thought of, so AI models in fresh sessions that were told nothing about the tool (two different ones in rounds 1 and 2, one of them from round 3 on) picked realistic design faults for four boards. The code was frozen by hash before each round and the faults were applied one at a time.
+Measured blind. People who write a checker always find the faults they thought of, so AI models in fresh sessions that were told nothing about the tool (two different ones in rounds 1 and 2, one of them from round 3 on) picked realistic design faults for four boards. The code was frozen by hash before each round, and the faults were applied one at a time. What was added after a round is not in its score.
 
 | Round | Faults found | False violations on the untouched boards |
 |---|---|---|
@@ -60,12 +79,17 @@ Measured blind. People who write a checker always find the faults they thought o
 | 2, after closing the gaps of round 1 | 26 of 38 (68 %) | 0 * |
 | 3, after closing the gaps of round 2 | 14 of 19 (74 %) | 0 * |
 | 4, **a new board**, described by somebody else | 8 of 20 (40 %) | 0 |
-| 5, same board, after closing the gaps of round 4; its limits and formulas were added by someone who had seen them | 17 of 20 (85 %) | 0 |
+| 5, same board, after closing the gaps of round 4; its limits and formulas were added by someone who had seen the faults of round 4 | 17 of 20 (85 %) | 0 |
 | 6, **a new board**, described from datasheets by the developer of the tool, before the faults were picked | 15 of 20 (75 %) | 0 |
 
-Read these with care. The boards stayed the same and pickers like the same faults, so later rounds repeat kinds the tool had learned. On kinds that no earlier round on the same board had contained it found 7 of 11 in round 2, 1 of 3 in round 3, and 3 of 5 in round 5; in round 6, 3 of 7 kinds that no round on any board had contained (the goal had been half). These are small numbers. Rounds 4 and 6 are the first tries on boards that came after the rules had grown, and they differ in the board, in who wrote the description, and in the rules added between them, which cannot be told apart: expect something between the two, and more with every limit and formula you enter. The tool still misses faults, and a clean result is not a guarantee. The four faults that round 6 missed (a reversed electrolytic capacitor, a measuring shunt that is too small, crossed SPI lines, a crystal far from its chip) have rules now, which no blind round has tested yet. It does not judge comparator polarity, AC-coupling values, or control-loop stability, and it is only as good as the datasheet values it is given. A missing datasheet limit, a power part nobody calculated, and an unanswered question return `MISSING` and exit code 2, never a pass; things it could only judge in part are listed as `REVIEW`. Method, every fault, and every miss: [BLIND-TRIALS.md](BLIND-TRIALS.md).
+**How to read this**
 
-These scores belong to the code that was frozen for each round; what was added since has not been through a new blind round. A comparison with the faults that users of a public board reported, hits and misses, is in [BLIND-TRIALS.md](BLIND-TRIALS.md#a-public-board-against-its-own-history).
+- **On your first board, expect something between rounds 4 and 6.** They are the first tries on boards that came after the rules had grown. They differ in the board, in who wrote the description, and in the rules added between them, which cannot be told apart. Every limit and formula you enter helps.
+- **Later rounds on the same board flatter the tool,** because pickers like the same faults. On kinds of faults that no earlier round on that board had contained, it found 7 of 11, 1 of 3, and 3 of 5 (rounds 2, 3, 5). In round 6 it found 3 of 7 kinds that no round on any board had contained; the goal had been half.
+- **It still misses faults, and a clean result is not a guarantee.** It does not judge comparator polarity, AC-coupling values, or control-loop stability, and it is only as good as the datasheet values it is given. Of the five faults that round 6 did not find, one was reported as "could not be solved"; the other four have rules now, which no blind round has tested yet.
+- **What it could not judge is never a pass.** A missing datasheet limit, a power part nobody calculated, and an unanswered question return `MISSING` and exit code 2. Things it could only judge in part are listed as `REVIEW`; they do not change the exit code unless you add `--strict`.
+
+Method, every fault, and every miss: [BLIND-TRIALS.md](BLIND-TRIALS.md). It also has a [comparison with the faults that users of a public board reported](BLIND-TRIALS.md#a-public-board-against-its-own-history) and the [false alarms on 82 public designs](BLIND-TRIALS.md#public-boards-false-alarms-and-planted-faults). The rules were tuned on those designs, so that is no blind test: 133 violation lines with version 1.3.0, 22 with 1.3.1.
 
 \* Plus one violation that is real and that nobody had planted: a current-limit resistor chosen from the typical curve, so the worst-case switch trips 6 % below the planned load.
 
@@ -223,11 +247,12 @@ python3 -B skills/hardware-product-engineering/scripts/run_tests.py
 
 The suite compares results with hand-calculated values and runs on Linux, macOS, and Windows with Python 3.10 to 3.13. `run_tests.py --mutate <script>` breaks a script on purpose and counts how many broken lines the tests notice.
 
-Found a board it gets wrong? [Open an issue](https://github.com/bytarik/hardware-engineering-skills/issues) with the netlist or a cut-down version of it. A missed fault is the most useful thing you can send.
 
 ## Limits
 
 This is a pre-check, not a certificate. It does not replace EMC or safety testing in a laboratory, regulatory approval, or a qualified engineer's signature for mains, high-voltage, battery, medical, automotive, or other safety-critical hardware.
+
+Found a board it gets wrong? [Open an issue](https://github.com/bytarik/hardware-engineering-skills/issues) with the netlist or a cut-down version of it. A missed fault is the most useful thing you can send.
 
 ## License
 
