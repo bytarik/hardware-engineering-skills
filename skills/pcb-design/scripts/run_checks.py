@@ -33,6 +33,7 @@ from project_scan import CLASS_FLOOR, ERROR_RULES, HARD_RULES, RULE_FLOOR
 
 HERE = Path(__file__).resolve().parent
 KICAD_SECONDS = 180
+COMMON_NET = re.compile(r"[ADP]?GND|\+?\d+V\d*|VCC|VDD|VBUS|VIN|SDA\d?|SCL\d?|SWDIO|SWCLK|SWO|TMS|TCK|TDI|TDO|N?RST|N?RESET|TXD?|RXD?|unconnected.*", re.I)  # every programming or sensor plug has these
 MAX_BOARDS = 6  # more than this is a library or a collection, not one product
 ALLOWED = {"pcb_audit.py", "drc_audit.py", "intent_check.py", "gerber_audit.py", "netlist_rules.py", "copper_solver.py", "assembly_prep.py", "gate_state.py", "board_graph.py", "project_scan.py", "ledger.py"}
 LEVEL = [
@@ -155,7 +156,9 @@ def condense(findings: list[dict]) -> list[str]:
     """One line per kind of finding, so that 200 open connections do not bury one short circuit."""
     kinds: dict[str, list[str]] = {}
     for f in findings:
-        kinds.setdefault((re.match(r"\W*[A-Z][A-Z /-]*\]?(?:\s*\[?[a-z][\w-]*(?=[\]:( ]))?", f["text"]) or [f["text"][:12]])[0], []).append(f["text"])
+        text = f["text"]
+        rule = re.match(r"\W*[A-Z][A-Z /-]*\]?\s*\[?([a-z][\w-]*)(?=[\]:( ])", text)
+        kinds.setdefault(rule[0] if rule else text.split()[0] + re.sub(r"[\d.]+|\(.*?\)|[A-Z]+\d+", "", text.split(":", 1)[-1])[:30], []).append(text)
     return [texts[0][:200] + (f"  (and {len(texts) - 1} more of this kind)" if len(texts) > 1 else "") for texts in kinds.values()]
 
 
@@ -171,8 +174,8 @@ def find_mates(nets: dict[str, Path]) -> list[tuple[str, str, str, str, int, int
     out, names = [], list(plugs)
     for i, a in enumerate(names):
         for b in names[i + 1:]:
-            pairs = [(sum(x[p] == y[p] and not x[p].startswith("unconnected") for p in x if p in y), r, s, len(x)) for r, x in plugs[a].items() for s, y in plugs[b].items()
-                     if set(x) == set(y) and len({x[p] for p in x if x[p] == y[p]}) >= 3]
+            pairs = [(sum(x[p] == y[p] and not x[p].startswith("unconnected") for p in x if p in y), r, s, max(len(x), len(y))) for r, x in plugs[a].items() for s, y in plugs[b].items()
+                     if len({x[p] for p in x if x[p] == y.get(p) and not COMMON_NET.fullmatch(x[p])}) >= 2]
             used: set[str] = set()
             for same, r, s, n in sorted(pairs, key=lambda t: (-t[0], t[1], t[2])):
                 if same >= 0.6 * n and r not in used and f"/{s}" not in used:

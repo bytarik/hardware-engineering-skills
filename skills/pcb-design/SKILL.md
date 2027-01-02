@@ -6,7 +6,7 @@ description: >-
   gaps, and broken fabrication files, and takes a board from requirements to bench bring-up in 11 gated phases. Use when
   designing, reviewing, or releasing a PCB or PCBA; choosing parts; sizing traces, vias, inductors, or MOSFETs;
   preparing Gerber, BOM, or CPL files; or finding out why a board overheats, resets, or fails. Also for EasyEDA Pro and
-  Altium. Not for mechanical CAD, FPGA code, or pricing.
+  Altium. Not for mechanical CAD, FPGA code, or price quotes.
 license: MIT
 compatibility: >-
   Python 3.10+ (standard library only). KiCad 9 or 10 for netlist and board checks; ngspice is used when KiCad or the
@@ -26,14 +26,16 @@ Goal: a board that is shown to work by numbers, files, and measurements, not one
 2. **Blocks first, then the whole.** Calculate each supply, switch, and motor stage alone, then all of them together at the lowest and highest input voltage.
 3. **Someone else looks.** Confirm the results that decide the design with a method that shares no formula with the first, and let a second reader try to break it.
 
-**First command on any KiCad project, whole or scattered**
+**First command on any KiCad project: finished, half drawn, or scattered**
 
 ```bash
 python3 -B <S>/scripts/project_scan.py <folder> --out design/intake.json --md design/intake.md   # every board, sheet, rule, and note; what contradicts what
 python3 -B <S>/scripts/run_checks.py <folder>                                                    # everything that needs no input, and what was NOT checked
 ```
 
-**Then work in this loop. Do not skip a step because the board looks simple.**
+`run_checks.py` says which STAGE the files are in and what comes NEXT. It checks every board in the folder (or the one `.kicad_pcb` you name), and compares the plugs between boards. Files from a KiCad newer than yours are still read, but DRC and ERC then return 2: run those two in the newer KiCad.
+
+**Then work in this loop on every board you design, change, or release** (Mode B and C below; a single question in Mode A needs only its calculation). Do not skip a step because the board looks simple.
 
 1. **Read everything on the reading list** in `intake.json`, tick each entry, and write one line of what it says. Several boards, missing sheets, or `rc=2`: ask or repair first. Notes on a sheet are requirements.
 2. **Freeze the start:** keep the first netlist as `design/baseline.xml`, and for a revision the board as `design/baseline.kicad_pcb`. For a new board this is the first netlist after the block plan; how to get there without a graphical editor is in [05, section 1C](references/05-eda-pitfalls-and-tooling.md#1c-a-new-board-from-nothing-with-scripts). `run_checks.py <folder>` works from the schematic on, before there is a layout.
@@ -42,7 +44,7 @@ python3 -B <S>/scripts/run_checks.py <folder>                                   
 5. **Ask what two correct pins do together,** and in which state the board is while the controller is in reset or runs its boot ROM. No table row answers that; `boot-pins` names the pins to look at.
 6. **Done means:** scan with `--require-read` returns 0, the ledger returns 0, and every remaining line of the graph and the checks is fixed or answered in writing. Then tell the user what no tool and nobody judged.
 
-With `~*.lck` beside a board, KiCad has it open: that board is read-only for you.
+With a `*.lck` file beside a board, KiCad has it open: never write its files on disk. Close it first, or edit only through the running program, never both.
 
 `<S>` is the folder of this file. What the graph holds: [board-graph-schema.md](assets/board-graph-schema.md). All other commands: [09-commands.md](references/09-commands.md).
 
@@ -62,22 +64,21 @@ Do not run all 11 phases on every task; select the mode based on objective risk 
 2. **`ERC/DRC = 0` is not proof of success:** Do not pass a gate without netlist intent assertions (`must_connect` / `must_not_connect` / `must_be_open`), proximity, current, thermal, and physics checks.
 3. **Never calculate in your head:** Use `scripts/pcb_calc.py` or `ngspice` for vias, traces, Kelvin error, corner tolerances, crystals, snubbers, creepage, buck converters, filters, skew, PDN, thermals, and Ott EMC. Boards with a regulator, power switch, or motor stage keep one board graph (`design/board-graph.json`, `scripts/board_graph.py`): a part, rail, or current path that nobody calculated is reported, not assumed fine.
 4. **No evidence means `INCOMPLETE`:** Never assign `PASS` with fabricated pinouts, LCSC codes, or empty files (`gate_state.py` enforces evidence files and reviewers).
-5. **Test the measurement tool too:** Inject an intentional fault into every green custom check or test to prove it catches failures. Faults you already know when writing a rule only prove the rule runs; score a check on faults someone else picked, and report its **coverage** next to every "0 violations". Rely on raw Gerber/drill/ODB++/IPC-D-356A rather than 3D renders.
+5. **Test the measurement tool too:** Inject an intentional fault into every green custom check or test to prove it catches failures. Faults you already know when writing a rule only prove the rule runs; score a check on faults someone else picked. Freeze the scripts **and** the board's own files (graph, ledger, intent) before you open that list, make sure the unharmed board passes, count faults of a kind you never saw separately, and report its **coverage** next to every "0 violations". Rely on raw Gerber/drill/ODB++/IPC-D-356A rather than 3D renders.
 6. **Changes mark downstream gates `BLOCKED`:** Never order boards without running `gate_state.py invalidate` and refreshing `release-manifest.json` SHA-256 hashes.
 7. **The designer does not approve their own work:** Critical phases require a fresh independent adversarial reviewer and/or second model (`phase8_adversarial_review` enforces `designer != reviewer`); every suggestion is a claim closed by math, simulation, or datasheet.
 8. **Physics over folklore:** For AGND/DGND splits, 4-layer stackups, 3-decade decoupling, copper under inductors, IPC-2152, 90° bends, and `3W`/`3H`, [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md) governs.
 9. **Remember off-board physical objects:** Check screw washers, metal standoffs, cable lugs, mating plugs, duplicate-keyed connectors, antenna keepouts, MLCC V-cut/flex stress, and 1:1 paper fit prints.
 10. **Safety and regulatory boundary:** Flag mains, high voltage, Li-ion/BMS, high-current motor drives, medical, automotive, and export-controlled defense/dual-use hardware for applicable standards and qualified human sign-off; never place orders without explicit approval.
-11. **Never settle for static lists — ask, localize, and confirm before advancing:** Treat every vendor, distributor, fabricator, regulator, and standard table in `references/` as a starting baseline, not a closed catalog. Ask for the user's country, target markets, currency/Incoterms, and local supplier preferences whenever missing; actively search for live local/regional firms and national regulations beyond built-in examples; pause at concrete Mode B/C checkpoints (**after Phases 0/1, 3, 8, and 9**) to summarize verified evidence, open gaps, and deeper lookup options, then ask whether coverage is sufficient to advance or whether to dig deeper first. *(Unattended fallback: log gaps and leave the gate `INCOMPLETE`. In Mode A, ask only when location/standards materially change the answer.)*
+11. **Tables go stale; ask and confirm:** Vendor, distributor, fabricator, regulator, and standard tables in `references/` are a starting point, not a catalog. Ask for the user's country, target markets, currency/Incoterms, and supplier preferences, then look up live local firms and rules. In Mode B/C stop **after Phases 0/1, 3, 8, and 9**: show the evidence and the open gaps, and ask whether to go on or dig deeper. *(Nobody there to answer: log the gaps and leave the gate `INCOMPLETE`. In Mode A, ask only when location or standards change the answer.)*
 
 ## 3. Session Start Checklist
 
 At the start of Mode B and C sessions:
 1. Check whether the project folder contains optional `RULES.md`, `LESSONS.md`, custom verification scripts, and `design/program-state.json`.
-2. If any `*.lck` (KiCad GUI lock) file exists, **never write files directly to disk**; either close the GUI or edit exclusively via IPC/MCP (never mix both).
-3. If `program-state.json` exists, run `python3 -B <S>/scripts/gate_state.py status <project>` and resume at the earliest open or `BLOCKED` gate.
-4. On any physics or rule conflict, never guess — open [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md).
-5. Confirm missing project geography, target markets, currency/Incoterms, and local supplier preferences up front; at each major Mode B/C phase boundary, pause to ask whether current evidence and research depth are sufficient to advance or whether to expand further first.
+2. If `program-state.json` exists, run `python3 -B <S>/scripts/gate_state.py status <project>` and resume at the earliest open or `BLOCKED` gate.
+3. On any physics or rule conflict, never guess — open [01-physics-and-myth-filter.md](references/01-physics-and-myth-filter.md).
+4. Ask for the country, target markets, and suppliers if they are missing (Red Line 11).
 
 ## 4. Eleven-Phase Flow & Conditional Routing Table
 
@@ -87,7 +88,7 @@ Load only the references needed for the active phase. Copy [gate-report-template
 1. **Parts:** read the datasheet limits of every power and protection part, with the source table.
 2. **Blocks:** split the schematic into input protection, regulators, switches, motor stages, clamps, and loads. Every active part belongs to one block.
 3. **Inside each block:** check pin wiring, feedback, and support parts against the datasheet's reference circuit (`intent_check.py`, `netlist_rules.py`).
-4. **Currents:** add the loads from the bottom up, continuous and peak. Input current is worst at the lowest input voltage. In a buck, ripple, saturation, switching loss, and minimum on-time are worst at the highest; in a boost, buck-boost, or flyback, inductor and switch current are worst at the lowest. Work both corners.
+4. **Currents:** add the loads from the bottom up, continuous and peak. Input current is worst at the lowest input voltage. In a buck, conduction loss of the high-side switch is worst at the lowest input; ripple, saturation, switching loss, and minimum on-time at the highest. In a boost, buck-boost, or flyback, inductor and switch current are worst at the lowest, switching loss at the highest; the ripple of a boost peaks where the input is half the output. Work both corners, and that point if it lies between them.
 5. **Calculate each block:** ripple and peak current → current-limit and saturation margin → loss and `T_J` → resonance and stability → noise → clamping and short-circuit energy → single faults. Loss feeds back into input current, so repeat until the numbers settle.
 6. **Calculate the whole:** solve all blocks together at the lowest and highest input; power in must equal loads plus losses, and every rail must stay in range.
 7. **Verify before layout from another side:** confirm the results that decide the design by a method that shares no formula with the first (simulation, datasheet curve, bench).
@@ -106,7 +107,7 @@ Load only the references needed for the active phase. Copy [gate-report-template
 | **6** | `phase6_routing_physics` | 5-step routing order, vialess gates, Kelvin, diff skew + package flight-time, PCIe/DDR, `input.sha256` | [03](references/03-stackup-placement-power-routing.md), [06](references/06-advanced-tricks-and-failure-analysis.md), [07](references/07-motherboard-npi-manufacturing-ci.md) | `pcb_calc.py kelvin/stub/skew`, `pcb_audit.py via-budget/noisy-plane/return-path/layout-diff`, `input.sha256`, DRC summary incl. warnings |
 | **7** | `phase7_emc_esd` | 18-category / 44-rule EMC, FCC/CISPR 32 + IEC 61000-4-x, 2-stage TVS, Y-cap/chassis, HV creepage/slots/conformal coat | [04](references/04-emc-adversarial-fab-bringup.md), [01](references/01-physics-and-myth-filter.md), [06](references/06-advanced-tricks-and-failure-analysis.md) | `pcb_calc.py emc/snubber/creepage`, `pcb_audit.py esd-ground`, EMC pre-screen, TVS & HV table |
 | **8** | `phase8_adversarial_review` | Fresh independent adversarial review (`designer != reviewer`), second-model critique, mutation tests, raw Gerber/drill | [04](references/04-emc-adversarial-fab-bringup.md), [05](references/05-eda-pitfalls-and-tooling.md), [08](references/08-global-sourcing-datasheets-and-research.md) | Reviewer log, closure proof, 2nd pass, mutation evidence |
-| **9** | `phase9_fab_package` | Refill + KiCad 9 DRC flags, ODB++/IPC-2581/IPC-D-356A, **CPL mm `--exclude-dnp`**, mask dam **>= 80–100 µm**, DFT/SPI/AOI/AXI, NPI/CI, SHA-256 manifest | [04](references/04-emc-adversarial-fab-bringup.md), [05](references/05-eda-pitfalls-and-tooling.md), [07](references/07-motherboard-npi-manufacturing-ci.md) | `drc_audit.py drc/gerber-match/bom-cpl-match`, `gerber_audit.py open-vias`, `assembly_prep.py cpl-fix`, `gate_state.py manifest --strict` |
+| **9** | `phase9_fab_package` | Zone refill + DRC flags (KiCad 9/10), ODB++/IPC-2581/IPC-D-356A, **CPL mm `--exclude-dnp`**, mask dam **>= 80–100 µm** (green; other colours more), DFT/SPI/AOI/AXI, NPI/CI, SHA-256 manifest | [04](references/04-emc-adversarial-fab-bringup.md), [05](references/05-eda-pitfalls-and-tooling.md), [07](references/07-motherboard-npi-manufacturing-ci.md) | `drc_audit.py drc/gerber-match/bom-cpl-match`, `gerber_audit.py open-vias`, `assembly_prep.py cpl-fix`, `gate_state.py manifest --strict` |
 | **10** | `phase10_bench_bringup` | Virtual board/Unicorn *(bare-HW sub-item `NA`)* + bench bring-up (1a DMM → 1b 250/500/1000 VDC → **1c Hi-Pot/PE/leakage** → **6b double-pulse/SOA** → thermal equilibrium) | [04](references/04-emc-adversarial-fab-bringup.md), [06](references/06-advanced-tricks-and-failure-analysis.md), [bench-bringup-checklist](assets/bench-bringup-checklist.md) | Filled bench table + `pcb_calc.py reliability/therm` + virtual board/`NA` |
 
 ## 5. Reference & Asset Map

@@ -217,6 +217,10 @@ def check_supplies(g: BoardGraph, add) -> tuple[int, int]:
             volts = g.nets[feeds[0]].v_range[side]
             if volts < limit - 1e-9 if side == 0 else volts > limit + 1e-9:
                 add("VIOLATION", "board", "supply-range", f"{cn.ref} ({cn.value}) is fed from {g.sheet_short(feeds[0])}, which {'falls to' if side == 0 else 'reaches'} {volts:g} V; it works {'from' if side == 0 else 'up to'} {limit:g} V")
+    for cn in chips:
+        rails = {kind: g.nets[p.net].v_range for p in cn.pins.values() for kind, rx in (("analog", r"VDDA\d?|AVDD\d?|AVCC"), ("digital", r"VDD\d{0,2}|DVDD|VCC")) if re.fullmatch(rx, p.fn, re.I) and g.nets[p.net].v_range and not g.is_gnd_net(p.net)}
+        if len(rails) == 2 and rails["analog"][0] < rails["digital"][1] - 0.3 and rails["analog"] != rails["digital"]:
+            add("REVIEW", "board", "analog-supply-low", f"{cn.ref} ({cn.value}): its analogue supply can be {rails['analog'][0]:g} V while the digital one is {rails['digital'][1]:g} V; most controllers allow about 0.3 V between them")
     if blank:
         add("REVIEW", "board", "supply-not-judged", f"{len(blank)} chip(s) have no vin_min and vin_max, or several supplies, so nobody compared their supply with the datasheet: {', '.join(blank[:12])}" + (f" and {len(blank) - 12} more" if len(blank) > 12 else ""))
     return judged, judged + len(blank) - half

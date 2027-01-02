@@ -47,6 +47,16 @@ HARD_RULES = {"clearance", "shorting_items", "unconnected_items", "hole_clearanc
               "different_unit_footprint", "unannotated", "no_connect_connected", "conflicting_netclasses", "bus_to_net_conflict", "similar_labels", "missing_unit", "missing_power_pin", "wire_dangling"}
 
 
+def read_mark(path: Path) -> str:
+    """Hash of what there is to read: a new date or revision in the title block does not open a sheet again."""
+    if path.suffix != ".kicad_sch":
+        return sha(path)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    for tag, blk in iter_top_blocks(text, {"title_block"}):
+        text = text.replace(blk, "", 1)
+    return hashlib.sha256(re.sub(r"\s+", " ", text).encode("utf-8")).hexdigest()
+
+
 def sha(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -253,7 +263,8 @@ def check_rules(pj: Project, pro: Path | None, where: str) -> dict[str, Any]:
         title = (re.match(r'\(rule\s+("[^"]*"|[^\s()]+)', rule) or ["", "?"])[1].strip('"')
         low = [float(m[2]) for m in re.finditer(r"\(constraint\s+(clearance|hole_clearance|edge_clearance|hole_to_hole)\s+\(min\s+([\d.]+)\s*mm\)", rule) if float(m[2]) < (CLASS_FLOOR if m[1] == "clearance" else 0.2)]
         if re.search(r"\(severity\s+(ignore|warning)\)", rule) or low:
-            pj.add("REVIEW", "rule-exception", pj.rel(dru), f"custom rule '{title}' " + (f"allows {min(low):g} mm" if low else "turns a finding down") + ": check that its condition names only the place it was written for")
+            everywhere = "(condition" not in rule
+            pj.add("VIOLATION" if everywhere else "REVIEW", "rule-exception", pj.rel(dru), f"custom rule '{title}' " + (f"allows {min(low):g} mm" if low else "turns a finding down") + (" on the whole board, because it has no condition" if everywhere else ": check that its condition names only the place it was written for"))
     return {"net_classes": classes, "minimums": {k: limits.get(k) for k in RULE_FLOOR}, "off": off, "custom_rules": dru.read_text(encoding="utf-8", errors="replace").count("(rule ") if dru.is_file() else 0,
             "text_variables": data.get("text_variables") or {}}
 
@@ -417,7 +428,7 @@ def reading_list(pj: Project, files: list[Path], boards: list[dict[str, Any]], o
             what = f"sheet, used {used.get(rel, 0)} time(s), {len([s for s in data['symbols'] if not s['ref'].startswith('#')]) if data else '?'} symbols, {len(data['notes']) if data else 0} notes"
         else:
             what = {"board": "board layout", "design rules": "custom rules", "text": "text", "document": "document: found, not read by this tool"}[kind]
-        digest = sha(f)
+        digest = read_mark(f)
         before = marks.get(rel) or {}
         same = before.get("sha256") == digest
         out.append({"path": rel, "what": what, "sha256": digest, "read": (before.get("read") or False) if same else False, "notes": before.get("notes", "")} | ({"changed_since_read": True} if before.get("read") and not same else {}))

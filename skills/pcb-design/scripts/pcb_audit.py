@@ -548,7 +548,7 @@ def _collect_edge_graphic(
                 edge_points.extend(p2 for _, p2 in segs)
             sw = _arc_sweep_deg(ps, pm, pe)
             # A rounded corner that bulges out is small; the arc of a round board is as large as the board itself
-            if sw is not None and sw > 185.0 and math.dist(ps, pe) / (2 * abs(math.sin(math.radians(sw / 2))) or 1e-9) < ROUND_BOARD_MM:
+            if sw is not None and sw > 185.0 and math.dist(ps, pm) / (2 * math.sin(math.radians(sw / 4))) < ROUND_BOARD_MM:
                 bad_arcs.append((pm[0], pm[1], sw))
     elif tag in ("gr_circle", "fp_circle"):
         c, e = _child(node, "center"), _child(node, "end")
@@ -570,10 +570,17 @@ def _collect_edge_graphic(
     return 0
 
 
+def _numbers_names(text: str) -> bool:
+    """KiCad 10 and its test versions put the pad number behind the pin name; older files must keep a real IN_1."""
+    m = re.search(r"\(version (\d+)\)", text[:300])
+    return m is None or int(m[1]) >= 20250000
+
+
 def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool = False) -> Board:
     text = path.read_text(encoding="utf-8")
     if "(kicad_pcb" not in text[:200]:
         raise ValueError(f"Does not appear to be a KiCad PCB file: {path}")
+    numbered_names = _numbers_names(text)
 
     wanted = {"layers", "setup", "net", "footprint", "module", "segment", "arc", "via", "gr_line", "gr_arc", "gr_rect", "gr_poly", "gr_circle", "gr_curve"}
     if load_outer_zones or all_zone_layers:
@@ -773,7 +780,8 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
                 angle_deg=pdeg, layers=lset, net=net_name, attr=pattr, pinfunction=pfunc, pintype=ptype,
                 outline=outline, drill=drill_x, drill_y=drill_y,
             ))
-        for p, name in zip(fp.pads, plain_names([(p.num, p.pinfunction) for p in fp.pads])):
+        pins = [(p.num, p.pinfunction) for p in fp.pads]
+        for p, name in zip(fp.pads, plain_names(pins) if numbered_names else [plain_name(fn) for _, fn in pins]):
             p.pinfunction = name
         if ref in footprints and ref not in duplicate_refs:
             duplicate_refs.append(ref)
@@ -1318,7 +1326,7 @@ def cmd_board_mate(args: argparse.Namespace) -> int:
     return 1 if fails else (2 if missing else 0)
 
 
-GROUND_RE = re.compile(r"(?!GND_?(?:FLT|FAULT|SENSE|DET|OK|LOSS))(?:(?:[ADPS]|(?!SW)[A-Z0-9]+_)?GND(?:A|D|PWR|REF|S)?|VSSA?|EARTH)(?:$|[_\d])", re.I)
+GROUND_RE = re.compile(r"(?!.*(?:FLT|FAULT|SENSE|DET|OK$|LOSS))(?:(?:[ADPS]|(?:ISO|SEC|PRI|HV|LV|MCU|USB|CAN|ANA|DIG|PWR|SIG|CHASSIS|ANALOG|DIGITAL|POWER)_)?GND(?:A|D|PWR|REF|S)?|VSSA?)(?:$|[_\d])", re.I)
 
 
 def _short(net: str, board: Board | None = None) -> str:
@@ -1499,14 +1507,17 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
             continue
         pins: dict[str, list[Pad]] = defaultdict(list)
         kind = lambda p: types.get((fp.ref, p.num)) or p.pintype
-        own = {p.net for p in fp.pads if p.net and re.fullmatch(r"[ADP]?GND\w*|VSS\w?|V?IN-|RTN", p.pinfunction, re.I)}  # an isolated side has a ground of another name
-        by_name = not any(kind(p).startswith("power_in") for p in fp.pads)  # many makers deliver symbols whose pins are all "passive"
+        half_bridge = any(re.fullmatch(r"VB|HB|BOOT|HO|HG|GH", p.pinfunction, re.I) for p in fp.pads)  # there VS is the switch node: a capacitor to ground would be a fault
+        grounds = {p.pinfunction.upper(): p.net for p in fp.pads if p.net and re.fullmatch(r"[ADP]?GND\w*|VSS\w?|V?IN-|RTN", p.pinfunction, re.I)}
+        own = set(grounds.values())  # an isolated side has a ground of another name
+        by_name = not any(kind(p).startswith("power_in") and p.net and p.net not in own and not _is_ground(p.net, board) for p in fp.pads)  # many makers deliver symbols whose pins are all "passive"
         for p in fp.pads:
-            if (SUPPLY_NAME_RE.fullmatch(p.pinfunction) if by_name else kind(p).startswith("power_in")) and p.net and not _is_ground(p.net, board) and p.net not in own and not PUMP_PIN_RE.fullmatch(p.pinfunction) and not SENSE_PIN_RE.fullmatch(p.pinfunction):
+            if (SUPPLY_NAME_RE.fullmatch(p.pinfunction) if by_name else kind(p).startswith("power_in")) and p.net and not _is_ground(p.net, board) and p.net not in own and not PUMP_PIN_RE.fullmatch(p.pinfunction) and not SENSE_PIN_RE.fullmatch(p.pinfunction) and not (half_bridge and p.pinfunction.upper() in ("VS", "VS1", "VS2", "VSA", "VSB")):
                 pins[p.net].append(p)
         for net, pads in pins.items():
             checked += 1
-            mine = [c for c, far in caps if c.net == net and any(n in own or _is_ground(n, board) for n in far)]
+            side = {n for p in pads for name, n in grounds.items() if re.search(r"\d$", name) and p.pinfunction[-1:] == name[-1]} if len(own) > 1 else set()  # VDD2 of an isolator belongs to GND2
+            mine = [c for c, far in caps if c.net == net and any(n in side if side else n in own or _is_ground(n, board) for n in far)]
             if not mine and net.startswith("unconnected-"):
                 print(f"REVIEW {fp.ref}: supply pin {pads[0].num} ({pads[0].pinfunction or '?'}) is connected to nothing: right only if the datasheet allows it")
                 continue
@@ -1532,7 +1543,8 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
             if far:
                 gap, pin, ref = max(far)
                 clamp = bool(re.search(r"\bTVS\b|\bESD\b|USBLC|SRV05|TPD\dE|PRTR", f"{fp.value} {about.get(fp.ref, '')}", re.I))
-                slow = clamp or len({p.num for p in fp.pads if p.num}) < 16 and gap <= 2 * args.max_mm  # an amplifier or a small regulator lives with it, a controller does not
+                fast = any(re.fullmatch(r"(SW|LX|PH|PHASE|BST|BOOT|VB|HB|HO|LO|HG|LG|GATE|OUT[HL]|DR[VN])_?\w?\d?", p.pinfunction, re.I) for p in fp.pads) or re.search(r"buck|boost|step-?(down|up)|switching|gate.?driver", about.get(fp.ref, ""), re.I)
+                slow = clamp or not fast and len({p.num for p in fp.pads if p.num}) < 16 and gap <= 2 * args.max_mm  # an amplifier lives with it; a controller and everything that switches do not
                 bad += not slow
                 print(f"{'REVIEW' if slow else 'VIOLATION'} {fp.ref} {_short(net, board)}: {len(far)} of {len(pads)} supply pin(s) too far, worst pin {pin}: nearest is {ref} at {gap:.1f} mm (> {args.max_mm:g} mm)")
     if not checked and board.footprints and not any(f.letter == "U" for f in board.footprints.values()):
@@ -1554,8 +1566,8 @@ def cmd_progress(args: argparse.Namespace) -> int:
     except (OSError, ET.ParseError) as exc:
         return _err(f"Netlist: {exc}")
     flag = lambda c, name: any((p.get("name") or "").lower() == name for p in c.findall("property"))
-    wanted = {c.get("ref", "") for c in root.iter("comp") if not flag(c, "exclude_from_board") and not SKIP_BBOX_RE.match(c.get("ref", ""))} if root is not None else set()
-    real = {r: f for r, f in board.footprints.items() if f.pads and not SKIP_BBOX_RE.match(r)}
+    wanted = {c.get("ref", "") for c in root.iter("comp") if not flag(c, "exclude_from_board") and not flag(c, "dnp") and not SKIP_BBOX_RE.match(c.get("ref", ""))} if root is not None else set()
+    real = {r: f for r, f in board.footprints.items() if f.pads and not SKIP_BBOX_RE.match(r) and "dnp" not in f.attrs}
     total = len(wanted | set(real))
     if not total:
         return _err("No part with pads on the board.")
@@ -1563,7 +1575,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
     parked = sorted(r for r, f in real.items() if xs and not any(min(xs) <= p.wx <= max(xs) and min(ys) <= p.wy <= max(ys) for p in f.pads))
     lacking = sorted(wanted - set(board.footprints))
     placed = total - len(parked) - len(lacking)
-    pads = Counter(net for f in real.values() for net in {(p.net, p.num, f.ref) for p in f.pads if p.net} for net in [net[0]])
+    pads = Counter(net for f in real.values() for net in {p.net for p in f.pads if p.net})  # two legs of one button are one end
     need = {n for n, k in pads.items() if k > 1}
     have = need & ({s.net for s in board.segments} | {v.net for v in board.vias} | {z.net for z in board.zones})
     copper = f"copper on {len(have)} of {len(need)} nets that join two or more pads"
@@ -1604,6 +1616,11 @@ def cmd_parity(args: argparse.Namespace) -> int:
     except (OSError, ET.ParseError) as exc:
         return _err(f"Netlist: {exc}")
     have = {(r, p.num): p.net for r, f in board.footprints.items() for p in f.pads if p.num and p.net}
+    twice: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for r, f in board.footprints.items():
+        for p in f.pads:
+            if p.num and p.net:
+                twice[r, p.num].add(p.net)
     both = [k for k in want if k in have]
     if not both:
         return _err("Board and netlist have no connected pad in common.")
@@ -1622,6 +1639,14 @@ def cmd_parity(args: argparse.Namespace) -> int:
     if bare:
         bad += 1
         print(f"VIOLATION no net on the board: {len(bare)} pad(s) that the schematic connects: {', '.join(bare[:10])}")
+    extra = sorted(".".join(k) for k, net in have.items() if k not in want and not lone(net) and k[0] in {r for r, _ in want})
+    if extra:
+        bad += 1
+        print(f"VIOLATION only on the board: {len(extra)} pad(s) have a net that the schematic does not know: {', '.join(extra[:10])}")
+    for (r, num), nets in sorted(twice.items()):
+        if len(nets) > 1:
+            bad += 1
+            print(f"VIOLATION pads of one number on different nets: {r}.{num}: {', '.join(sorted(_short(n) for n in nets))}")
     renamed = len({(want[k], have[k]) for k in both if want[k] != have[k] and not (lone(want[k]) and lone(have[k]))})
     if renamed and not bad:
         print(f"REVIEW {renamed} net(s) only have another name on the board; update the board from the schematic (F8) so that both say the same")
@@ -1633,7 +1658,7 @@ def cmd_netlist(args: argparse.Namespace) -> int:
     """A KiCad XML netlist made from the board file, for a schematic that the installed KiCad cannot open."""
     try:
         text = Path(args.board).read_text(encoding="utf-8")
-        nets = {int(m[1]): m[2] for m in re.finditer(r'^\s*\(net (\d+) "((?:[^"\\]|\\.)*)"\)', text, re.M)}
+        nets = {int(m[1]): m[2] for m in re.finditer(r'^\s*\(net (\d+) "?((?<=")(?:[^"\\]|\\.)*|[^\s()"]+)"?\)', text, re.M)}
         out, comps, sheets = ET.Element("export", version="E"), [], set()
         rows: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
         for tag, blk in iter_top_blocks(text, {"footprint", "module"}):
@@ -1660,7 +1685,8 @@ def cmd_netlist(args: argparse.Namespace) -> int:
                     ET.SubElement(comp, "property", name=name)
             comps.append(comp)
             seen = set()
-            named = plain_names([(str(p[1]), str((_child(p, "pinfunction") or ["", ""])[1])) for p in pads])
+            pins = [(str(p[1]), str((_child(p, "pinfunction") or ["", ""])[1])) for p in pads]
+            named = plain_names(pins) if _numbers_names(text) else [plain_name(fn) for _, fn in pins]
             for p, fn in zip(pads, named):
                 _, net = _resolve_net_node(_child(p, "net"), nets)
                 num = str(p[1])
@@ -1672,6 +1698,7 @@ def cmd_netlist(args: argparse.Namespace) -> int:
     if not comps or not rows:
         return _err("No part with a net on the board; there is nothing to make a netlist from.")
     design = ET.SubElement(out, "design")
+    ET.SubElement(design, "tool").text = "Eeschema 9.0 style, written by pcb_audit.py"  # the pin numbers are already taken off
     ET.SubElement(design, "source").text = f"{Path(args.board).name} (from the board, not from the schematic)"
     for k, name in enumerate(sorted(sheets), 1):
         ET.SubElement(design, "sheet", number=str(k), name=name, tstamps="/")
