@@ -262,7 +262,7 @@ def _check_hv_clearance(g: BoardGraph, board: Any, add) -> int:
     def at_chip(net_a: str, shape_a: list[Piece], net_b: str, shape_b: list[Piece], layer: str, gap: float, need: float) -> str:
         """The chip whose own pins on these nets are no further apart than `gap`, when both pieces of copper lie at those pins (1 mm) and come this close only there."""
         if (net_a, net_b) not in chip_pairs:
-            chip_pairs[net_a, net_b] = [(_shape_gap(a.outline, b.outline), ref, a, b) for ref, fp in board.footprints.items() if len(fp.pads) > 2 and re.match(r"(U|IC|Q)\d", ref)
+            chip_pairs[net_a, net_b] = [(_shape_gap(a.outline, b.outline), ref, a, b) for ref, fp in board.footprints.items() if len(fp.pads) > 2 and fp.letter in ("U", "Q")
                                         for a in fp.pads if a.net == net_a for b in fp.pads if b.net == net_b and set(a.layers) & set(b.layers)]
         def leaving(shape: list[Piece], pin: Any) -> list[Piece]:
             """The part of a track that is more than 2 mm away from the pin: there it could have been drawn further apart."""

@@ -31,7 +31,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from netlist_rules import GROUND, Uncheckable, _xml_flag, short
+from netlist_rules import GROUND, Uncheckable, _xml_flag, part_kind, read_xml, short
 
 READ_REF = re.compile(r"(U|IC|Q|D|K|J|P|CN|X|Y|T|PS|M|RN|DA)\d")
 STATES = ("ok", "wrong", "na", "open")
@@ -43,7 +43,7 @@ class Nets:
 
     def __init__(self, path: str) -> None:
         try:
-            root = ET.parse(path).getroot()
+            root = read_xml(path)
         except (OSError, ET.ParseError) as exc:
             raise Uncheckable(f"cannot read netlist {path}: {exc}") from exc
         self.part: dict[str, dict[str, Any]] = {}
@@ -62,6 +62,10 @@ class Nets:
         if not self.part or not self.pin:
             raise Uncheckable(f"{path} holds no parts or nets; is it a KiCad XML netlist?")
 
+    def kind(self, ref: str) -> str:
+        p = self.part.get(ref) or {"value": "", "footprint": ""}
+        return part_kind(ref, p["value"], p["footprint"], "", [self.pin[ref, a][1] for a in self.pads(ref)])
+
     def pads(self, ref: str) -> list[str]:
         return sorted((p for r, p in self.pin if r == ref), key=lambda p: (len(p), p))
 
@@ -76,7 +80,7 @@ class Nets:
         def onward(r: str) -> str:
             """Where a two-terminal part leads: a pull-up that became a pull-down is another circuit."""
             ends = {n for (q, _), (n, _) in self.pin.items() if q == r}
-            return f" to {short(next(iter(ends - {net})))}" if len(ends) == 2 and re.match(r"(R|L|C|D|F|FB)\d", r) else ""
+            return f" to {short(next(iter(ends - {net})))}" if len(ends) == 2 and self.kind(r) in ("R", "L", "C", "D", "F", "FB") else ""
 
         def pulled(r: str) -> str:
             """For a twin: a resistor to ground and one to the supply are different neighbours, two gate resistors are not."""
@@ -84,7 +88,7 @@ class Nets:
             return f" to {far}" if GROUND.match(far) or re.match(r"\+|V(CC|DD|BAT|BUS|SYS|IN|PP|AA)|\d+V\d*(_|$)", far, re.I) else ""
 
         # for a twin the name of the pin counts without its channel: OUT1 and OUT2 of one driver are the same kind of neighbour, K and A are not
-        two = lambda r: bool(re.match(r"(R|L|C|F|FB)\d", r))  # either way round is the same
+        two = lambda r: self.kind(r) in ("R", "L", "C", "F", "FB")  # either way round is the same
         show = lambda r, p: f"{r}.{p}={self.part.get(r, {}).get('value', '?')}" + onward(r) + ("(not fitted)" if self.part.get(r, {}).get("dnp") else "") if named else f"{re.sub(r'[0-9].*', '', r)}{'' if two(r) else '.' + (re.sub(r'[0-9]+', '', self.pin[r, p][1]) or p)}={self.part.get(r, {}).get('value', '?')}" + pulled(r) + ("(not fitted)" if self.part.get(r, {}).get("dnp") else "")
         return ", ".join(sorted(show(r, p) for r, p in rows if (r, p) != (ref, pad))) or "nothing"
 
@@ -92,7 +96,7 @@ class Nets:
 def draft(nets: Nets) -> dict[str, Any]:
     parts: dict[str, Any] = {}
     for ref in sorted(nets.part, key=lambda r: (re.sub(r"\d.*", "", r), int(re.search(r"\d+", r)[0]) if re.search(r"\d+", r) else 0)):
-        if READ_REF.match(ref) and nets.pads(ref):
+        if (READ_REF.match(ref) or nets.kind(ref) in ("U", "Q", "D", "J")) and nets.pads(ref):
             p = nets.part[ref]
             parts[ref] = {"value": p["value"], "footprint": p["footprint"], "datasheet": p["datasheet"], "facts": [],
                           "pins": {pad: {"name": nets.pin[ref, pad][1], "net": short(nets.pin[ref, pad][0]), "beside": nets.beside(ref, pad), "status": "open", "rule": "", "quote": "", "page": None} for pad in nets.pads(ref)}}
@@ -260,7 +264,7 @@ def check(data: dict[str, Any], nets: Nets, texts: Texts, graph: dict[str, Any] 
                     out.append(("VIOLATION", "false-quote", f"{ref}.{at}: '{str(p['quote'])[:80]}' is not in the datasheet text"))
                 else:
                     quotes += 1
-            elif state == "ok" and re.match(r"(U|IC|PS)\d", ref):
+            elif state == "ok" and nets.kind(ref) in ("U", "PS"):
                 unproved[ref].append(at)
     cut = lambda items: ", ".join(items[:8]) + (f" and {len(items) - 8} more" if len(items) > 8 else "")
     out += [("MISSING", "pins-open", f"{r} ({want[r]['value']}): {len(v)} of {len(want[r]['pins'])} pin(s) not read: {cut(v)}") for r, v in opened.items()]

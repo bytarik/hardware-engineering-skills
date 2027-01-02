@@ -15,6 +15,7 @@ import sys
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 
+from netlist_rules import plain_name, read_xml
 
 FIELDS = ("must_connect", "must_not_connect", "must_be_open")
 META = {"schema_version", "board", "pin_id_format", "note"}
@@ -41,7 +42,7 @@ def _is_dnp(comp: ET.Element) -> bool:
 
 def read_netlist(path: str):
     """Return (pin -> net set, net -> terminal list, pin -> real terminal set, dnp ref set)."""
-    root = ET.parse(path).getroot()
+    root = read_xml(path)
     dnp_refs = {(c.get("ref") or "").strip() for c in root.iter("comp") if _is_dnp(c) and (c.get("ref") or "").strip()}
     pin_nets: dict[str, set[str]] = defaultdict(set)
     pin_terms: dict[str, set[str]] = defaultdict(set)
@@ -66,6 +67,8 @@ def read_netlist(path: str):
 def resolve_nets(token: str, pin_nets, nets) -> set[str]:
     if token in pin_nets:
         return pin_nets[token]
+    if plain_name(token) in pin_nets:
+        return pin_nets[plain_name(token)]
     for cand in (token, "/" + token):
         if cand in nets:
             return {cand}
@@ -87,7 +90,7 @@ def check_structured(intent: dict, pin_nets, nets, pin_terms, dnp_refs: set[str]
             try:
                 reason = item.get("reason", "")
                 if field == "must_be_open":
-                    p = item["pin"]
+                    p = item["pin"] if item["pin"] in pin_terms else plain_name(item["pin"])
                     if p not in pin_terms:
                         raise Uncheckable(f"not found in netlist: {p}")
                     pref = p.split(".", 1)[0]

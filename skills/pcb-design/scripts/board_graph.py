@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from netlist_rules import GROUND, Uncheckable, _xml_flag, array_parts, is_ground, ohms, short
+from netlist_rules import GROUND, Uncheckable, _xml_flag, array_parts, is_ground, ohms, part_kind, plain_name, read_xml, short
 
 SCHEMA_VERSION = 1
 
@@ -187,6 +187,7 @@ class ComponentNode:
     sheet: str
     about: str
     sym: str = ""
+    letter: str = ""  # what kind of part it is when its name does not say so (IC2, FET1)
     pins: dict[str, PinData] = field(default_factory=dict)
     # Spec-provided fields (never duplicated from netlist):
     kind: str = ""
@@ -199,7 +200,7 @@ class ComponentNode:
     fields: dict[str, str] = field(default_factory=dict)
 
     def is_a(self, prefix: str) -> bool:
-        return bool(re.match(prefix + r"\d", self.ref))
+        return bool(re.match(prefix + r"\d", self.ref) or (self.letter and re.fullmatch(prefix, self.letter)))
 
     def rated_v(self) -> float | None:
         """Voltage rating: limits first, then the value ('10uF 50V'), then a symbol field such as 'Voltage' or 'min. 100V'."""
@@ -316,7 +317,7 @@ class BoardGraph:
         if not path.is_file():
             raise Uncheckable(f"netlist file not found: {path}")
         try:
-            root = ET.parse(path).getroot()
+            root = read_xml(path)
         except ET.ParseError as exc:
             raise Uncheckable(f"malformed XML netlist {path}: {exc}") from exc
         self.sheet_prefixes = sorted(
@@ -378,6 +379,9 @@ class BoardGraph:
                     one.pins[pad] = replace(cn.pins[pad], ref=one.ref)
                     row = self.nets[cn.pins[pad].net].terminals
                     row[row.index(cn.pins[pad])] = one.pins[pad]
+        for ref, cn in self.nodes.items():
+            if "@" not in ref:
+                cn.letter = part_kind(ref, cn.value, cn.footprint, cn.about, [p.fn for p in cn.pins.values()])
         # A net tie makes one conductor of two names (battery minus and GND): both are 0 V
         ties = [{p.net for p in c.pins.values()} for c in self.nodes.values() if c.is_a("NT") or re.search(r"net.?tie", f"{c.footprint} {c.sym}", re.I)]
         for _ in ties:
@@ -492,7 +496,7 @@ class BoardGraph:
             cn.kind = str(ndata.get("kind") or "")
             cn.source = str(ndata.get("source") or "").strip()
             cn.limits = dict(ndata.get("limits") or {})
-            cn.pin_specs = dict(ndata.get("pin_specs") or {})
+            cn.pin_specs = {plain_name(k): v for k, v in (ndata.get("pin_specs") or {}).items()}
             cn.i2c_addr = ndata.get("i2c_addr")
             for key, val in cn.limits.items():  # a negative time or charge, or 90 for 90 %, would erase a loss without a trace
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 0:
@@ -773,7 +777,7 @@ def check_c1_integrity(
                     f"{ref}: c_eff_uf={limits['c_eff_uf']:g} uF is higher than nominal '{cn.value}'")
         # Pin specs must reference actual pins or pin functions of this component
         pin_fns = {p.fn for p in cn.pins.values() if p.fn}
-        for pkey in (ndata.get("pin_specs") or {}):
+        for pkey in map(plain_name, ndata.get("pin_specs") or {}):
             if pkey not in cn.pins and pkey not in pin_fns and not any(re.fullmatch(pkey, fn, re.I) for fn in pin_fns):
                 add("VIOLATION", "board", "ghost-pin", f"nodes.{ref}.pin_specs.{pkey!r} matches no pin on {ref} in netlist")
 
@@ -1038,7 +1042,7 @@ def check_c1_integrity(
         counts = ("load", *LOGIC_BLOCK_TYPES)  # a chip in one of these is covered by the current of the block
         idle_by_block: dict[str, list[str]] = defaultdict(list)
         for r in active:
-            if r in used or r in helpers or not owners.get(r) or (re.match(r"(U|IC|Y|RT)\d", r) and any(by_name[n].get("type") in counts for n in owners[r])):
+            if r in used or r in helpers or not owners.get(r) or ((re.match(r"RT\d", r) or g.nodes[r].is_a("(U|Y)")) and any(by_name[n].get("type") in counts for n in owners[r])):
                 continue
             idle_by_block[owners[r][0]].append(r)
         for name, refs in idle_by_block.items():

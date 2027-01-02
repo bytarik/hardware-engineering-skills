@@ -4,7 +4,7 @@
 Uses Python 3.10+ standard library only. Streams past large (zone ...) blocks so
 13 MB+ boards scan in around one second.
 Subcommands: proximity, mounting-holes, density, trace-drop, board-mate, assembly-limits, via-budget, esd-ground,
-decoupling, noisy-plane, return-path, layout-diff.
+decoupling, noisy-plane, return-path, layout-diff, progress (how far an unfinished board is), parity (same connections as the schematic, whatever the nets are called), netlist (KiCad XML from the board file).
 Exit codes: 0 clean | 1 violation | 2 uncheckable (missing pin, corrupt file, disconnected net).
 """
 from __future__ import annotations
@@ -21,8 +21,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+from netlist_rules import part_kind, plain_name, plain_names, read_xml
+
 COPPER_LAYERS_ORDER = ("F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu", "B.Cu")
 SKIP_BBOX_RE = re.compile(r"^(H\d+|FID\d*|MH\d*|TP\d*)$", re.IGNORECASE)
+SENSE_PIN_RE = re.compile(r"V?O?_?(SNS|SENSE)\w*|V?FB\d?|VOUT_?S\w*", re.I)
+SUPPLY_NAME_RE = re.compile(r"V\+|\+VS|[ADP]?VDD\w*|[ADP]?VCC\w*|P?VIN\d?|VBAT\w?|VMOT|VM|VS\+?|VBUS|VSUP\w*", re.I)
+PUMP_PIN_RE = re.compile(r"V?CP\d?|CP[HLNP]\d?|CP\d?[+-]|V?B(OO)?ST\d?|BOOST\d?|V?BST_(BK|[A-D1-4])|C?BOOT\d?", re.I)  # their capacitor goes to the supply or the switch node, not to ground
+
+
+ROUND_BOARD_MM = 8.0  # radius above which an outline arc is a shape of its own
 
 
 @dataclass
@@ -54,6 +62,11 @@ class Footprint:
     deg: float
     pads: list[Pad] = field(default_factory=list)
     attrs: set[str] = field(default_factory=set)
+    value: str = ""
+
+    @property
+    def letter(self) -> str:
+        return part_kind(self.ref, self.value, self.lib_id, "", list({p.num: p.pinfunction for p in self.pads if p.num}.values()))
 
 
 @dataclass
@@ -520,6 +533,11 @@ def _collect_edge_graphic(
             edge_points.extend([tx(_f(s[1]), _f(s[2])), tx(_f(e[1]), _f(e[2]))])
     elif tag in ("gr_arc", "fp_arc"):
         s, m, e = _child(node, "start"), _child(node, "mid"), _child(node, "end")
+        turn = _child(node, "angle")
+        if s and e and not m and turn and len(s) >= 3 and len(e) >= 3:  # KiCad 5: centre, first point, and angle
+            cx, cy, dx, dy = _f(s[1]), _f(s[2]), _f(e[1]) - _f(s[1]), _f(e[2]) - _f(s[2])
+            at = lambda deg: ["", cx + dx * math.cos(math.radians(deg)) - dy * math.sin(math.radians(deg)), cy + dx * math.sin(math.radians(deg)) + dy * math.cos(math.radians(deg))]
+            s, m, e = at(0), at(_f(turn[1]) / 2), at(_f(turn[1]))
         if s and m and e and len(s) >= 3 and len(m) >= 3 and len(e) >= 3:
             ps = tx(_f(s[1]), _f(s[2]))
             pm = tx(_f(m[1]), _f(m[2]))
@@ -529,7 +547,8 @@ def _collect_edge_graphic(
                 edge_points.append(segs[0][0])
                 edge_points.extend(p2 for _, p2 in segs)
             sw = _arc_sweep_deg(ps, pm, pe)
-            if sw is not None and sw > 185.0:
+            # A rounded corner that bulges out is small; the arc of a round board is as large as the board itself
+            if sw is not None and sw > 185.0 and math.dist(ps, pe) / (2 * abs(math.sin(math.radians(sw / 2))) or 1e-9) < ROUND_BOARD_MM:
                 bad_arcs.append((pm[0], pm[1], sw))
     elif tag in ("gr_circle", "fp_circle"):
         c, e = _child(node, "center"), _child(node, "end")
@@ -556,7 +575,7 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
     if "(kicad_pcb" not in text[:200]:
         raise ValueError(f"Does not appear to be a KiCad PCB file: {path}")
 
-    wanted = {"layers", "setup", "net", "footprint", "segment", "arc", "via", "gr_line", "gr_arc", "gr_rect", "gr_poly", "gr_circle", "gr_curve"}
+    wanted = {"layers", "setup", "net", "footprint", "module", "segment", "arc", "via", "gr_line", "gr_arc", "gr_rect", "gr_poly", "gr_circle", "gr_curve"}
     if load_outer_zones or all_zone_layers:
         wanted.add("zone")
     copper_layers: list[str] = []
@@ -617,7 +636,7 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
                         _register_net(raw_nm, net_shorts)
                 except ValueError:
                     pass
-        elif tag == "footprint":
+        elif tag in ("footprint", "module"):  # KiCad 5 and older call it a module
             raw_fps.append(node)
         elif tag == "segment":
             sn, en, wn, ln, nn = (
@@ -707,7 +726,7 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
 
         attr_n = _child(node, "attr")
         fp_attrs = {str(x) for x in attr_n[1:] if isinstance(x, str)} if attr_n else set()
-        fp = Footprint(ref=ref, lib_id=lib_id, layer=fp_layer, fx=fx, fy=fy, deg=deg, attrs=fp_attrs)
+        fp = Footprint(ref=ref, lib_id=lib_id, layer=fp_layer, fx=fx, fy=fy, deg=deg, attrs=fp_attrs, value=next((str(p[2]) for tag in ("property", "fp_text") for p in _children(node, tag) if len(p) > 2 and str(p[1]).lower() == "value"), ""))
         fp_xform = lambda x, y, _fx=fx, _fy=fy, _d=deg: _pad_world_xy(_fx, _fy, _d, x, y)
         for el in node[1:]:
             if isinstance(el, list) and el and el[0] in ("fp_line", "fp_arc", "fp_rect", "fp_poly", "fp_circle", "fp_curve"):
@@ -754,6 +773,8 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
                 angle_deg=pdeg, layers=lset, net=net_name, attr=pattr, pinfunction=pfunc, pintype=ptype,
                 outline=outline, drill=drill_x, drill_y=drill_y,
             ))
+        for p, name in zip(fp.pads, plain_names([(p.num, p.pinfunction) for p in fp.pads])):
+            p.pinfunction = name
         if ref in footprints and ref not in duplicate_refs:
             duplicate_refs.append(ref)
         footprints[ref] = fp
@@ -822,7 +843,7 @@ def _find_pads(board: Board, pin_spec: str) -> list[Pad]:
     fp = board.footprints.get(ref)
     if not fp:
         return []
-    return [p for p in fp.pads if p.num == pnum or (p.pinfunction and p.pinfunction == pnum)]
+    return [p for p in fp.pads if p.num == pnum or (p.pinfunction and p.pinfunction == plain_name(pnum))]
 
 
 def _is_foreign_net(net: str, hole_net: str) -> bool:
@@ -1027,7 +1048,7 @@ def cmd_density(args: argparse.Namespace) -> int:
     for fp in sorted(board.footprints.values(), key=lambda f: f.ref):
         if SKIP_BBOX_RE.match(fp.ref) or "mountinghole" in fp.lib_id.lower() or "fiducial" in fp.lib_id.lower():
             continue
-        if not (x0 - 0.05 <= fp.fx <= x1 + 0.05 and y0 - 0.05 <= fp.fy <= y1 + 0.05):
+        if not any(x0 - 0.05 <= x <= x1 + 0.05 and y0 - 0.05 <= y <= y1 + 0.05 for x, y in [(p.wx, p.wy) for p in fp.pads] or [(fp.fx, fp.fy)]):  # a battery holder may hang over the edge
             outside.append(f"{fp.ref} ({fp.fx:.2f}, {fp.fy:.2f})")
             continue
         ci = min(nx - 1, max(0, int((fp.fx - x0) / g)))
@@ -1297,7 +1318,7 @@ def cmd_board_mate(args: argparse.Namespace) -> int:
     return 1 if fails else (2 if missing else 0)
 
 
-GROUND_RE = re.compile(r"(?!GND_?(?:FLT|FAULT|SENSE|DET|OK|LOSS))(?:(?:[ADPS]|PWR_|CHASSIS_)?GND(?:A|D|PWR|REF|S)?|VSSA?)(?:$|[_\d])", re.I)
+GROUND_RE = re.compile(r"(?!GND_?(?:FLT|FAULT|SENSE|DET|OK|LOSS))(?:(?:[ADPS]|(?!SW)[A-Z0-9]+_)?GND(?:A|D|PWR|REF|S)?|VSSA?|EARTH)(?:$|[_\d])", re.I)
 
 
 def _short(net: str, board: Board | None = None) -> str:
@@ -1382,7 +1403,7 @@ def cmd_assembly_limits(args: argparse.Namespace) -> int:
         print("VIOLATION " + ln)
     big = sorted(
         (edge(f.fx, f.fy), f.ref) for f in board.footprints.values()
-        if f.ref.startswith("C") and re.search(r"_(0805|1206|1210|1812|2220)_", f.lib_id) and edge(f.fx, f.fy) < args.mlcc_edge_mm
+        if f.letter == "C" and re.search(r"_(0805|1206|1210|1812|2220)_", f.lib_id) and edge(f.fx, f.fy) < args.mlcc_edge_mm
     )
     if big:
         print(f"REVIEW MLCC within {args.mlcc_edge_mm:g} mm of an edge (cracks if that edge is a break line): " + ", ".join(f"{r} {d:.1f}" for d, r in big[:10]))
@@ -1459,30 +1480,42 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
     board = _load_checked(args.board)
     if isinstance(board, str):
         return _err(board)
-    caps = []
+    caps: list[tuple[Pad, set[str]]] = []  # (pad, nets at the other end)
     for fp in board.footprints.values():
-        if "dnp" in fp.attrs:
-            continue
-        if re.match(r"C\d", fp.ref) and any(_is_ground(p.net, board) for p in fp.pads):
-            caps += [p for p in fp.pads if p.net and not _is_ground(p.net, board)]
+        if "dnp" not in fp.attrs and fp.letter == "C":
+            caps += [(p, {q.net for q in fp.pads if q.net and q.net != p.net}) for p in fp.pads if p.net]
     types: dict[tuple[str, str], str] = {}
+    about: dict[str, str] = {}
     if args.netlist:
         try:
-            root = ET.parse(args.netlist).getroot()
+            root = read_xml(args.netlist)
         except (OSError, ET.ParseError) as exc:
             return _err(f"Netlist: {exc}")
         types = {(d.get("ref", ""), d.get("pin", "")): d.get("pintype") or "" for d in root.iter("node")}
+        about = {c.get("ref", ""): (lib.get("description") or "") if (lib := c.find("libsource")) is not None else "" for c in root.iter("comp")}
     checked = bad = 0
     for fp in sorted(board.footprints.values(), key=lambda f: f.ref):
-        if "dnp" in fp.attrs or not re.match(r"(U|IC)\d", fp.ref):
+        if "dnp" in fp.attrs or fp.letter != "U":
             continue
         pins: dict[str, list[Pad]] = defaultdict(list)
+        kind = lambda p: types.get((fp.ref, p.num)) or p.pintype
+        own = {p.net for p in fp.pads if p.net and re.fullmatch(r"[ADP]?GND\w*|VSS\w?|V?IN-|RTN", p.pinfunction, re.I)}  # an isolated side has a ground of another name
+        by_name = not any(kind(p).startswith("power_in") for p in fp.pads)  # many makers deliver symbols whose pins are all "passive"
         for p in fp.pads:
-            if (types.get((fp.ref, p.num)) or p.pintype).startswith("power_in") and p.net and not _is_ground(p.net, board):
+            if (SUPPLY_NAME_RE.fullmatch(p.pinfunction) if by_name else kind(p).startswith("power_in")) and p.net and not _is_ground(p.net, board) and p.net not in own and not PUMP_PIN_RE.fullmatch(p.pinfunction) and not SENSE_PIN_RE.fullmatch(p.pinfunction):
                 pins[p.net].append(p)
         for net, pads in pins.items():
             checked += 1
-            mine = [c for c in caps if c.net == net]
+            mine = [c for c, far in caps if c.net == net and any(n in own or _is_ground(n, board) for n in far)]
+            if not mine and net.startswith("unconnected-"):
+                print(f"REVIEW {fp.ref}: supply pin {pads[0].num} ({pads[0].pinfunction or '?'}) is connected to nothing: right only if the datasheet allows it")
+                continue
+            if not mine and re.search(r"\bTVS\b|\bESD\b|USBLC|SRV05|TPD\dE|PRTR", f"{fp.value} {about.get(fp.ref, '')}", re.I):
+                print(f"REVIEW {fp.ref} {_short(net, board)}: no capacitor to ground at the supply pin of this ESD array; most datasheets ask for 100 nF, so that a strike on a data line does not lift the supply")
+                continue
+            if not mine and re.search(r"surge|ideal diode|hot.?swap|reverse (supply|polarity|voltage)|\bUV/OV\b", about.get(fp.ref, ""), re.I):
+                print(f"REVIEW {fp.ref} {_short(net, board)}: no capacitor to ground. Parts that stop surges and reversed supplies are often used without one: see its datasheet, and check the overshoot when the cable is plugged in")
+                continue
             if not mine:
                 bad += 1
                 print(f"VIOLATION {fp.ref} {_short(net, board)}: no capacitor to ground on this net")
@@ -1497,13 +1530,160 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
                 if gap > args.max_mm:
                     far.append((gap, p.num, ref))
             if far:
-                bad += 1
                 gap, pin, ref = max(far)
-                print(f"VIOLATION {fp.ref} {_short(net, board)}: {len(far)} of {len(pads)} supply pin(s) too far, worst pin {pin}: nearest is {ref} at {gap:.1f} mm (> {args.max_mm:g} mm)")
+                clamp = bool(re.search(r"\bTVS\b|\bESD\b|USBLC|SRV05|TPD\dE|PRTR", f"{fp.value} {about.get(fp.ref, '')}", re.I))
+                slow = clamp or len({p.num for p in fp.pads if p.num}) < 16 and gap <= 2 * args.max_mm  # an amplifier or a small regulator lives with it, a controller does not
+                bad += not slow
+                print(f"{'REVIEW' if slow else 'VIOLATION'} {fp.ref} {_short(net, board)}: {len(far)} of {len(pads)} supply pin(s) too far, worst pin {pin}: nearest is {ref} at {gap:.1f} mm (> {args.max_mm:g} mm)")
+    if not checked and board.footprints and not any(f.letter == "U" for f in board.footprints.values()):
+        print("DECOUPLING: there is no chip (U, IC) on this board, so nothing needs a capacitor beside it")
+        return 0
     if not checked:
         return _err("No IC pad has pin type 'power_in' (pass --netlist netlist.xml, or update the PCB from the schematic).")
     print(f"DECOUPLING: {checked} supply net(s) at ICs | violations: {bad} | straight-line distance only: check loop and vias by eye")
     return 1 if bad else 0
+
+
+def cmd_progress(args: argparse.Namespace) -> int:
+    """How far an unfinished board is, and what comes next."""
+    board = _load_checked(args.board, need_nets=False, all_zone_layers=True)
+    if isinstance(board, str):
+        return _err(board)
+    try:
+        root = read_xml(args.netlist) if args.netlist else None
+    except (OSError, ET.ParseError) as exc:
+        return _err(f"Netlist: {exc}")
+    flag = lambda c, name: any((p.get("name") or "").lower() == name for p in c.findall("property"))
+    wanted = {c.get("ref", "") for c in root.iter("comp") if not flag(c, "exclude_from_board") and not SKIP_BBOX_RE.match(c.get("ref", ""))} if root is not None else set()
+    real = {r: f for r, f in board.footprints.items() if f.pads and not SKIP_BBOX_RE.match(r)}
+    total = len(wanted | set(real))
+    if not total:
+        return _err("No part with pads on the board.")
+    xs, ys = [p[0] for p in board.edge_points], [p[1] for p in board.edge_points]
+    parked = sorted(r for r, f in real.items() if xs and not any(min(xs) <= p.wx <= max(xs) and min(ys) <= p.wy <= max(ys) for p in f.pads))
+    lacking = sorted(wanted - set(board.footprints))
+    placed = total - len(parked) - len(lacking)
+    pads = Counter(net for f in real.values() for net in {(p.net, p.num, f.ref) for p in f.pads if p.net} for net in [net[0]])
+    need = {n for n, k in pads.items() if k > 1}
+    have = need & ({s.net for s in board.segments} | {v.net for v in board.vias} | {z.net for z in board.zones})
+    copper = f"copper on {len(have)} of {len(need)} nets that join two or more pads"
+    if placed < 0.9 * total or not xs:
+        state, todo = "not placed", 1
+    elif len(have) < 0.1 * len(need):
+        state, todo = "placed, not routed", 2
+    elif len(have) < len(need):
+        state, todo = "partly routed", 2
+    else:
+        state, todo = "routed, parts missing", 0
+    if not todo and not parked and not lacking:
+        print(f"STAGE routed: {total} parts, {copper}; open connections inside a net are a matter for DRC")
+        return 0
+    many = lambda items: ", ".join(items[:8]) + (f" and {len(items) - 8} more" if len(items) > 8 else "")
+    print(f"STAGE {state}: {placed} of {total} parts are inside the outline, {copper}" if placed < total else f"STAGE {state}: {total} parts are inside the outline, {copper}")
+    if not xs:
+        print("    there is no board outline yet")
+    if lacking:
+        print(f"    not on the board at all: {many(lacking)}")
+    if parked:
+        print(f"    beside the outline: {many(parked)}")
+    if not todo:
+        return 2
+    print("NEXT 1. schematic: ERC, wiring, calculation, and pins must be settled first; a change there undoes copper")
+    print("NEXT 2. placement: " + ("outline, holes, and connectors, then " if todo == 1 else "") + "the input loop and the capacitors of each converter and chip, courtyards, screws, height")
+    print("NEXT 3. routing: power and its return, then clocks and sense lines, then the rest; open connections are expected until then, every other DRC finding is not")
+    return 2
+
+
+def cmd_parity(args: argparse.Namespace) -> int:
+    """Board and schematic join the same pads. Names alone do not count: an older KiCad or an import names nets differently."""
+    board = _load_checked(args.board)
+    if isinstance(board, str):
+        return _err(board)
+    try:
+        want = {(d.get("ref", ""), d.get("pin", "")): n.get("name") or "" for n in read_xml(args.netlist).iter("net") for d in n.iter("node")}
+    except (OSError, ET.ParseError) as exc:
+        return _err(f"Netlist: {exc}")
+    have = {(r, p.num): p.net for r, f in board.footprints.items() for p in f.pads if p.num and p.net}
+    both = [k for k in want if k in have]
+    if not both:
+        return _err("Board and netlist have no connected pad in common.")
+    lone = lambda net: net.lower().startswith("unconnected-")
+    bad = 0
+    for side, mine, other, text in (("board", have, want, "joined on the board, apart in the schematic"), ("schematic", want, have, "joined in the schematic, apart on the board")):
+        groups: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+        for k in both:
+            if not lone(mine[k]):
+                groups[mine[k]][other[k]].append(".".join(k))
+        for net, split in sorted(groups.items()):
+            if len(split) > 1:
+                bad += 1
+                print(f"VIOLATION {text}: {_short(net)}: " + " | ".join(f"{_short(n)}: {', '.join(p[:4])}" + (f" and {len(p) - 4} more" if len(p) > 4 else "") for n, p in sorted(split.items(), key=lambda t: -len(t[1]))[:4]))
+    bare = sorted(".".join(k) for k, net in want.items() if k not in have and not lone(net) and k[0] in board.footprints and any(p.num == k[1] for p in board.footprints[k[0]].pads))
+    if bare:
+        bad += 1
+        print(f"VIOLATION no net on the board: {len(bare)} pad(s) that the schematic connects: {', '.join(bare[:10])}")
+    renamed = len({(want[k], have[k]) for k in both if want[k] != have[k] and not (lone(want[k]) and lone(have[k]))})
+    if renamed and not bad:
+        print(f"REVIEW {renamed} net(s) only have another name on the board; update the board from the schematic (F8) so that both say the same")
+    print(f"PARITY: {len(both)} pads compared | contradictions: {bad} | renamed nets: {renamed}")
+    return 1 if bad else 0
+
+
+def cmd_netlist(args: argparse.Namespace) -> int:
+    """A KiCad XML netlist made from the board file, for a schematic that the installed KiCad cannot open."""
+    try:
+        text = Path(args.board).read_text(encoding="utf-8")
+        nets = {int(m[1]): m[2] for m in re.finditer(r'^\s*\(net (\d+) "((?:[^"\\]|\\.)*)"\)', text, re.M)}
+        out, comps, sheets = ET.Element("export", version="E"), [], set()
+        rows: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+        for tag, blk in iter_top_blocks(text, {"footprint", "module"}):
+            node = _tokenize_sexp(blk)
+            props = {str(p[1]): str(p[2]) for p in _children(node, "property") if len(p) > 2} | {str(p[1]).capitalize(): str(p[2]) for p in _children(node, "fp_text") if len(p) > 2 and str(p[1]) in ("reference", "value")}
+            ref, attrs, pads = props.get("Reference", ""), {str(x) for x in (_child(node, "attr") or [])[1:]}, _children(node, "pad")
+            if not ref or "board_only" in attrs or not any(_child(p, "net") for p in pads):
+                continue
+            one = lambda key: str((_child(node, key) or ["", ""])[1])
+            comp = ET.Element("comp", ref=ref)
+            for key, val in (("value", props.get("Value", "")), ("footprint", str(node[1])), ("datasheet", props.get("Datasheet", ""))):
+                ET.SubElement(comp, key).text = val
+            fields = ET.SubElement(comp, "fields")
+            for key, val in props.items():
+                if key not in ("Reference", "Value", "Footprint", "Datasheet", "Description"):
+                    ET.SubElement(fields, "field", name=key).text = val
+            ET.SubElement(comp, "libsource", lib="", part="", description=props.get("Description", "") or one("descr"))
+            sheet = one("sheetname") or "/"
+            sheets.add(sheet)
+            ET.SubElement(comp, "sheetpath", names=sheet, tstamps="/")
+            ET.SubElement(comp, "tstamps").text = one("path").rsplit("/", 1)[-1]
+            for name, key in (("dnp", "dnp"), ("exclude_from_bom", "exclude_from_bom")):
+                if key in attrs:
+                    ET.SubElement(comp, "property", name=name)
+            comps.append(comp)
+            seen = set()
+            named = plain_names([(str(p[1]), str((_child(p, "pinfunction") or ["", ""])[1])) for p in pads])
+            for p, fn in zip(pads, named):
+                _, net = _resolve_net_node(_child(p, "net"), nets)
+                num = str(p[1])
+                if net and num and num not in seen:
+                    seen.add(num)
+                    rows[_decode_pcb_net(net)].append((ref, num, fn, str((_child(p, "pintype") or ["", ""])[1])))
+    except (OSError, UnicodeError, ValueError, IndexError) as exc:
+        return _err(str(exc))
+    if not comps or not rows:
+        return _err("No part with a net on the board; there is nothing to make a netlist from.")
+    design = ET.SubElement(out, "design")
+    ET.SubElement(design, "source").text = f"{Path(args.board).name} (from the board, not from the schematic)"
+    for k, name in enumerate(sorted(sheets), 1):
+        ET.SubElement(design, "sheet", number=str(k), name=name, tstamps="/")
+    ET.SubElement(out, "components").extend(sorted(comps, key=lambda c: c.get("ref", "")))
+    box = ET.SubElement(out, "nets")
+    for code, (name, pins) in enumerate(sorted(rows.items()), 1):
+        net = ET.SubElement(box, "net", code=str(code), name=name)
+        for ref, num, fn, typ in pins:
+            ET.SubElement(net, "node", ref=ref, pin=num, **({"pinfunction": fn} if fn else {}), **({"pintype": typ} if typ else {}))
+    Path(args.out).write_bytes(ET.tostring(out, encoding="utf-8", xml_declaration=True))
+    print(f"NETLIST {args.out}: {len(comps)} parts, {len(rows)} nets, made from the board file: what the schematic says beyond it is not in here")
+    return 0
 
 
 def cmd_noisy_plane(args: argparse.Namespace) -> int:
@@ -1987,6 +2167,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_k.add_argument("--pairs", required=True, help="Connector pairs: J1:J2,J3:J4")
     p_k.add_argument("--tol-mm", type=float, default=0.15, help="Allowable misalignment (default 0.15 mm)")
     p_k.set_defaults(func=cmd_board_mate)
+
+    p_p = sub.add_parser("progress", help="How far an unfinished board is: placed, partly routed, routed; exit code 2 until every net has copper.")
+    p_p.add_argument("board", help=".kicad_pcb")
+    p_p.add_argument("--netlist", help="Netlist XML: parts that are not on the board yet count as not placed")
+    p_p.set_defaults(func=cmd_progress)
+
+    p_q = sub.add_parser("parity", help="Board and schematic join the same pads, whatever the nets are called.")
+    p_q.add_argument("board", help=".kicad_pcb")
+    p_q.add_argument("netlist", help="Netlist XML exported from the schematic")
+    p_q.set_defaults(func=cmd_parity)
+
+    p_n = sub.add_parser("netlist", help="Write a KiCad XML netlist from the board file (for a schematic of a newer KiCad, or without kicad-cli).")
+    p_n.add_argument("board", help=".kicad_pcb")
+    p_n.add_argument("--out", required=True, help="Netlist XML to write")
+    p_n.set_defaults(func=cmd_netlist)
 
     return ap
 

@@ -3,7 +3,8 @@
 
 Usage: run_checks.py design/checks.json [--out design/gates/checks] [--jobs 4]
        run_checks.py <project folder> [--board PATH] [--out design/gates/checks]     everything that can be checked without a config
-With a folder it scans the project, exports netlist, ERC, and DRC with kicad-cli, runs every check that needs no hand-written input,
+A folder with several boards gets the whole round for each of them, and connectors that carry the same nets on two boards are compared pin by pin.
+For a board in the making the first lines say how far it is and what comes next. With a folder it scans the project, exports netlist, ERC, and DRC with kicad-cli, runs every check that needs no hand-written input,
 adds design/board-graph.json, ledger.json, intent.json, and change-plan.json + baseline.xml where they exist, and names what was NOT checked.
 What could have been checked and was not (no kicad-cli, no board graph, no ledger) makes exit code 2.
 checks.json (paths are relative to --root, default: current directory):
@@ -26,10 +27,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from drc_audit import find_kicad_cli
+from drc_audit import find_kicad_cli, written_by_newer
+from netlist_rules import Netlist, Uncheckable, short
 from project_scan import CLASS_FLOOR, ERROR_RULES, HARD_RULES, RULE_FLOOR
 
 HERE = Path(__file__).resolve().parent
+KICAD_SECONDS = 180
+MAX_BOARDS = 6  # more than this is a library or a collection, not one product
 ALLOWED = {"pcb_audit.py", "drc_audit.py", "intent_check.py", "gerber_audit.py", "netlist_rules.py", "copper_solver.py", "assembly_prep.py", "gate_state.py", "board_graph.py", "project_scan.py", "ledger.py"}
 LEVEL = [
     (re.compile(r"^\s*(VIOLATION|UNDER-WASHER|OUT-OF-BOARD|MISMATCH|ERROR:|\[(ERROR|UNCONNECTED|PARITY)\])"), "error"),
@@ -61,6 +65,17 @@ def run_one(item: dict, root: Path, timeout: float) -> dict:
     return {"name": name, "command": cmd, "state": state, "seconds": round(time.monotonic() - t, 2), "findings": found, "output": lines}
 
 
+def kicad_job(cmd: list[str], start=subprocess.run) -> tuple[str, str]:
+    """(name of the report, what kicad-cli complained about)"""
+    name = Path(cmd[cmd.index("-o") + 1]).stem
+    try:
+        r = start(cmd, capture_output=True, timeout=KICAD_SECONDS)
+    except subprocess.TimeoutExpired:  # seen with an old board file; the other checks must go on
+        return name, f"no answer within {KICAD_SECONDS} s; open the file in KiCad, save it, and try again"
+    words = b" ".join(x for x in (getattr(r, "stdout", b""), getattr(r, "stderr", b"")) if x).decode("utf-8", errors="replace").split()
+    return name, " ".join(words)[-160:] if r.returncode else ""
+
+
 def to_sarif(results: list[dict], board: str) -> dict:
     items = [
         {"ruleId": r["name"], "level": f["level"], "message": {"text": f["text"]},
@@ -85,7 +100,7 @@ def strict_project(pro_file: Path) -> tuple[dict, bool, bool] | None:
         changed = []
         for part, hidden in ((ds, "drc_exclusions"), (erc, "erc_exclusions")):
             sev = part.setdefault("rule_severities", {})
-            off = [k for k, v in sev.items() if (v == "ignore" and k in HARD_RULES) or (v == "warning" and k in ERROR_RULES)]
+            off = [k for k, v in sev.items() if (v == "ignore" and k in HARD_RULES) or (v == "warning" and k in ERROR_RULES | {"pin_to_pin"})]
             sev.update({k: "error" for k in off})
             changed.append(bool(off or part.get(hidden)))
             part[hidden] = []
@@ -136,6 +151,64 @@ def only_new(strict: Path, before: Path) -> None:
     strict.write_text(json.dumps(data), encoding="utf-8")
 
 
+def condense(findings: list[dict]) -> list[str]:
+    """One line per kind of finding, so that 200 open connections do not bury one short circuit."""
+    kinds: dict[str, list[str]] = {}
+    for f in findings:
+        kinds.setdefault((re.match(r"\W*[A-Z][A-Z /-]*\]?(?:\s*\[?[a-z][\w-]*(?=[\]:( ]))?", f["text"]) or [f["text"][:12]])[0], []).append(f["text"])
+    return [texts[0][:200] + (f"  (and {len(texts) - 1} more of this kind)" if len(texts) > 1 else "") for texts in kinds.values()]
+
+
+def find_mates(nets: dict[str, Path]) -> list[tuple[str, str, str, str, int, int]]:
+    """Connector pairs of two boards whose pins carry mostly the same net names: (board, ref, board, ref, same, pins)."""
+    plugs: dict[str, dict[str, dict[str, str]]] = {}
+    for name, xml in nets.items():
+        try:
+            d = Netlist(str(xml))
+        except (Uncheckable, OSError, ValueError):
+            continue
+        plugs[name] = {r: {p: short(n) for p, (n, _, _) in d.pins[r].items()} for r in d.value if d.is_a(r, "(J|P|CN|X)") and len(d.pins.get(r, ())) >= 4}
+    out, names = [], list(plugs)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            pairs = [(sum(x[p] == y[p] and not x[p].startswith("unconnected") for p in x if p in y), r, s, len(x)) for r, x in plugs[a].items() for s, y in plugs[b].items()
+                     if set(x) == set(y) and len({x[p] for p in x if x[p] == y[p]}) >= 3]
+            used: set[str] = set()
+            for same, r, s, n in sorted(pairs, key=lambda t: (-t[0], t[1], t[2])):
+                if same >= 0.6 * n and r not in used and f"/{s}" not in used:
+                    used |= {r, f"/{s}"}
+                    out.append((a, r, b, s, same, n))
+    return out
+
+
+def all_configs(folder: Path, board: str | None, work: Path) -> dict:
+    """auto_config for the one board, or for each of several, with the connectors between them."""
+    if not board:
+        subprocess.run([sys.executable, "-B", str(HERE / "project_scan.py"), str(folder), "--out", str(work / "all.json")], capture_output=True, timeout=120)
+        found = [b["board"] for b in json.loads((work / "all.json").read_text(encoding="utf-8"))["boards"]] if (work / "all.json").is_file() else []
+    if board or not 1 < len(found) <= MAX_BOARDS:
+        return auto_config(folder, board, work)
+    stems = [Path(f).stem for f in found]
+    names = {f: s if stems.count(s) == 1 else Path(f).with_suffix("").as_posix() for f, s in zip(found, stems)}
+    cfg: dict = {"board": str(folder), "checks": [], "undone": [], "not_checked": [], "stage": []}
+    nets, wiring = {}, {}
+    for k, f in enumerate(found):
+        (work / str(k)).mkdir()
+        one = auto_config(folder, f, work / str(k))
+        for c in one["checks"]:
+            if c["name"] == "wiring":
+                nets[names[f]], wiring[names[f]] = Path(c["run"][1]), c["run"]
+            cfg["checks"].append({**c, "name": f"{names[f]}: {c['name']}"})
+        cfg["undone"] += [f"{names[f]}: {t}" for t in one["undone"]]
+        cfg["stage"] += [f"{names[f]}: {t}" for t in one["stage"]]
+        cfg["not_checked"] += [t for t in one["not_checked"] if t not in cfg["not_checked"]]
+    for a, r, b, s, same, n in find_mates(nets):
+        cfg["stage"].append(f"MATES {a} {r} = {b} {s}: {same} of {n} pins carry the same net; position and side: pcb_audit.py board-mate")
+        wiring[a] += ["--mate", str(nets[b]), f"{r}:{s}"]
+        wiring[b] += ["--mate", str(nets[a]), f"{s}:{r}"]
+    return cfg
+
+
 def auto_config(folder: Path, board: str | None, work: Path) -> dict:
     """The checks a project allows, and under 'not_checked' what stays open."""
     scan_cmd = ["project_scan.py", str(folder), "--out", str(work / "intake.json")] + (["--board", board] if board else [])
@@ -153,6 +226,7 @@ def auto_config(folder: Path, board: str | None, work: Path) -> dict:
         raise ValueError(f"{len(found)} boards could be meant ({', '.join(found) or 'none'}); name one with --board")
     pcb = (folder / plans[0]).with_suffix(".kicad_pcb") if not found else Path(board).resolve() if board and Path(board).is_file() else folder / found[0]
     sch, net = pcb.with_suffix(".kicad_sch"), work / "netlist.xml"
+    script = lambda *a: subprocess.run([sys.executable, "-B", str(HERE / a[0]), *a[1:]], capture_output=True, timeout=120)
     cli = find_kicad_cli()
     if cli is None:
         undone.append("ERC, DRC, and the netlist: kicad-cli is not installed")
@@ -167,19 +241,40 @@ def auto_config(folder: Path, board: str | None, work: Path) -> dict:
         if strict_sch:
             jobs.append([cli, "sch", "erc", "--format", "json", "--severity-all", "-o", str(work / "strict-erc.json"), str(strict_sch)])
         with ThreadPoolExecutor(4) as pool:
-            list(pool.map(lambda c: subprocess.run(c, capture_output=True, timeout=300), jobs))
+            said = dict(pool.map(lambda c: kicad_job(c, subprocess.run), jobs))
+        if net.is_file() and "<comp " not in net.read_text(encoding="utf-8", errors="replace"):
+            net.unlink()  # the schematic shows no part: its sheets are missing
+        made = {"drc": pcb, "erc": sch}
+        why = {}
+        if any(not (work / f"{k}.json").is_file() for k in made):
+            have = subprocess.run([cli, "version"], capture_output=True, timeout=60).stdout.decode("utf-8", errors="replace").strip()
+            why = {k: f"the file was written by KiCad {v}, this kicad-cli is {have}: run it with KiCad {v}" for k, f in made.items() if (v := written_by_newer(f, have))}
         project = ["--project", str(pcb.with_suffix(".kicad_pro"))] if pcb.with_suffix(".kicad_pro").is_file() else []
+        same = []
+        if found and net.is_file():
+            same = ["--same-nets"] if script("pcb_audit.py", "parity", str(pcb), str(net)).returncode == 0 else []
+            checks.append({"name": "connections", "run": ["pcb_audit.py", "parity", str(pcb), str(net)]})
         for kind in ("drc", "erc") if found else ("erc",):
             if (work / f"{kind}.json").is_file():
-                checks.append({"name": kind, "run": ["drc_audit.py", kind, str(work / f"{kind}.json"), *project]})
+                checks.append({"name": kind, "run": ["drc_audit.py", kind, str(work / f"{kind}.json"), *project, *(same if kind == "drc" else [])]})
             else:
-                undone.append(f"{kind.upper()}: kicad-cli wrote no report, the file may be damaged")
+                undone.append(f"{kind.upper()}: " + ("there is no schematic with the name of this board" if kind == "erc" and not sch.is_file() else f"kicad-cli wrote no report, {why.get(kind) or 'it said: ' + (said.get(kind) or 'nothing')}"))
         for kind, copy in (("drc", strict_pcb), ("erc", strict_sch)):
             if copy and (work / f"strict-{kind}.json").is_file():
                 only_new(work / f"strict-{kind}.json", work / f"{kind}.json")
                 checks.append({"name": f"{kind} with the switched-off rules on", "run": ["drc_audit.py", kind, str(work / f"strict-{kind}.json")]})
-            elif copy:
+            elif copy and (work / f"{kind}.json").is_file():
                 undone.append(f"{kind.upper()} with the switched-off rules on: kicad-cli wrote no report")
+    if found and not net.is_file():
+        script("pcb_audit.py", "netlist", str(pcb), "--out", str(net))
+        if net.is_file():
+            undone.append("netlist: made from the board file, because kicad-cli gave none; what the schematic says beyond the board is not checked")
+    stage: list[str] = []
+    if found:
+        said = script("pcb_audit.py", "progress", str(pcb), *(["--netlist", str(net)] if net.is_file() else []))
+        stage = [ln.rstrip() for ln in said.stdout.decode("utf-8", errors="replace").splitlines()] if said.returncode == 2 else []
+        if stage:
+            undone.append(f"layout: {stage[0].removeprefix('STAGE ')}")
     checks += [] if not found else [{"name": "outline", "run": ["pcb_audit.py", "density", str(pcb), "--max-cell-pct", "1e9"]}, {"name": "decoupling", "run": ["pcb_audit.py", "decoupling", str(pcb), *(["--netlist", str(net)] if net.is_file() else [])]}, {"name": "screws", "run": ["pcb_audit.py", "mounting-holes", str(pcb), "--allow-no-holes"]}]
     have = {n: next((p for p in (folder / "design" / n, pcb.parent / "design" / n, pcb.parent / n) if p.is_file()), None) for n in ("board-graph.json", "ledger.json", "intent.json", "change-plan.json", "baseline.xml", "baseline.kicad_pcb")}
     if have["baseline.kicad_pcb"] and found:
@@ -200,7 +295,7 @@ def auto_config(folder: Path, board: str | None, work: Path) -> dict:
     undone += [text for name, text in (("board-graph.json", "voltages, currents, heat, and ratings: no design/board-graph.json (board_graph.py draft)"),
                                             ("ledger.json", "pins against the datasheets: no design/ledger.json (ledger.py draft)")) if not have[name]]
     open_points += ["loop stability, EMC, mechanics, firmware, and the datasheets themselves: no script judges them", "fabrication files: run drc_audit.py gerber-match and bom-cpl-match on the package that is sent"]
-    return {"board": str(pcb), "checks": checks, "not_checked": open_points, "undone": undone}
+    return {"board": str(pcb), "checks": checks, "not_checked": open_points, "undone": undone, "stage": stage}
 
 
 def main() -> int:
@@ -208,7 +303,7 @@ def main() -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("config", help="checks.json, or a project folder")
+    ap.add_argument("config", help="checks.json, a project folder, or a .kicad_pcb")
     ap.add_argument("--board", help="With a folder: the board to check when it holds several")
     ap.add_argument("--root", default=".", help="Project folder that relative paths refer to")
     ap.add_argument("--out", help="Report path prefix; writes <out>.json and <out>.sarif")
@@ -217,7 +312,9 @@ def main() -> int:
     args = ap.parse_args()
     with tempfile.TemporaryDirectory() as work:
         try:
-            cfg = auto_config(Path(args.config).resolve(), args.board, Path(work)) if Path(args.config).is_dir() else json.loads(Path(args.config).read_text(encoding="utf-8"))
+            if Path(args.config).suffix == ".kicad_pcb" and Path(args.config).is_file():  # a board file stands for its folder
+                args.board, args.config = str(Path(args.config).resolve()), str(Path(args.config).resolve().parent)
+            cfg = all_configs(Path(args.config).resolve(), args.board, Path(work)) if Path(args.config).is_dir() else json.loads(Path(args.config).read_text(encoding="utf-8"))
             checks = cfg["checks"]
             if not isinstance(checks, list) or not checks:
                 raise ValueError("'checks' is empty")
@@ -235,12 +332,15 @@ def main() -> int:
             return 2
         with ThreadPoolExecutor(max(1, args.jobs)) as pool:  # each check is its own process, so threads are enough
             results = list(pool.map(lambda c: run_one(c, root, args.timeout), checks))
+    for text in cfg.get("stage") or []:
+        print(text)
     for r in results:
         print(f"{r['state']:<11} {r['name']} ({r['seconds']:.1f} s)")
-        for f in [f for f in r["findings"]][:5]:
-            print(f"    {f['text'][:200]}")
-        if len(r["findings"]) > 5:
-            print(f"    ... {len(r['findings']) - 5} more in the report")
+        lines = condense(r["findings"])
+        for text in lines[:8]:
+            print(f"    {text}")
+        if len(lines) > 8:
+            print(f"    ... {len(lines) - 8} more kinds in the report (--out)")
     undone = cfg.get("undone") or []
     for text in undone:
         print(f"NOT DONE    {text}")
@@ -251,7 +351,7 @@ def main() -> int:
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.with_name(out.name + ".json").write_text(json.dumps({"verdict": rc, "results": results, "not_done": undone, "not_checked": cfg.get("not_checked") or []}, indent=1), encoding="utf-8")
+        out.with_name(out.name + ".json").write_text(json.dumps({"verdict": rc, "stage": cfg.get("stage") or [], "results": results, "not_done": undone, "not_checked": cfg.get("not_checked") or []}, indent=1), encoding="utf-8")
         out.with_name(out.name + ".sarif").write_text(json.dumps(to_sarif(results, str(cfg.get("board", args.config))), indent=1), encoding="utf-8")
     print("CHECKS: " + " | ".join(f"{states.count(s)} {s}" for s in ("PASS", "FAIL", "UNCHECKABLE", "ERROR", "SKIPPED") if s in states or s in ("PASS", "FAIL")) + (f" | {len(undone)} NOT DONE" if undone else ""))
     return rc

@@ -200,7 +200,7 @@ def check_supplies(g: BoardGraph, add) -> tuple[int, int]:
     judged, blank = 0, []
     half = 0
     regulators = {str(b.get("ic")) for b in g.blocks if b.get("type") in ("buck", "boost", "linear")}
-    chips = [cn for _, cn in sorted(g.nodes.items()) if re.match(r"(U|IC|PS)\d", cn.ref) and cn.ref not in regulators]
+    chips = [cn for _, cn in sorted(g.nodes.items()) if cn.is_a("(U|PS)") and cn.ref not in regulators]
     for cn in chips:
         feeds = [n for n in _feeds(g, cn) if g.nets[n].v_range]
         need = [(s, float(cn.limits[k])) for s, k in ((0, "vin_min"), (1, "vin_max")) if cn.limits.get(k) is not None]
@@ -418,7 +418,7 @@ ILIM_PIN = r"I_?LIM(IT)?\d?|I_?SET\d?|R_?LIM|OC_?SET"
 
 def draft_design(g: BoardGraph) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
     """Blanks for a new graph file: nodes with supply limits and addresses, nets whose reset level matters, and resistors that set a limit."""
-    nodes: dict[str, Any] = {ref: {"source": "", "limits": {"vin_min": None, "vin_max": None}, "pin_specs": {}} for ref, cn in sorted(g.nodes.items()) if re.match(r"(U|IC|PS)\d", ref) and len(_feeds(g, cn)) == 1}
+    nodes: dict[str, Any] = {ref: {"source": "", "limits": {"vin_min": None, "vin_max": None}, "pin_specs": {}} for ref, cn in sorted(g.nodes.items()) if cn.is_a("(U|PS)") and len(_feeds(g, cn)) == 1}
     for ref in sorted({r for chips in i2c_buses(g).values() for r in chips}):
         nodes.setdefault(ref, {"source": "", "limits": {}, "pin_specs": {}})["i2c_addr"] = None
     lines = sorted({net for rows in switching_pins(Netlist(str(g.netlist_path))).values() for _, net, _ in rows})
@@ -461,7 +461,7 @@ def check_measuring_pins(g: BoardGraph, add) -> None:
     """Controller and converter inputs that the circuit takes above the supply of the chip or below ground."""
     corners = (getattr(g, "solution", None) or {}).get("corners") or {}
     for ref, cn in sorted(g.nodes.items()):
-        if not re.match(r"(U|IC)\d", ref):
+        if not cn.is_a("U"):
             continue
         for p in cn.pins.values():
             first = re.split(r"[/ ]", p.fn)[0]

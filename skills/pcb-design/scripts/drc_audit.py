@@ -82,6 +82,17 @@ def find_kicad_cli() -> str | None:
     return None
 
 
+def written_by_newer(path: Path, cli_version: str) -> str:
+    """The KiCad version that wrote a file when it is newer than the installed one, else ''."""
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            m = re.search(r'\(generator_version\s+"(\d+)\.(\d+)', f.read(400))
+    except OSError:
+        return ""
+    have = re.match(r"(\d+)\.(\d+)", cli_version.strip())
+    return f"{m[1]}.{m[2]}" if m and have and (int(m[1]), int(m[2])) > (int(have[1]), int(have[2])) else ""
+
+
 def _fmt_pos(item: dict[str, Any]) -> str:
     pos = item.get("pos") or {}
     if isinstance(pos, dict) and "x" in pos and "y" in pos:
@@ -204,6 +215,8 @@ def cmd_drc(args: argparse.Namespace) -> int:
         if not isinstance(unconnected, list) or not isinstance(parity, list):
             return _err("Invalid KiCad DRC JSON format (missing 'unconnected_items'/'schematic_parity').")
 
+        renamed = [p for p in parity if p.get("type") == "net_conflict"] if args.same_nets else []
+        parity = [p for p in parity if p not in renamed]
         errors = [v for v in violations if v.get("severity") == "error"]
         crit_active = [
             v for v in violations
@@ -249,12 +262,18 @@ def cmd_drc(args: argparse.Namespace) -> int:
             items = p.get("items") or []
             loc = _fmt_pos(items[0]) if items else ""
             print(f"  [PARITY] {p.get('type')}{loc}: {p.get('description', '')}")
+        if renamed:
+            print(f"  [REVIEW] net_conflict: {len(renamed)} pad(s) carry another net name than the schematic, but pcb_audit.py parity found the same connections")
         for v in crit_active:
             items = v.get("items") or []
             loc = _fmt_pos(items[0]) if items else ""
             print(f"  [CRITICAL WARNING] {v.get('type')}{loc}: {v.get('description', '')}")
         for v in crit_waived:
             print(f"  [WAIVED] {v.get('type')}: {v.get('description', '')[:80]}")
+        old_fill = [v for v in errors if v.get("type") in ("clearance", "shorting_items", "hole_clearance", "copper_edge_clearance") and sum(str(i.get("description", "")).startswith("Zone") for i in v.get("items") or []) == 1]
+        if old_fill:
+            print(f"  [REVIEW] zone-fill: {len(old_fill)} of these errors are between a copper area and something else. KiCad's own filler keeps that distance, so the fill in the file is probably older than the layout or its rules: "
+                  "fill all areas again (key B), save, and repeat DRC before judging them; until then an export carries the old fill too")
 
         _report_ignored_and_exclusions("drc", inp, data, args.project)
         failed = bool(errors or unconnected or parity or crit_active)
@@ -600,6 +619,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_drc.add_argument("--strict-parity", action="store_true", help="Fail rc=2 on standalone JSON unless --parity-verified")
     p_drc.add_argument("--parity-verified", action="store_true", help="Attest standalone DRC JSON was exported with --schematic-parity")
     p_drc.add_argument("--project", default=None, help="Optional .kicad_pro to report ignored rules and exclusions")
+    p_drc.add_argument("--same-nets", action="store_true", help="pcb_audit.py parity found the same connections: another net name on a pad is no error")
     p_drc.set_defaults(func=cmd_drc)
 
     p_erc = sub.add_parser("erc", help="Summarize KiCad ERC JSON or .kicad_sch.")

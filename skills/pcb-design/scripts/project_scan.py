@@ -39,7 +39,7 @@ RULE_FLOOR = {"min_hole_clearance": (0.2, "copper to hole"), "min_copper_edge_cl
 CLASS_FLOOR = 0.09  # clearance of a net class, mm
 # Rules that KiCad itself treats as errors: a warning here is a rule that somebody turned down
 ERROR_RULES = {"clearance", "shorting_items", "unconnected_items", "hole_clearance", "hole_to_hole", "copper_edge_clearance", "tracks_crossing", "track_width", "annular_width", "drill_out_of_range", "solder_mask_bridge", "invalid_outline",
-               "pin_to_pin", "pin_not_connected", "power_pin_not_driven", "pin_not_driven", "duplicate_sheet_names", "unannotated"}
+               "pin_not_connected", "power_pin_not_driven", "pin_not_driven", "duplicate_sheet_names", "unannotated"}
 # Rules whose absence has shorted or opened real boards; the other rules are matters of taste
 HARD_RULES = {"clearance", "shorting_items", "unconnected_items", "hole_clearance", "hole_to_hole", "copper_edge_clearance", "tracks_crossing", "track_width", "annular_width", "drill_out_of_range", "via_dangling", "track_dangling",
               "starved_thermal", "courtyards_overlap", "solder_mask_bridge", "zones_intersect", "net_conflict", "missing_footprint", "extra_footprint", "duplicate_footprints", "invalid_outline", "item_on_disabled_layer",
@@ -101,9 +101,10 @@ def read_sheet(path: Path) -> dict[str, Any]:
             for p in _children(node, "path"):
                 out["placed"][str(p[1])] = str((_child(p, "reference") or ["", ""])[1])
         else:
+            units = {str(p[1]): str(u[1]) for prj in _children(_child(node, "instances") or [""], "project") for p in _children(prj, "path") if (u := _child(p, "unit"))}
             paths = {str(p[1]): str((_child(p, "reference") or ["", ""])[1]) for prj in _children(_child(node, "instances") or [""], "project") for p in _children(prj, "path")}
             out["symbols"].append({"uuid": str((_child(node, "uuid") or ["", ""])[1]), "ref": prop(node, "Reference"), "value": prop(node, "Value"), "footprint": prop(node, "Footprint"), "datasheet": prop(node, "Datasheet"),
-                                   "dnp": yes(node, "dnp", False), "in_bom": yes(node, "in_bom", True), "on_board": yes(node, "on_board", True), "unit": str((_child(node, "unit") or ["", "1"])[1]), "paths": paths,
+                                   "dnp": yes(node, "dnp", False), "in_bom": yes(node, "in_bom", True), "on_board": yes(node, "on_board", True), "unit": str((_child(node, "unit") or ["", "1"])[1]), "paths": paths, "units": units,
                                    "lib": str((_child(node, "lib_id") or ["", ""])[1])})
     return out
 
@@ -161,13 +162,13 @@ class Project:
                 count += 1
                 if ref.endswith("?") or not ref:
                     self.add("VIOLATION", "unannotated", self.rel(path), f"{ref or s['lib']} ({s['value']}) has no number yet")
-                old = parts.get(ref)
-                if old and s["unit"] in old["units"]:
+                old, unit = parts.get(ref), s["units"].get(ids) or s["unit"]
+                if old and unit in old["units"]:
                     self.add("VIOLATION", "duplicate-reference", self.rel(path), f"{ref} is used twice: {old['value']} on '{old['sheet']}' and {s['value']} on '{name}'")
                 if old:
-                    old["units"].append(s["unit"])
+                    old["units"].append(unit)
                 else:
-                    parts[ref] = {k: s[k] for k in ("value", "footprint", "datasheet", "in_bom", "on_board", "lib")} | {"dnp": s["dnp"] or dnp, "units": [s["unit"]], "sheet": name}
+                    parts[ref] = {k: s[k] for k in ("value", "footprint", "datasheet", "in_bom", "on_board", "lib")} | {"dnp": s["dnp"] or dnp, "units": [unit], "sheet": name}
             instances.append({"name": name, "file": self.rel(path), "parts": count, "notes": len(data["notes"])})
             for sub in data["sheets"]:
                 target = (path.parent / sub["file"]).resolve()
@@ -192,7 +193,7 @@ def read_board(path: Path) -> dict[str, Any]:
     out: dict[str, Any] = {"parts": {}, "twice": [], "notes": [], "copper": {}, "thickness": None, "rev": "", "layers": 0, "unplaced": []}
     for tag, blk in iter_top_blocks(text, {"footprint", "module", "setup", "general", "gr_text", "gr_text_box", "title_block", "layers"}):
         if tag in ("footprint", "module"):
-            get = lambda name: (m[1] if (m := re.search(rf'\((?:property "{name}"|fp_text {name.lower()}) "((?:[^"\\]|\\.)*)"', blk)) else "")
+            get = lambda name: ((m[1] or m[2] or "") if (m := re.search(rf'\((?:property "{name}"|fp_text {name.lower()}) (?:"((?:[^"\\]|\\.)*)"|([^\s()"]+))', blk)) else "")
             ref = get("Reference")
             attrs = (re.search(r"\n?\s*\(attr ([^)]*)\)", blk) or ["", ""])[1].split()
             lib = (re.match(r'\((?:footprint|module) "((?:[^"\\]|\\.)*)"', blk) or ["", ""])[1]
@@ -318,11 +319,17 @@ def scan_board(pj: Project, pcb: Path, files: list[Path], netlists: list[Path]) 
         pj.add("REVIEW", "copper-note", where, text)
     if b["twice"]:
         pj.add("REVIEW", "duplicate-footprint", where, f"the same reference is on the board more than once: {', '.join(sorted(set(b['twice']))[:10])}")
+    known = out["rules"].get("text_variables") or {}
+    fill = lambda text: re.sub(r"\$\{([^{}]+)\}", lambda m: str(known.get(m[1], m[0])), text)
+    for p in b["parts"].values():
+        p["value"] = fill(p["value"])
     top = next((p for p in (pcb.with_suffix(".kicad_sch"), pro.with_suffix(".kicad_sch") if pro else pcb) if p.is_file() and p.suffix == ".kicad_sch"), None)
     if top is None:
         pj.add("MISSING", "no-schematic", where, "no schematic with the name of this board")
         return out
     instances, parts = pj.tree(top)
+    for p in parts.values():
+        p["value"] = fill(p["value"])
     out |= {"sheets": instances, "parts": len(parts), "not_fitted": sorted(r for r, p in parts.items() if p["dnp"])}
     sch_rev = (pj.sheet(top) or {}).get("rev", "")
     bare_rev = lambda t: re.sub(r"^\s*(rev(ision)?|v)?[\s.:]*", "", t, flags=re.I).strip().lower()
@@ -347,7 +354,7 @@ def scan_board(pj: Project, pcb: Path, files: list[Path], netlists: list[Path]) 
     matched = []
     for x in netlists:
         try:
-            comps = {c.get("ref", ""): {"value": c.findtext("value") or "", "footprint": c.findtext("footprint") or "", "dnp": _xml_flag(c, "dnp")} for c in ET.parse(x).getroot().iter("comp")}
+            comps = {c.get("ref", ""): {"value": fill(c.findtext("value") or ""), "footprint": c.findtext("footprint") or "", "dnp": _xml_flag(c, "dnp")} for c in ET.parse(x).getroot().iter("comp")}
         except (OSError, ET.ParseError):
             pj.add("REVIEW", "unreadable", pj.rel(x), "not a KiCad XML netlist")
             continue
