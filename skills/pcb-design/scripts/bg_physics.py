@@ -153,6 +153,7 @@ def run_spice_ac_peak(netlist_text: str, vector: str) -> float:
 
 
 BULK_CAP_RE = re.compile(r"CP_|tant|elec|polymer|alum", re.I)
+CERAMIC_CHIP_RE = re.compile(r"(^|:)C_\d{4}(_|$)")  # a few milliohm, far below what matters here
 
 
 def _spice_node(name: str, mapping: dict[str, str], g: BoardGraph | None = None) -> str:
@@ -188,14 +189,14 @@ def _output_capacitance_f(g: BoardGraph, b: dict[str, Any], out_net: str, f_hz: 
     blind: list[str] = []
     for t in g.nets[out_net].terminals:
         cn = g.nodes[t.ref]
-        if not cn.is_a("C") or len(cn.pins) != 2:
+        if not cn.is_a("C") or not cn.ends:
             continue
         if not any(g.is_gnd_net(x) for x in cn.other_nets(out_net)):
             continue
         nom, c = _marked_and_effective_f(g, cn)
         if c <= 0:
             continue
-        if cn.limits.get("esr_mohm") is None and (nom >= 47e-6 or BULK_CAP_RE.search(f"{cn.value} {cn.footprint} {cn.about}")):
+        if cn.limits.get("esr_mohm") is None and ((nom >= 47e-6 and not CERAMIC_CHIP_RE.search(cn.footprint)) or BULK_CAP_RE.search(f"{cn.value} {cn.footprint} {cn.about}")):
             blind.append(f"{t.ref} ({cn.value})")
         caps.append((c, float(cn.limits.get("esr_mohm") or 0.0) / 1e3))
     if sum(c for c, _ in caps) < 1e-6:
@@ -255,7 +256,7 @@ def _check_crystals(g: BoardGraph, target_block: str | None, add) -> int:
             c_pin = 0.0
             for t in g.nets[xn].terminals:
                 cc = g.nodes[t.ref]
-                if cc.is_a("C") and len(cc.pins) == 2 and any(g.is_gnd_net(x) for x in cc.other_nets(xn)):
+                if cc.is_a("C") and cc.ends and any(g.is_gnd_net(x) for x in cc.other_nets(xn)):
                     if cv := parse_si(cc.value, "F"):
                         c_pin += cv * 1e12
             if c_pin > 0:
@@ -367,8 +368,8 @@ def check_c5_dynamics_spice(
     # Nominal rail capacitance map for start-up and hot-plug checks
     nom_cap_by_net: dict[str, float] = defaultdict(float)
     for ref, cn in g.nodes.items():
-        if cn.is_a("C") and len(cn.pins) == 2 and (cv := parse_si(cn.value, "F")):
-            ends = [p.net for p in cn.pins.values()]
+        if cn.is_a("C") and cn.ends and (cv := parse_si(cn.value, "F")):
+            ends = cn.ends
             if any(g.is_gnd_net(x) for x in ends):
                 non_gnd = [x for x in ends if not g.is_gnd_net(x)]
                 if len(non_gnd) == 1:
@@ -556,13 +557,13 @@ def check_c5_dynamics_spice(
             # Every resistor whose endpoints are in mna_v
             rcnt = 0
             for ref, cn in sorted(g.nodes.items()):
-                if not cn.is_a("R") or len(cn.pins) != 2:
+                if not cn.is_a("R") or not cn.ends:
                     continue
                 rv = ohms(cn.value)
                 if rv is None or rv < 0:
                     continue
                 rv = max(rv, 1e-6)
-                ends = [p.net for p in cn.pins.values()]
+                ends = cn.ends
                 if ends[0] in mna_v and ends[1] in mna_v and ends[0] != ends[1]:
                     rcnt += 1
                     sp_lines.append(f"r{rcnt} {_spice_node(ends[0], nmap, g)} {_spice_node(ends[1], nmap, g)} {rv:.9g}")
@@ -634,7 +635,7 @@ def check_c5_dynamics_spice(
                     pref = blk.get("part") or blk.get("l") or ""
                     p = g.nodes[pref].limits if pref in g.nodes else {}
                     r_key = {"filter": "dcr_mohm", "switch": "rds_hot_mohm"}.get(bt, "r_mohm")
-                    r_ohm = max(float(p.get(r_key) or 0.0) / 1e3, 1e-6)
+                    r_ohm = max(float(p.get(r_key) or 0.0) / 1e3 / max(1, len(g.twins(blk))), 1e-6)
                     vf = float(p.get("vf_v") or 0.0)
                     bidx += 1
                     if float(blk.get("current_a") or 0.0) > c1["amps"].get(net, 0.0):
@@ -768,9 +769,10 @@ def check_c6_electro_thermal(g: BoardGraph, include_copper: bool = False) -> Che
             if (rth := _eff_rth(lim, grouped)) and lim.get("tj_max"):
                 thermal_refs[b["ic"]] = (name, lim, rth)
         elif bt in ("series", "switch") and b.get("part") in g.nodes:
-            lim = g.nodes[b["part"]].limits
-            if (rth := _eff_rth(lim, grouped)) and lim.get("tj_max"):
-                thermal_refs[b["part"]] = (name, lim, rth)
+            for r in (x for x in g.twins(b) if x in g.nodes):
+                lim = g.nodes[r].limits
+                if (rth := _eff_rth(lim, grouped)) and lim.get("tj_max"):
+                    thermal_refs[r] = (name, lim, rth)
         elif bt == "half_bridge":
             hi_r, lo_r = b.get("high"), b.get("low")
             for r in dict.fromkeys(x for x in (hi_r, lo_r) if x and x in g.nodes):
@@ -787,7 +789,7 @@ def check_c6_electro_thermal(g: BoardGraph, include_copper: bool = False) -> Che
     for b in g.blocks:
         refs = [b.get(k) for k in ("ic", "high", "low")] + list(b.get("high_fets") or []) + list(b.get("low_fets") or [])
         if b["type"] in ("buck", "boost", "linear", "switch", "half_bridge", "three_phase_bridge"):
-            for r in dict.fromkeys(x for x in refs + [b.get("part")] if x and x not in thermal_refs):
+            for r in dict.fromkeys(x for x in refs + g.twins(b) if x and x not in thermal_refs):
                 add("MISSING", b["name"], "thermal-data", f"{r}: tj_max and rth_ja (or rth_jc + rth_sa) are needed; its temperature is not judged")
         elif b["type"] == "series" and b.get("part") in g.nodes and b["part"] not in thermal_refs:
             lim = g.nodes[b["part"]].limits

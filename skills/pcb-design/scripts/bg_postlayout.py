@@ -125,6 +125,23 @@ def _shape_gap(a: list[Piece], b: list[Piece]) -> float:
     return min(_pieces_gap(x, y) for x in a for y in b)
 
 
+def via_rise_between_pours(amps: float, drill_mm: float, length_mm: float = 1.6, plate_mm: float = 0.018) -> float:
+    """Rise in C of a plated barrel above the air when a pour at each end cools it.
+
+    Two parts, both for copper at 80 C: the barrel as a bar heated evenly and held at both ends, P L / (8 k A), and the way of
+    that heat into a 10 mm disc of two 35 um pours, ln(10 / r) / (2 pi k 0.07), and from there to air at 10 W/m2K on both faces.
+    """
+    area = math.pi * (drill_mm + plate_mm) * plate_mm
+    watts = amps * amps * 2.13e-5 * length_mm / area
+    disc = math.log(10.0 / (drill_mm / 2.0)) / (2.0 * math.pi * 0.385 * 0.07) + 1.0 / (1e-5 * 2.0 * math.pi * 100.0)
+    return watts * (length_mm / (8.0 * 0.385 * area) + disc)
+
+
+def _in_two_pours(board: Any, net: str, x: float, y: float) -> bool:
+    from pcb_audit import _in_poly
+    return len({layer for z in board.zones if z.net == net for layer, pts in z.polygons if _in_poly(pts, x, y)}) >= 2
+
+
 def _hv_nets(g: BoardGraph) -> dict[str, tuple[float, float, float | None]]:
     """Nets that can reach 30 V: declared, solved, and switch nodes, which swing to the input rail. net -> (v_lo, v_hi, own clearance)."""
     span: dict[str, tuple[float, float]] = {}
@@ -214,6 +231,16 @@ def _check_hv_clearance(g: BoardGraph, board: Any, add) -> int:
     span = max(v[1] for v in hv_nets.values()) - min([0.0] + [v[0] for v in hv_nets.values()])
     widest = max(_min_hv_clearance_mm(span, False, k)[1] for k in ("PP", "TP", "TT"))
     worst: dict[tuple[str, str], tuple[float, float, float, float, str]] = {}
+    pin_gaps: dict[tuple[str, str], tuple[float, str]] = {}
+
+    def pin_gap(pair: tuple[str, str]) -> tuple[float, str]:
+        """Smallest distance between pins of one chip that carry these two nets: no track to those pins can keep more."""
+        if pair not in pin_gaps:
+            gaps = [(_shape_gap(a.outline, b.outline), ref) for ref, fp in board.footprints.items() if len(fp.pads) > 2
+                    for a in fp.pads if a.net == pair[0] for b in fp.pads if b.net == pair[1] and set(a.layers) & set(b.layers)]
+            pin_gaps[pair] = min(gaps, default=(math.inf, ""))
+        return pin_gaps[pair]
+
     done: set[tuple[int, int, bool]] = set()
     for k, (net, layers, shape, ref, label) in enumerate(items):
         if net not in hv_nets:
@@ -240,12 +267,17 @@ def _check_hv_clearance(g: BoardGraph, board: Any, add) -> int:
                     worst[pair] = (gap, viol, rev, dv, f"{lyr}: {label} to {olabel}")
 
     close = []
+    at_pins = []
     for (na, nb), (gap, viol, rev, dv, where) in sorted(worst.items(), key=lambda x: x[1][0] - x[1][1]):
         text = f"{short(na)} to {short(nb)} (dV={dv:g} V): {max(gap, 0.0):.3f} mm"
-        if gap < viol - 1e-6:
+        if gap < viol - 1e-6 and pin_gap((na, nb))[0] <= gap + 1e-3:
+            at_pins.append(f"{text} at {pin_gap((na, nb))[1]}, pins {pin_gap((na, nb))[0]:.3f} mm apart")
+        elif gap < viol - 1e-6:
             add("VIOLATION", "board", "hv-clearance", f"{text} < {viol:g} mm clearance ({where})")
         else:
             close.append((text, rev, where))
+    if at_pins:
+        add("REVIEW", "board", "hv-pin-pitch", f"{len(at_pins)} net pair(s) are as close as the pins of their chip allow; coat them, or check that the maker rates those pins for it: {'; '.join(at_pins[:4])}")
     if close:  # a dense 48 V board has dozens of these, and one decision (coating, pollution degree) answers them all
         add("REVIEW", "board", "hv-clearance-uncoated", f"{len(close)} net pair(s) are closer than bare copper should be at their voltage; confirm coating and pollution degree. Closest: "
             + "; ".join(f"{text} of {rev:g} mm ({where})" for text, rev, where in close[:4]))
@@ -303,7 +335,7 @@ def _copper_jobs(g: BoardGraph, selected: list[dict[str, Any]], add) -> list[tup
         maker = (hit[0] if hit and b["type"] == "buck" else b.get("ic") or b.get("part") or b.get("l"))
         if b.get("out") and maker in g.nodes and b["type"] not in NO_DRAW:
             net = g.resolve_net(str(b["out"]))
-            feeds[net].append((b["name"], g.nodes[maker].pins_on(net)))
+            feeds[net].append((b["name"], [q for r in (g.twins(b) if b.get("part") == maker else [maker]) if r in g.nodes for q in g.nodes[r].pins_on(net)]))
         if hit and b["name"] in names:
             amps = max(cont.get(g.resolve_net(str(b["out"])), 0.0), float(b.get("current_a") or 0.0))
             if b["type"] == "boost":
@@ -326,7 +358,7 @@ def _copper_jobs(g: BoardGraph, selected: list[dict[str, Any]], add) -> list[tup
             else:
                 amps = float(b.get("bus_current_a", b.get("current_a")) or 0.0)
             hit = g.coil_of(b) if b["type"] == "boost" else None
-            refs = [hit[0]] if hit else [b.get("ic") or b.get("part") or b.get("l") or b.get("high")] if b["type"] != "three_phase_bridge" else list(b.get("high_fets") or [])
+            refs = [hit[0]] if hit else g.twins(b) if b.get("part") else [b.get("ic") or b.get("l") or b.get("high")] if b["type"] != "three_phase_bridge" else list(b.get("high_fets") or [])
             if not any(refs):
                 members = [r for r in sorted(g.block_members(b)) if r in g.nodes]
                 refs = [r for r in members if any(p.net == net and p.kicad_type.startswith("power_in") for p in g.nodes[r].pins.values())] or [r for r in members if g.nodes[r].pins_on(net)]
@@ -358,6 +390,13 @@ def _check_board_matches_netlist(g: BoardGraph, board: Any, add) -> None:
     all_parts = {**g.nodes, **getattr(g, "unfitted", {})}
     wrong = []
     missing_pads = []
+    wrong_on: list[tuple[str, str]] = []
+    schematic = {(r, n): p.net for r, cn in all_parts.items() for n, p in cn.pins.items()}
+    on_board: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for r, fp in board.footprints.items():
+        for p in fp.pads:
+            if (r, p.num) in schematic:
+                on_board[p.net].add((r, p.num))
     dnp_pcb_only = []
     dnp_sch_only = []
     for ref, fp in board.footprints.items():
@@ -373,10 +412,17 @@ def _check_board_matches_netlist(g: BoardGraph, board: Any, add) -> None:
             for p in fp.pads:
                 pin = cn.pins.get(p.num)
                 if pin and pin.net != p.net and not (not p.net and pin.net.lower().startswith("unconnected")):
-                    wrong.append(f"{ref}.{p.num} ({g.sheet_short(p.net) or 'no net'} on the board, {g.sheet_short(pin.net)} in the schematic)")
+                    wrong_on.append((p.net, f"{ref}.{p.num} ({g.sheet_short(p.net) or 'no net'} on the board, {g.sheet_short(pin.net)} in the schematic)"))
             for pnum, pin in cn.pins.items():
                 if not pin.net.lower().startswith("unconnected") and pin.kicad_type != "no_connect" and pnum not in pad_nums:
                     missing_pads.append(f"{ref}.{pnum}")
+    renamed = {n for n in on_board if n and n not in g.nets and len(sch := {schematic.get(x) for x in on_board[n]}) == 1 and None not in sch
+               and {x for x, net in schematic.items() if net == next(iter(sch)) and x[0] in board.footprints} == on_board[n]}
+    for net, text in wrong_on:
+        if net not in renamed:
+            wrong.append(text)
+    if renamed:  # the same pins are joined, only the name differs
+        add("REVIEW", "board", "net-renamed", f"{len(renamed)} net(s) join the same pins under another name than in the schematic (run Update PCB from Schematic): {', '.join(sorted(g.sheet_short(n) for n in renamed)[:5])}")
     absent = sorted(r for r, cn in g.nodes.items() if cn.pins and cn.footprint and not getattr(cn, "exclude_from_board", False) and r not in board.footprints)
     extras = []
     for ref, fp in sorted(board.footprints.items()):
@@ -533,7 +579,9 @@ def _run_pcb_back_annotation(g: BoardGraph, board_path: str, target_block: str |
             drill = min((v.drill for v in board.vias if v.net == net and math.dist((v.x, v.y), top_via[1:3]) < 0.01), default=0.5)
             hot = (total_i * top_via[0] / ipc2221_current(math.pi * (drill + 0.018) * 0.018 / 0.00064516, 1.0, 0.024)) ** (1 / 0.44)  # rise in C
             note = f"via at ({top_via[1]:.1f}, {top_via[2]:.1f}), {drill:.2f} mm drill, carries {total_i * top_via[0]:.1f} A: about {hot:.0f} C rise by IPC-2221"
-            if hot > 40.0:
+            if hot > 40.0 and _in_two_pours(board, net, *top_via[1:3]) and (own := via_rise_between_pours(total_i * top_via[0], drill)) <= 20.0:
+                add("REVIEW", bname, "pcb-via-between-pours", f"{short(net)}: {note}, which treats the barrel as a long wire; the pours at both ends cool it to about {own:.0f} C above them. Add vias if there is room")
+            elif hot > 40.0:
                 why.append(note)
             elif hot > 20.0:
                 add("REVIEW", bname, "pcb-via-warm", f"{short(net)}: {note}")
@@ -689,9 +737,9 @@ def _run_single_fault_fmea(g: BoardGraph, target_block: str | None, add) -> int:
                 if v_abs is not None and v_fault > float(v_abs):
                     victims.append(f"{t.ref} (abs_max {float(v_abs):g}V)")
                 elif cn.is_a("C"):
-                    rm = re.search(r"(?<![\w.])(\d+(?:\.\d+)?)\s*V(?:DC)?(?![A-Za-z])", cn.value.replace(",", "."))
-                    if rm and v_fault > float(rm[1]):
-                        victims.append(f"{t.ref} ({rm[1]}V cap)")
+                    rated = cn.rated_v()
+                    if rated is not None and v_fault > rated:
+                        victims.append(f"{t.ref} ({rated:g}V cap)")
             if victims:
                 lv = "VIOLATION" if single_fault or {*top_r, *low_r} & explicit_targets else "REVIEW"
                 add(lv, b["name"], "fmea-fb-open-overvoltage",
@@ -705,9 +753,9 @@ def _run_single_fault_fmea(g: BoardGraph, target_block: str | None, add) -> int:
         # Find ground-tied resistors connected to an MNA-solved intermediate net with a clamped IC pin
         cand_low_res: list[tuple[str, str]] = []
         for ref, cn in sorted(g.nodes.items()):
-            if not cn.is_a("R") or len(cn.pins) != 2:
+            if not cn.is_a("R") or not cn.ends:
                 continue
-            ends = [p.net for p in cn.pins.values()]
+            ends = cn.ends
             if any(g.is_gnd_net(x) for x in ends):
                 other = [x for x in ends if not g.is_gnd_net(x)]
                 if len(other) == 1 and other[0] in base_mna_v and other[0] not in fixed_v:

@@ -64,12 +64,14 @@ def _xml_flag(comp: ET.Element, prop_name: str, field_names: tuple[str, ...] = (
 
 
 def ohms(value: str) -> float | None:
-    """Parse 4k7, 4.7k, 4,7k, 0R1, 330, 1M, 10 kOhm, and milliohms (10m, 50mR, 10m5). Returns 0.0 for jumpers."""
+    """Parse 4k7, 4.7k, 4,7k, 0R1, R001, 330, 1M, 10 kOhm, milliohms (10m, 50mR, 10m5), and microohms (300u). Returns 0.0 for jumpers."""
     v = value.strip().replace(",", ".").replace("\u2126", "").replace("\u03a9", "")
-    mult = {"R": 1.0, "r": 1.0, "K": 1e3, "k": 1e3, "M": 1e6, "m": 1e-3, "": 1.0}  # M = mega, m = milli
-    if m := re.match(r"(\d+)([RrKkMm])(\d+)(?![\d.])", v):
+    mult = {"R": 1.0, "r": 1.0, "K": 1e3, "k": 1e3, "M": 1e6, "m": 1e-3, "u": 1e-6, "\u00b5": 1e-6, "\u03bc": 1e-6, "": 1.0}  # M = mega, m = milli
+    if m := re.match(r"[Rr](\d+)(?![\d.])", v):
+        return float(f"0.{m[1]}")
+    if m := re.match(r"(\d+)([RrKkMmu\u00b5\u03bc])(\d+)(?![\d.])", v):
         return float(f"{m[1]}.{m[3]}") * mult[m[2]]
-    if m := re.match(r"(\d+(?:\.\d+)?)\s*([RrKkMm]?)", v):
+    if m := re.match(r"(\d+(?:\.\d+)?)\s*([RrKkMmu\u00b5\u03bc]?)", v):
         return float(m[1]) * mult[m[2]]
     return None
 

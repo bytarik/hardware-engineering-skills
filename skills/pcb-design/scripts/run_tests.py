@@ -2874,6 +2874,143 @@ def test_graph_gaps(d: Path) -> list[tuple[str, bool]]:
     ]
 
 
+def test_graph_power_path(d: Path) -> list[tuple[str, bool]]:
+    """What a real 16-cell battery board taught: parallel and opposed switches, cell stacks, shunts, ratings in symbol fields."""
+    import bg_checks as checks
+    import bg_postlayout as post
+    import board_graph as bg
+    import pcb_audit as pa
+    from netlist_rules import ohms
+
+    def graph(parts: dict, nets: dict, blocks: list[dict], volts: dict, limits: dict | None = None, **top):
+        """parts: ref -> value or (value, footprint, {field: text}); nets: name -> 'ref.pin[:function[:type]] ...'"""
+        text = "<export><components>"
+        for ref, v in parts.items():
+            value, fp, fields = v if isinstance(v, tuple) else (v, "F", {})
+            text += f'<comp ref="{ref}"><value>{value}</value><footprint>{fp}</footprint><fields>' + "".join(f'<field name="{k}">{t}</field>' for k, t in fields.items()) + "</fields></comp>"
+        text += "</components><nets>"
+        for n, pins in nets.items():
+            rows = [(tok.split(":") + ["", ""])[:3] for tok in pins.split()]
+            text += f'<net name="{n}">' + "".join(f'<node ref="{a.split(".")[0]}" pin="{a.split(".")[1]}" pinfunction="{fn}" pintype="{ty}"/>' for a, fn, ty in rows) + "</net>"
+        x = d / f"p{abs(hash((text, str(blocks), str(volts), str(limits), str(top))))}.xml"
+        x.write_text(text + "</nets></export>", encoding="utf-8")
+        return bg.BoardGraph(x, spec={"schema_version": 1, "ambient_c": [0, 45], "copper_oz": [1, 1], "supplies": {"VB": {"connector": "J1", "i_max_a": 200}},
+                                      "nets": {n: v if isinstance(v, dict) else {"v_range": v} for n, v in volts.items()}, "nodes": {r: {"source": "DS", "limits": v} for r, v in (limits or {}).items()}, "blocks": blocks, **top})
+
+    def lines(g, *which) -> list[str]:
+        return [f"{f.level} {f.rule} {f.text}" for c in which for f in c(g).findings]
+
+    fet = {"vds_max": 80, "rds_hot_mohm": 2, "tj_max": 175, "rth_ja": 40, "i_max_a": 50}
+    sw = lambda name, part, a, b, *more: {"name": name, "type": "switch", "in": a, "out": b, "part": part, "overshoot_v": 1, **({"parallel": list(more)} if more else {})}
+    load = lambda net, amps: {"name": "load", "type": "load", "in": net, "parts": ["J2"], "current_a": amps, "source": "x"}
+    rails = {"VB": [60, 60], "MID": [59, 60], "VP": [58, 60]}
+
+    def pair(second: str = "VP", extra: tuple = (), n: int = 1, unbalance: float | None = None, amps: float = 100, overshoot: float = 1):
+        """Q1.. from VB to MID and Q9 from MID to VP. Q1 has its source on VB: its body diode conducts forward."""
+        firsts = [f"Q{k + 1}" for k in range(n)]
+        nets = {"VB": "J1.1 " + " ".join(f"{q}.2:S" for q in firsts), "MID": " ".join(f"{q}.3:D" for q in firsts) + (" Q9.3:D" if second == "VP" else " Q9.2:S"),
+                "VP": "J2.1 " + ("Q9.2:S" if second == "VP" else "Q9.3:D"), "G": " ".join(f"{q}.1:G" for q in firsts) + " Q9.1:G D5.1", "GND": "J1.2 J2.2"}
+        nets["VB"] += " D5.2"
+        first = {**sw("a", "Q1", "VB", "MID", *firsts[1:]), "overshoot_v": overshoot, **({"unbalance": unbalance} if unbalance else {})}
+        return graph({**{q: "NFET" for q in (*firsts, "Q9")}, "J1": "IN", "J2": "OUT", "D5": "16V"}, nets, [first, sw("b", "Q9", "MID", "VP"), load("VP", amps), *extra], rails, {q: fet for q in (*firsts, "Q9")})
+
+    opposed, same_way, tapped = (lines(g, bg.check_c1_integrity) for g in (pair(), pair("MID"), pair(extra=({"name": "tap", "type": "load", "in": "MID", "parts": ["J1"], "current_a": 1, "source": "x"},))))
+
+    def fet_amps(n: int, unbalance: float | None = None) -> list[str]:
+        g = pair(n=n, unbalance=unbalance)
+        return [t for t in lines(g, checks.check_c3_kcl_solver, checks.check_c4_stress) if "fet-current" in t and "Q9" not in t]
+
+    hot = (lambda g: g.split_heat(g.blocks[0], 8.0))(pair(n=4))
+
+    taps = {f"T{k}": {"rides": {"on": f"T{k - 1}", "v": [2.5, 4.2]}} for k in range(1, 17)}
+    stack = graph({"J1": "IN", "J2": "x", "C1": "220nF 10V", "C2": "220nF 10V"}, {"VB": "J1.1", **{f"T{k}": f"J2.{k + 1}" + (" C1.1" if k == 16 else " C1.2 C2.1" if k == 15 else " C2.2" if k == 3 else "") for k in range(17)}, "GND": "J1.2"},
+                  [{"name": "o", "type": "other", "reason": "x"}], {"VB": [60, 60], "T0": [0, 0], **taps})
+    gate = graph({"J1": "IN", "J2": "x"}, {"VB": "J1.1", "GATE": "J2.1", "SENSE": "J2.2", "GND": "J1.2"}, [{"name": "o", "type": "other", "reason": "x"}],
+                 {"VB": [20, 60], "GATE": {"rides": {"on": "VB", "v": [-0.5, 12]}}, "SENSE": {"rides": {"on": "VB", "v": [-1, 0]}}})
+
+    def refused(nets: dict) -> bool:
+        try:
+            graph({"J1": "IN", "J2": "x"}, {"VB": "J1.1", "A": "J2.1", "B": "J2.2"}, [{"name": "o", "type": "other"}], {"VB": [5, 5], **nets})
+        except bg.Uncheckable:
+            return True
+        return False
+
+    shunt = graph({"J1": "IN", "R1": "1m", "R2": "30", "R3": "10"}, {"VB": "J1.1 R2.1", "RET": "J1.2 R1.1", "SP": "R1.2", "SN": "R1.3", "GND": "J1.3 R1.4 R3.2", "X": "R2.2 R2.3 R3.1"}, [{"name": "o", "type": "other"}], {"VB": [40, 40], "RET": [0.1, 0.1]})
+    volts = checks.solve_linear_mna(shunt, {"VB": 40.0, "RET": 0.1})[0]
+
+    def buck_ic(**lim):
+        g = graph({"J1": "IN", "U1": "BUCK", "L1": "10uH", "U2": "LOAD", "C1": "47uF 10V", "C2": ("100nF 16V", "F", {}), "D1": "SS34"},
+                  {"VB": "J1.1 U1.1:VIN:power_in", "SW": "U1.2:SW:output L1.1 C2.1 D1.1", "V3": "L1.2 U2.1:VDD:power_in C1.1", "BOOT": "U1.3:BOOT:input C2.2", "SIG": "U2.3:IN:input C1.3", "GND": "J1.2 U1.4:GND:power_in U2.2:GND:power_in C1.2 D1.2"},
+                  [{"name": "buck", "type": "buck", "ic": "U1", "in": "VB", "out": "V3"}, {"name": "l", "type": "load", "in": "V3", "parts": ["U2"], "current_a": 0.5, "source": "x"}], {"VB": [60, 66], "V3": [3.3, 3.3]},
+                  {"U1": {"vin_min": 4, "vin_max": 80, "iout_max": 1, "ilim_min": 2, "fsw_khz": [450, 500], "rds_hs_mohm": 300, "rds_ls_mohm": 130, "tj_max": 150, "rth_ja": 40, "ton_min_ns": 125, **lim}, "L1": {"isat_a": 3, "irms_a": 3, "dcr_mohm": 50}})
+        return lines(g, bg.check_c1_integrity, checks.check_c2_interface, checks.check_c3_kcl_solver, checks.check_c4_stress)
+
+    plain, folding = buck_ic(), buck_ic(f_foldback=True)
+
+    def fp(ref: str, pads: list[tuple]):
+        square = lambda x, y, w: [([(x - w / 2, y - w / 2), (x + w / 2, y - w / 2), (x + w / 2, y + w / 2), (x - w / 2, y + w / 2)], 0.0)]
+        out = pa.Footprint(ref, "", "F.Cu", 0, 0, 0.0)
+        for num, x, y, net in pads:
+            out.pads.append(pa.Pad(ref, num, x, y, 0.2, 0.2, 0.0, {"F.Cu"}, net, "smd", outline=square(x, y, 0.2)))
+        return out
+
+    def near_chip(track_gap: float) -> list[str]:
+        """Pins of U1 are 0.2 mm apart; a track on net VB ends at its pin and passes the GND pin at track_gap."""
+        g = graph({"J1": "IN", "U1": "x"}, {"VB": "J1.1 U1.1", "GND": "J1.2 U1.2", "N": "U1.3"}, [{"name": "o", "type": "other"}], {"VB": [60, 60]})
+        y = 0.1 + track_gap + 0.05
+        b = pa.Board(["F.Cu", "B.Cu"], {}, {"U1": fp("U1", [("1", 0, 0, "VB"), ("2", 0.4, 0, "GND"), ("3", 9, 0, "N")])}, [pa.Segment("F.Cu", 0, y, 0.4, y, 0.1, "VB")], [], [], [], [])
+        got: list[str] = []
+        post._check_hv_clearance(g, b, lambda lv, sc, rule, text: got.append(f"{lv} {rule} {text}"))
+        return got
+
+    def parity(sch: dict, pads: list[tuple]) -> list[str]:
+        g = graph({"U1": "x", "J1": "y"}, sch, [{"name": "o", "type": "other"}], {})
+        b = pa.Board(["F.Cu", "B.Cu"], {}, {r: fp(r, [(n, 3 * k, 0, net) for k, (ref, n, net) in enumerate(pads) if ref == r]) for r in ("U1", "J1")}, [], [], [], [], [])
+        got: list[str] = []
+        post._check_board_matches_netlist(g, b, lambda lv, sc, rule, text: got.append(f"{lv} {rule} {text}"))
+        return [t for t in got if "mismatch" in t or "renamed" in t]
+
+    sch = {"VB": "J1.1", "unconnected-(U1-A)": "U1.1 U1.2", "N1": "U1.3 J1.2"}
+    rated = lambda value, **fields: bg.ComponentNode(ref="C1", value=value, footprint="", sheet="", about="", fields=fields).rated_v()
+    any_of = lambda got, *needles: any(all(n in t for n in needles) for t in got)
+    near = lambda a, b, tol=0.02: abs(a - b) <= tol * abs(b)
+    return [
+        ("graph path: shunt values 300u, 0.3m, R001, 2R2 and 4k7 are read as ohms, a part number is not",
+         [ohms(x) for x in ("300µ", "300u", "0.3m", "R001", "2R2", "4k7")] == [0.0003, 0.0003, 0.0003, 0.001, 2.2, 4700.0] and ohms("WSL2512") is None),
+        ("graph path: two opposed switches in series can open; the same way round, or with a load between them, they cannot",
+         any_of(opposed, "INFO back-to-back-switch") and not any_of(opposed, "body-diode-bypass") and any_of(same_way, "VIOLATION body-diode-bypass") and any_of(tapped, "VIOLATION body-diode-bypass")),
+        ("graph path: 100 A over four FETs is 30 A in the busiest one at 1.2 times its share, 27.5 A at 1.1; over two it is 60 A and too much for 50 A",
+         not any("VIOLATION" in t for t in fet_amps(4)) and any_of(fet_amps(2), "VIOLATION", "60 A") and any_of(fet_amps(2, 1.1), "VIOLATION", "55 A") and not any("VIOLATION" in t for t in fet_amps(3))),
+        ("graph path: heat of four equal FETs, 8 W together: 2 W each and 2 x 1.2^2 = 2.88 W in the busiest", near(hot["Q1"], 2.88) and all(near(hot[q], 2.0) for q in ("Q2", "Q3", "Q4"))),
+        ("graph path: parallel FETs count as calculated, a gate clamp belongs to its switch, and lines that differ only in the part are one",
+         not any_of(lines(pair(n=4), bg.check_c1_integrity), "uncalculated-parts") and not any_of(lines(pair(n=4), bg.check_c1_integrity), "unowned-parts")
+         and any_of(lines(pair(n=4, overshoot=10), checks.check_c3_kcl_solver, checks.check_c4_stress), "Q1, Q2, Q3, Q4 V_DS")),
+        ("graph path: cell 16 of a stack is 40 to 67.2 V above ground, 4.2 V above cell 15, and 50.4 V above cell 3 + 12 cells",
+         near(stack.nets["T16"].v_range[1], 67.2) and near(stack.nets["T16"].v_range[0], 40.0) and near(stack.ride_dv("T16", "T15"), 4.2) and near(stack.ride_dv("T3", "T15"), 50.4) and stack.ride_dv("T3", "VB") is None),
+        ("graph path: a 10 V capacitor across one cell is fine, across twelve it is not",
+         any_of(got := lines(stack, checks.check_c4_stress), "VIOLATION", "C2") and not any_of(got, "C1 ")),
+        ("graph path: a gate that rides 12 V above its rail is 72 V from ground and 13 V from a sense line on that rail",
+         near(gate.nets["GATE"].v_range[1], 72) and near(gate.ride_dv("GATE", "VB"), 12) and near(gate.ride_dv("GATE", "SENSE"), 13)),
+        ("graph path: a ride in a circle or without a range is refused", refused({"A": {"rides": {"on": "B", "v": [0, 1]}}, "B": {"rides": {"on": "A", "v": [0, 1]}}}) and refused({"A": {"rides": {"on": "VB"}}})),
+        ("graph path: a power resistor with three pads is a resistor (40 V over 30 and 10 ohm is 10 V), and the sense pins of a four-pin shunt follow its current pins",
+         near(volts["X"], 10.0) and near(volts["SP"], 0.1) and abs(volts["SN"]) < 1e-6),
+        ("graph path: 3.3 V from 66 V at 500 kHz needs 100 ns; below a minimum of 125 ns a chip that lowers its frequency runs at 400 kHz",
+         any_of(plain, "VIOLATION ton-min", "100 ns") and any_of(folding, "REVIEW ton-min-foldback", "400 kHz") and not any_of(folding, "VIOLATION ton-min")),
+        ("graph path: a bootstrap pin needs only its capacitor, a logic input with only a capacitor is not driven; the diode at the switch node belongs to the buck",
+         not any_of(plain, "undriven-input", "BOOT") and any_of(plain, "VIOLATION undriven-input", "U2.3") and not any_of(plain, "unowned-parts", "D1")),
+        ("graph path: 0.15 mm beside pins that are 0.2 mm apart is a layout fault, 0.25 mm is what the chip allows",
+         any_of(near_chip(0.15), "VIOLATION hv-clearance") and any_of(near_chip(0.25), "REVIEW hv-pin-pitch", "0.200 mm apart") and not any_of(near_chip(0.25), "VIOLATION")),
+        ("graph path: the same pins under another net name are a renamed net, one pin more or less is a wrong board",
+         parity(sch, [("J1", "1", "VB"), ("J1", "2", "N1"), ("U1", "1", "Net-(U1-A)"), ("U1", "2", "Net-(U1-A)"), ("U1", "3", "N1")]) == ["REVIEW net-renamed 1 net(s) join the same pins under another name than in the schematic (run Update PCB from Schematic): Net-(U1-A)"]
+         and any_of(parity(sch, [("J1", "1", "VB"), ("J1", "2", "N1"), ("U1", "1", "Net-(U1-A)"), ("U1", "2", "Net-(U1-A)"), ("U1", "3", "Net-(U1-A)")]), "VIOLATION board-netlist-mismatch")
+         and any_of(parity(sch, [("J1", "1", "N1"), ("J1", "2", "VB"), ("U1", "1", "Net-(U1-A)"), ("U1", "2", "Net-(U1-A)"), ("U1", "3", "VB")]), "VIOLATION board-netlist-mismatch", "3 pad")),
+        ("graph path: a via of 0.4 mm with 2.7 A between two pours warms by about 2 C (8 mW x 190 C/W + 0.3 C), one of 0.2 mm with 10 A by more than 40 C",
+         near(post.via_rise_between_pours(2.7, 0.4), 2.1, 0.1) and post.via_rise_between_pours(10, 0.2) > 40 and near(post.via_rise_between_pours(5.4, 0.4) / post.via_rise_between_pours(2.7, 0.4), 4.0)),
+        ("graph path: a capacitor rating is found in the value or in a symbol field, a plain number only in a field named for it",
+         rated("10uF 50V") == 50 and rated("10uF", Remarks="min. 100V") == 100 and rated("10uF", Voltage="25") == 25 and rated("10uF", Height="25") is None and rated("10uF") is None),
+    ]
+
+
 def test_graph_copper(d: Path) -> list[tuple[str, bool]]:
     """Copper-side checks on boards built in memory, against hand-calculated distances, resistances, and currents."""
     import bg_postlayout as post
@@ -3044,7 +3181,7 @@ def test_graph_copper(d: Path) -> list[tuple[str, bool]]:
          only(spacing({"VIN": [12, 48], "+5V": [5, 5], "B": [0, 0]}, two(0.3, "SW", "B"), nets=sw_nets, blocks=[buck]), "VIOLATION", "SW")
          and {"PH", "VB"} <= set(hv_of(graph(dual, {"VB": [400, 400]}, hb))) and "GL" not in hv_of(graph(dual, {"VB": [400, 400]}, hb))),
         ("graph board: a pad on another sheet's net, or on no net, is the wrong circuit; escaped slashes are decoded at load",
-         "VIOLATION board-netlist-mismatch 1 pad" in mismatch([("J1", "1", 0, 0, "/CH2/GATE")], {"/CH1/GATE": "J1.1"})[0] and "no net" in mismatch([("J1", "1", 0, 0, "")], {"/24V": "J1.1"})[0]
+         "VIOLATION board-netlist-mismatch 1 pad" in mismatch([("J1", "1", 0, 0, "/CH2/GATE")], {"/CH1/GATE": "J1.1", "/CH2/GATE": "J2.1"})[0] and "no net" in mismatch([("J1", "1", 0, 0, "")], {"/24V": "J1.1"})[0]
          and not mismatch([("J1", "1", 0, 0, "Net-(U1-EN/UV)")], {"Net-(U1-EN/UV)": "J1.1"}) and not mismatch([("J1", "1", 0, 0, "")], {"unconnected-(J1-Pad1)": "J1.1"})),
         ("graph board: a missing chip is a violation, a missing test point a question",
          mismatch([("J1", "1", 0, 0, "A")], {"A": "J1.1 U9.1"})[0].startswith("VIOLATION missing-footprint") and mismatch([("J1", "1", 0, 0, "A")], {"A": "J1.1 TP9.1"})[0].startswith("REVIEW missing-footprint")),
@@ -3219,7 +3356,7 @@ def main() -> int:
         return mutate(args.mutate, args.limit)
     with tempfile.TemporaryDirectory() as t, ThreadPoolExecutor(8) as pool:
         groups = (test_intent, test_gates, test_drc_audit, test_pcb_audit, test_assembly_prep, test_datasheet_lookup,
-                  test_gerber_audit, test_field_checks, test_netlist_rules, test_block_check, test_graph_gaps, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
+                  test_gerber_audit, test_field_checks, test_netlist_rules, test_block_check, test_graph_gaps, test_graph_power_path, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
                   test_empty_input, test_validator)
         if args.only:
             groups = tuple(fn for fn in groups if fn.__name__ in args.only.split(","))

@@ -21,7 +21,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -81,7 +81,7 @@ POSITIVE_LIMIT_KEYS = {
 
 ALLOWED_TOP_KEYS = {
     "schema_version", "board", "ambient_c", "copper_oz", "enclosure_c_per_w",
-    "trace_rise_c", "r_tol", "supplies", "logic_families", "nets", "nodes", "blocks",
+    "trace_rise_c", "r_tol", "grounds", "supplies", "logic_families", "nets", "nodes", "blocks",
     "fmea_targets", "accepted_assumptions", "evidence", "not_applicable", "single_fault_required",
 }
 
@@ -91,16 +91,16 @@ KNOWN_FIELDS: dict[str, set[str]] = {
     "limits": set().union(*BLOCK_LIMIT_NEEDS.values()) | POSITIVE_LIMIT_KEYS | set(
         "efficiency iq_ma rds_is_hot rds_alpha rds_ref_c t_sw_ns c_sw_pf diode_vf_v cmos_pass tol vref ven_rise_v ton_min_ns "
         "toff_min_ns vf_v vsd_v t_dead_ns qrr_nc coss_pf rth_cs rth_sa i_rms_max_a esr_mohm i2t_max_a2s life_hours t_rated_c i_rms_a "
-        "self_heat_c min_life_hours vsw_max v_ovp_max c_out_min_uf io_v t_edge_ns i_peak_max_a qsw_nc v_plateau_v i_max_from_r internal_load_pf freq_mhz cl_pf c_stray_pf esr_ohm c0_pf gm_ma_v vpp dl_max_uw".split()),
+        "self_heat_c min_life_hours f_foldback vsw_max v_ovp_max c_out_min_uf io_v t_edge_ns i_peak_max_a qsw_nc v_plateau_v i_max_from_r internal_load_pf freq_mhz cl_pf c_stray_pf esr_ohm c0_pf gm_ma_v vpp dl_max_uw".split()),
     "pin_specs": set("role logic domain domain_plus_v v_abs_min v_abs_max five_v_tolerant clamp_max_ma c_in_pf max_rise_ns "
                      "r_in_ohm r_source_ohm internal_pull_up external_pull_up strap trip_v trips".split()),
-    "net": set("class v_range powered_when parasitics c_bus_pf clearance_min_mm".split()),
+    "net": set("class v_range powered_when parasitics c_bus_pf clearance_min_mm rides".split()),
     "logic_families": set("vdd vil_max vih_min vol_max voh_min open_drain".split()),
     "supply": set("connector v_range i_max_a source".split()),
     "port": set("net dir v_range i_max_a ripple_max_mv logic ored".split()),
     "critical_loops": set("name pins max_l_nh di_dt_a_ns".split()),
     "block": set("name type stage sheet parts ports critical_loops evidence reason source ic part l high low high_fets low_fets in out "
-                 "low_side current_a peak_a bus_current_a fsw_khz t_dead_ns stall_worst_case overshoot_v vgs_drive_v "
+                 "low_side parallel unbalance current_a peak_a bus_current_a fsw_khz t_dead_ns stall_worst_case overshoot_v vgs_drive_v "
                  "gate_supply_max_ma thermal_group_rth_c_per_w protects r duty r_tol ripple_max_mv startup_load_a damping_ohm damping_c_uf".split()),
 }
 
@@ -176,6 +176,9 @@ class PinData:
     kicad_type: str
 
 
+RATING_FIELD = re.compile(r"volt|rating|rated|remark|note|comment|spec|param", re.I)
+
+
 @dataclass
 class ComponentNode:
     ref: str
@@ -192,9 +195,22 @@ class ComponentNode:
     pin_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     dnp: bool = False
     exclude_from_board: bool = False
+    fields: dict[str, str] = field(default_factory=dict)
 
     def is_a(self, prefix: str) -> bool:
         return bool(re.match(prefix + r"\d", self.ref))
+
+    def rated_v(self) -> float | None:
+        """Voltage rating: limits first, then the value ('10uF 50V'), then a symbol field such as 'Voltage' or 'min. 100V'."""
+        if self.limits.get("v_abs_max") is not None:
+            return float(self.limits["v_abs_max"])
+        for text in (self.value, *(v for k, v in self.fields.items() if RATING_FIELD.search(k))):
+            if m := re.search(r"(?<![\w.])(\d+(?:\.\d+)?)\s*V(?:DC)?(?![A-Za-z])", text.replace(",", "."), re.I):
+                return float(m[1])
+        for k, v in self.fields.items():
+            if re.fullmatch(r"\s*(rated\s*)?volt(age|s)?(\s*(rating|rated|max))?\s*", k, re.I) and re.fullmatch(r"\s*\d+(\.\d+)?\s*", v):
+                return float(v)
+        return None
 
     def pin_net(self, fn_pattern: str) -> str | None:
         for p in self.pins.values():
@@ -208,6 +224,12 @@ class ComponentNode:
     def other_nets(self, net: str) -> list[str]:
         return [p.net for p in self.pins.values() if p.net != net]
 
+    @property
+    def ends(self) -> list[str]:
+        """The two nets of a two-terminal part, however many pads it has (power resistors have three); [] for anything else."""
+        nets = [p.net for p in self.pins.values()]
+        return nets if len(nets) == 2 else list(dict.fromkeys(nets)) if len(set(nets)) == 2 else []
+
 
 @dataclass
 class NetNode:
@@ -218,11 +240,13 @@ class NetNode:
     net_class: str = ""
     v_range: tuple[float, float] | None = None
     powered_when: str = "always"
+    tied_to_ground: bool = False  # joined to ground by a net tie, or declared in 'grounds'
+    rides: tuple[str, float, float] | None = None  # (net, lo, hi): always sits lo to hi volts above that net
     parasitics: dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_gnd(self) -> bool:
-        return bool(GROUND.match(self.short_name))
+        return self.tied_to_ground or bool(GROUND.match(self.short_name))
 
     @property
     def is_supply(self) -> bool:
@@ -309,6 +333,7 @@ class BoardGraph:
                 ref=ref, value=val, footprint=fp, sheet=sheet, about=about,
                 sym=(lib.get("part") or "") if lib is not None else "",
                 dnp=is_dnp, exclude_from_board=ex_board,
+                fields={(f.get("name") or ""): (f.text or "").strip() for f in comp.findall("./fields/field") if (f.text or "").strip()},
             )
             if is_dnp:
                 self.unfitted[ref] = cn
@@ -338,6 +363,13 @@ class BoardGraph:
                 self.nodes[ref].pins[pin] = pd
             self.nets[name] = net_node
             self._short_index[net_node.short_name].append(name)
+        # A net tie makes one conductor of two names (battery minus and GND): both are 0 V
+        ties = [{p.net for p in c.pins.values()} for c in self.nodes.values() if c.is_a("NT") or re.search(r"net.?tie", f"{c.footprint} {c.sym}", re.I)]
+        for _ in ties:
+            for group in ties:
+                if any(self.nets[n].is_gnd for n in group if n in self.nets):
+                    for n in group:
+                        self.nets[n].tied_to_ground = True
         if not self.nodes and not self.unfitted or not (any(c.pins for c in self.nodes.values()) or any(c.pins for c in self.unfitted.values())):
             raise Uncheckable(f"no components/pins in {path} (is this a KiCad XML netlist?)")
 
@@ -380,6 +412,8 @@ class BoardGraph:
             if o0 < 0 or o1 < 0:
                 raise Uncheckable("copper_oz cannot be negative")
             self.copper_oz = (o0, o1)
+        for nname in spec.get("grounds") or []:  # returns behind a low-side shunt: 0 V for every voltage check
+            self.nets[self.resolve_net(str(nname))].tied_to_ground = True
         # Custom logic families
         for fname, fdata in (spec.get("logic_families") or {}).items():
             if not isinstance(fdata, dict):
@@ -417,6 +451,10 @@ class BoardGraph:
                     nn.powered_when = str(ndata["powered_when"])
                 if isinstance(ndata.get("parasitics"), dict):
                     nn.parasitics.update(ndata["parasitics"])
+                if (ride := ndata.get("rides")) is not None:
+                    if not isinstance(ride, dict) or not ride.get("on") or ride.get("v") is None:
+                        raise Uncheckable(f"nets[{nname!r}].rides must be {{\"on\": net, \"v\": [lo, hi]}}")
+                    nn.rides = (self.resolve_net(str(ride["on"])), *parse_range(ride["v"], f"nets[{nname!r}].rides.v"))
         for sname, sdata in self.supplies.items():  # a range given only under 'supplies' counts for every check
             try:
                 nn = self.nets[self.resolve_net(sname)]
@@ -424,6 +462,7 @@ class BoardGraph:
                 continue
             if nn.v_range is None and sdata.get("v_range") is not None:
                 nn.v_range = parse_range(sdata["v_range"], f"supplies.{sname}.v_range")
+        self._resolve_rides()
         # Node metadata
         wrong: list[str] = []
         for ref, ndata in (spec.get("nodes") or {}).items():
@@ -461,6 +500,80 @@ class BoardGraph:
                     return t.ref, sw, others[0]
         return None
 
+    def _resolve_rides(self) -> None:
+        """A net that rides on another one (gate, cell tap, sense line) takes its range from there unless one is given."""
+        for nn in self.nets.values():
+            chain = self.ride_chain(nn.name)
+            base = self.nets[chain[-1][0]]
+            if len(chain) > 1 and nn.v_range is None and (rng := (0.0, 0.0) if base.is_gnd else base.v_range):
+                nn.v_range = (rng[0] + chain[-1][1], rng[1] + chain[-1][2])
+
+    def ride_chain(self, net: str) -> list[tuple[str, float, float]]:
+        """[(net below, lo, hi)]: how far `net` sits above itself (0 V), above the net it rides on, and so on down."""
+        chain, lo, hi = [(net, 0.0, 0.0)], 0.0, 0.0
+        while (nn := self.nets.get(net)) is not None and (ride := nn.rides) is not None:
+            net, lo, hi = ride[0], lo + ride[1], hi + ride[2]
+            if any(net == n for n, _, _ in chain):
+                raise Uncheckable(f"nets.{self.sheet_short(net)}.rides leads back to itself")
+            chain.append((net, lo, hi))
+        return chain
+
+    def ride_dv(self, net_a: str, net_b: str) -> float | None:
+        """Largest |V(a) - V(b)| when one rides on the other or both ride on a common net; None when 'rides' does not tie them."""
+        ground = lambda n: "GND" if self.is_gnd_net(n) else n
+        below = {ground(n): (lo, hi) for n, lo, hi in reversed(self.ride_chain(net_b))}
+        for n, lo, hi in self.ride_chain(net_a):
+            if ground(n) in below:
+                blo, bhi = below[ground(n)]
+                return max(abs(lo - bhi), abs(hi - blo))
+        return None
+
+    def body_diode_forward(self, b: dict[str, Any]) -> bool | None:
+        """True when the body diode of a switch conducts from its input to its output, False when it blocks, None when unknown."""
+        cn = self.nodes.get(str(b.get("part")))
+        if b.get("type") != "switch" or not b.get("in") or not b.get("out") or cn is None or not (d := cn.pin_net(r"D\d?|DRAIN")) or not (src := cn.pin_net(r"S\d?|SOURCE")):
+            return None
+        try:
+            ends = (self.resolve_net(str(b["in"])), self.resolve_net(str(b["out"])))
+        except Uncheckable:
+            return None
+        p_type = cn.kind == "mosfet_p" or (cn.kind != "mosfet_n" and bool(re.search(r"PMOS|P-?CH|_P\b|PFET", f"{cn.about} {cn.value} {cn.sym}", re.I)))
+        return None if set(ends) != {d, src} else (d, src) == (ends if p_type else ends[::-1])
+
+    def back_to_back(self, b: dict[str, Any]) -> dict[str, Any] | None:
+        """The switch in series with b whose body diode points the other way, if nothing else is fed from the net between them."""
+        if self.body_diode_forward(b) is None:
+            return None
+        here = {self.resolve_net(str(b[s])): s for s in ("in", "out")}
+        for o in self.blocks:
+            if o is b or self.body_diode_forward(o) in (None, self.body_diode_forward(b)):
+                continue
+            for mine, theirs in (("out", "in"), ("in", "out")):
+                mid = self.resolve_net(str(o[theirs]))
+                if here.get(mid) == mine and not any(x is not b and x is not o and x.get("in") and self.resolve_net(str(x["in"])) == mid for x in self.blocks):
+                    return o
+        return None
+
+    def twins(self, b: dict[str, Any]) -> list[str]:
+        """The part of a series or switch block and every part wired in parallel with it."""
+        return [str(r) for r in dict.fromkeys([b.get("part"), *(b.get("parallel") or [])]) if r]
+
+    def share(self, b: dict[str, Any]) -> float:
+        """Share of the current in the hardest-working of the parallel parts."""
+        n = len(self.twins(b))
+        if n < 2:
+            return 1.0
+        k = float(b.get("unbalance") or 1.2)
+        if b.get("unbalance") is None:
+            self.assume("parallel-unbalance", "the hardest-working of parallel parts carries 1.2 times its even share (unbalance)")
+        return min(1.0, k / n)
+
+    def split_heat(self, b: dict[str, Any], watts: float) -> dict[str, float]:
+        """Heat per part of a parallel group; the first one named stands for the hardest-working, P = I^2 R."""
+        refs = self.twins(b)
+        even = watts / max(1, len(refs))
+        return {r: even * (self.share(b) * len(refs)) ** 2 if k == 0 else even for k, r in enumerate(refs)}
+
     def block_members(self, b: dict[str, Any]) -> set[str]:
         """All component refs owned by block b (explicit refs, patterns, sheet filter, auto-attached inductor)."""
         found: set[str] = set()
@@ -472,6 +585,7 @@ class BoardGraph:
         for key in ("ic", "part", "l", "high", "low"):
             if b.get(key):
                 found.add(str(b[key]))
+        found |= {str(r) for r in b.get("parallel") or []}
         for key in ("high_fets", "low_fets"):
             for r in b.get(key) or []:
                 found.add(str(r))
@@ -666,7 +780,16 @@ def check_c1_integrity(
                 if fets and len(fets) != 3:
                     add("UNCHECKABLE", name, "bridge-count", f"{k} must list exactly 3 FETs (got {len(fets)})")
         # Verify referenced parts exist
-        part_refs = [str(b[k]) for k in ("ic", "part", "l", "high", "low") if b.get(k)]
+        part_refs = [str(b[k]) for k in ("ic", "part", "l", "high", "low") if b.get(k)] + [str(r) for r in b.get("parallel") or []]
+        if btype in ("series", "switch") and (lead := g.nodes.get(str(b.get("part")))) is not None:
+            legs = lambda cn: {p.net for p in cn.pins.values() if not re.fullmatch(r"G\d?|GATE", p.fn, re.I)}
+            for r in g.twins(b)[1:]:
+                if r in g.nodes and legs(g.nodes[r]) != legs(lead):
+                    add("VIOLATION", name, "parallel-mismatch", f"{r} is listed in parallel with {lead.ref} but is wired to {', '.join(sorted(g.sheet_short(n) for n in legs(g.nodes[r])))}")
+            if len(legs(lead)) == 2 and lead.is_a("Q"):
+                rest = sorted(r for r, cn in g.nodes.items() if r not in g.twins(b) and cn.is_a("Q") and legs(cn) == legs(lead))
+                if rest:
+                    add("MISSING", name, "parallel-part", f"{', '.join(rest)} sit(s) between the same two nets as {lead.ref}; list them under 'parallel' or the current is judged on one part")
         for k in ("high_fets", "low_fets"):
             part_refs += [str(r) for r in (b.get(k) or [])]
         for r in part_refs:
@@ -733,14 +856,11 @@ def check_c1_integrity(
                     add("VIOLATION", name, "wiring-pin-role",
                         f"{prim} {side}put pin is on {', '.join(sorted(g.sheet_short(x) for x in named))}, not {g.sheet_short(rnet)}")
             # A MOSFET switch whose body diode points from input to output can never turn off
-            if btype == "switch" and b.get("out") and (d := cn.pin_net(r"D\d?|DRAIN")) and (src := cn.pin_net(r"S\d?|SOURCE")):
-                try:
-                    ends = (g.resolve_net(str(b["in"])), g.resolve_net(str(b["out"])))
-                except Uncheckable:
-                    ends = ("", "")
-                p_type = cn.kind == "mosfet_p" or (cn.kind != "mosfet_n" and bool(re.search(r"PMOS|P-?CH|_P\b|PFET", f"{cn.about} {cn.value} {cn.sym}", re.I)))
-                if (d, src) == (ends if p_type else ends[::-1]):
-                    add("VIOLATION", name, "body-diode-bypass", f"{prim}: its body diode conducts from {g.sheet_short(ends[0])} to {g.sheet_short(ends[1])}, so the switch never opens (swap drain and source)")
+            if btype == "switch" and g.body_diode_forward(b):
+                if mate := g.back_to_back(b):
+                    add("INFO", name, "back-to-back-switch", f"{prim} and {mate['part']} block in opposite directions: the path is open only while both are off")
+                else:
+                    add("VIOLATION", name, "body-diode-bypass", f"{prim}: its body diode conducts from {b['in']} to {b['out']}, so the switch never opens (swap drain and source)")
             # Active-high EN/SHDN tied directly to GND keeps the rail permanently off
             if btype in ("buck", "boost", "linear", "series"):
                 for p in cn.pins.values():
@@ -778,7 +898,7 @@ def check_c1_integrity(
             if btype in ("buck", "boost") and (hit := g.coil_of(b)):
                 check_pairs.append((hit[0], "inductor"))
         elif btype in ("series", "switch", "clamp") and b.get("part"):
-            check_pairs.append((b["part"], btype))
+            check_pairs += [(r, btype) for r in (g.twins(b) if btype != "clamp" else [b["part"]])]
         elif btype == "filter" and b.get("l"):
             check_pairs.append((b["l"], "filter"))
         elif btype == "half_bridge":
@@ -802,6 +922,7 @@ def check_c1_integrity(
     # 4. Whole-board coverage (skipped only when auditing a single standalone block)
     if target_block is None:
         owners: dict[str, list[str]] = defaultdict(list)
+        helpers: set[str] = set()  # small parts whose block follows from the wiring
         rails: set[str] = set()
         makers: set[str] = set()
         for sname in g.supplies:
@@ -826,6 +947,10 @@ def check_c1_integrity(
             if b.get("type") in ("buck", "boost") and (hit := g.coil_of(b)):
                 rails.add(hit[1])
 
+        for r, name in _helper_diodes(g).items():
+            if r not in owners:
+                owners[r].append(name)
+                helpers.add(r)
         active = [r for r in sorted(g.nodes) if ACTIVE_REF_RE.match(r)]
         active += [
             r for r in sorted(g.nodes)
@@ -846,11 +971,12 @@ def check_c1_integrity(
         used = {str(r) for b in g.blocks for k in ("ic", "part", "l", "high", "low") for r in [b.get(k)] if r and b.get("type") != "other"}
         used |= {r for b in g.blocks if b.get("type") == "led" for r in g.block_members(b)}
         used |= {str(r) for b in g.blocks for k in ("high_fets", "low_fets") for r in b.get(k) or []}
+        used |= {r for b in g.blocks if b.get("type") in ("series", "switch") for r in g.twins(b)}
         used |= {hit[0] for b in g.blocks if b.get("type") in ("buck", "boost") and (hit := g.coil_of(b))}
         counts = ("load", *LOGIC_BLOCK_TYPES)  # a chip in one of these is covered by the current of the block
         idle_by_block: dict[str, list[str]] = defaultdict(list)
         for r in active:
-            if r in used or not owners.get(r) or (re.match(r"(U|IC|Y|RT)\d", r) and any(by_name[n].get("type") in counts for n in owners[r])):
+            if r in used or r in helpers or not owners.get(r) or (re.match(r"(U|IC|Y|RT)\d", r) and any(by_name[n].get("type") in counts for n in owners[r])):
                 continue
             idle_by_block[owners[r][0]].append(r)
         for name, refs in idle_by_block.items():
@@ -907,7 +1033,22 @@ def check_c1_integrity(
     return _summarize("c1_integrity", "C1 Integrity, Agreement & Coverage", findings, cov)
 
 
+def _merge_alike(findings: list[Finding]) -> list[Finding]:
+    """Parts that share one finding word for word become one line: 'Q2, Q3, Q4 V_DS: ...'."""
+    lead = re.compile(r"([A-Z]{1,3}\d+)(?=[ :])")
+    groups: dict[tuple, list[Finding]] = {}
+    for f in findings:
+        m = lead.match(f.text)
+        groups.setdefault((f.level, f.rule, f.scope, f.text[m.end():] if m else f.text, bool(m)), []).append(f)
+    out = []
+    for (*_, tail, named), same in groups.items():
+        refs = list(dict.fromkeys(lead.match(f.text)[1] for f in same)) if named else []
+        out += [replace(same[0], text=", ".join(refs) + tail)] if len(refs) > 1 else same
+    return out
+
+
 def _summarize(check: str, title: str, findings: list[Finding], coverage: str) -> CheckSummary:
+    findings = _merge_alike(findings)
     levels = {f.level for f in findings}
     if "VIOLATION" in levels:
         verdict = "FAIL"
@@ -918,6 +1059,28 @@ def _summarize(check: str, title: str, findings: list[Finding], coverage: str) -
     else:
         verdict = "PASS"
     return CheckSummary(check=check, title=title, verdict=verdict, findings=findings, coverage=coverage)
+
+
+def _helper_diodes(g: BoardGraph) -> dict[str, str]:
+    """Diodes that belong to a block by their wiring: gate to source of its transistor, or switch node to ground of its buck."""
+    out: dict[str, str] = {}
+    for b in g.blocks:
+        fets = g.twins(b) if b.get("type") == "switch" else [str(r) for k in ("high", "low") for r in [b.get(k)] if r] + [str(r) for k in ("high_fets", "low_fets") for r in b.get(k) or []]
+        pairs = [{g.nodes[r].pin_net(r"G\d?|GATE"), g.nodes[r].pin_net(r"S\d?|SOURCE")} for r in fets if r in g.nodes]
+        for ref, cn in g.nodes.items():
+            if cn.is_a("D") and len(cn.ends) == 2 and any(set(cn.ends) == p or _behind_gate_resistor(g, cn.ends, p) for p in pairs):
+                out.setdefault(ref, b["name"])
+            elif cn.is_a("D") and b.get("type") == "buck" and (hit := g.coil_of(b)) and hit[1] in cn.ends and any(g.is_gnd_net(n) for n in cn.ends):
+                out.setdefault(ref, b["name"])
+    return out
+
+
+def _behind_gate_resistor(g: BoardGraph, ends: list[str], pair: set[str | None]) -> bool:
+    """One end on the source, the other one series resistor away from the gate."""
+    for src, far in (ends, ends[::-1]):
+        if src in pair and any(n != src and n in pair for t in g.nets[far].terminals if g.nodes[t.ref].is_a("R") for n in g.nodes[t.ref].other_nets(far)):
+            return True
+    return False
 
 
 def note_if_nothing_checked(g: BoardGraph, add, check_id: str, what: str) -> None:
@@ -1001,6 +1164,53 @@ def _candidate_hint(cn: ComponentNode) -> str:
     return ""
 
 
+INPUT_NAME = re.compile(r"V?BAT|V?IN\b|VIN|VBUS|USB_?5V|DC_?IN|SUPPLY|MAINS?|PV|AKU|(?<![\w.])\+?\d+V\d?(_IN)?$", re.I)
+
+
+def _draft_inputs(g: BoardGraph) -> dict[str, str]:
+    """{net: connector} for nets that look like a board input: on a connector, and named like one."""
+    out = {}
+    for name, nn in g.nets.items():
+        refs = [t.ref for t in nn.terminals if g.nodes[t.ref].is_a("(J|P|CN|CON|X|TB)")]
+        if refs and not nn.is_gnd and INPUT_NAME.search(nn.short_name) and not re.search(r"SENS|_OK|EN$|DET|-$", nn.short_name, re.I):
+            out[name] = min(refs, key=lambda r: (len(g.nodes[r].pins), r))  # a single power terminal before a signal connector
+    return out
+
+
+def _draft_power_path(g: BoardGraph, draft_net: Any, taken: set[str], returns: set[str]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Blocks for the parts that carry the supply onward: (block, limits to fill). Direction is away from the input connectors."""
+    found: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    todo = list(_draft_inputs(g))
+    seen = set(todo)
+    power_pin = lambda net: any(t.kicad_type.startswith("power") for t in g.nets[net].terminals) or any(g.nodes[t.ref].is_a("(J|P|CN|CON|X|TB)") for t in g.nets[net].terminals)
+    while todo:
+        net = todo.pop(0)
+        for t in g.nets[net].terminals:
+            cn = g.nodes[t.ref]
+            legs = {p.net for p in cn.pins.values() if not re.fullmatch(r"G\d?|GATE", p.fn, re.I)}
+            if cn.ref in taken or any(cn.ref in g.twins(b) for b, _ in found) or len(legs) != 2 or any(g.is_gnd_net(n) or n in returns for n in legs):
+                continue
+            far = next(n for n in legs if n != net)
+            tvs = re.search(r"SM[ABCDF]J|SMF|TVS|P[46]SM|zener|ESD", f"{cn.value} {cn.about}", re.I)
+            base = {"stage": "schematic", "in": draft_net(net), "out": draft_net(far)}
+            if cn.is_a("Q") and (power_pin(far) or any(g.nodes[q.ref].is_a("Q") and q.ref != cn.ref for q in g.nets[far].terminals if q.fn in ("D", "S"))):
+                group = sorted((r for r, c in g.nodes.items() if c.is_a("Q") and {p.net for p in c.pins.values() if not re.fullmatch(r"G\d?|GATE", p.fn, re.I)} == legs), key=lambda r: int(re.sub(r"\D", "", r) or 0))
+                blk = {"name": f"{'/'.join(group)} {cn.value}", "type": "switch", **base, "part": group[0], **({"parallel": group[1:]} if len(group) > 1 else {})}
+                found.append((blk, {**_blank_limits("switch"), "i_max_a": None, "vgs_max": None}))
+            elif cn.is_a("D") and not tvs and cn.pin_net(r"A\d?") == net and power_pin(far):
+                found.append(({"name": f"{cn.ref} {cn.value}", "type": "series", **base, "part": cn.ref}, {**_blank_limits("series"), "vf_v": None, "tj_max": None, "rth_ja": None}))
+            elif cn.is_a("R") and (rv := ohms(cn.value)) is not None and rv <= 0.1:
+                found.append(({"name": f"{cn.ref} shunt", "type": "series", **base, "part": cn.ref}, {**_blank_limits("series"), "r_mohm": round(rv * 1e3, 4), "p_max_w": None}))
+            elif cn.is_a("(FB|L)") and power_pin(far):
+                found.append(({"name": f"{cn.ref} {cn.value}", "type": "filter", **base, "l": cn.ref}, _blank_limits("filter")))
+            else:
+                continue
+            if far not in seen:
+                seen.add(far)
+                todo.append(far)
+    return found
+
+
 def cmd_draft(args: argparse.Namespace) -> int:
     net_path = Path(args.netlist)
     out_path = Path(args.out)
@@ -1048,7 +1258,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
     # 2. Detect fuses (series)
     for ref in sorted(g.nodes):
         cn = g.nodes[ref]
-        if cn.is_a("F") and len(cn.pins) == 2:
+        if cn.is_a("F") and cn.ends:
             a, b = (p.net for p in cn.pins.values())
             if draft_net(a) in {blk["in"] for blk in blocks if blk.get("type") != "series"}:
                 a, b = b, a
@@ -1059,15 +1269,29 @@ def cmd_draft(args: argparse.Namespace) -> int:
             nets_spec.setdefault(in_s, {"class": "power_rail", "v_range": None})
             nets_spec.setdefault(out_s, {"class": "power_rail", "v_range": None})
 
-    # 3. Detect TVS clamps on known rails
+    # 3. Follow the power from the input connectors through diodes, transistors, shunts, and beads
+    grounds = sorted({draft_net(far) for n, nn in g.nets.items() if nn.is_gnd for t in nn.terminals
+                      if g.nodes[t.ref].is_a("R") and (rv := ohms(g.nodes[t.ref].value)) is not None and 0 < rv <= 0.02
+                      for far in g.nodes[t.ref].other_nets(n) if not g.nets[far].is_gnd and any(g.nodes[q.ref].is_a("(J|P|CN|CON|X|TB)") for q in g.nets[far].terminals)})
+    for blk, limits in _draft_power_path(g, draft_net, taken, {g.resolve_net(x) for x in grounds}):
+        blocks.append(blk)
+        for r in g.twins(blk) or [blk["l"]]:
+            nodes_spec[r] = {"kind": {"Q": "mosfet_p" if re.search(r"P-?(MOS|CH)", g.nodes[r].about, re.I) else "mosfet_n", "D": "diode", "L": "inductor"}.get(r[0], "other"), "source": "", "limits": dict(limits), "pin_specs": {}}
+            taken.add(r)
+        for side in ("in", "out"):
+            nets_spec.setdefault(blk[side], {"class": "power_rail", "v_range": None})
+
+    # Detect TVS clamps on known rails
     for ref in sorted(g.nodes):
         cn = g.nodes[ref]
         if cn.is_a("D") and re.search(r"SMAJ|SMBJ|SMCJ|SMDJ|SMF|TVS|P6SMB|P4SMA", f"{cn.value} {cn.about}", re.I):
             pin_nets = [p.net for p in cn.pins.values()]
-            non_gnd = [n for n in pin_nets if not g.is_gnd_net(n)]
+            non_gnd = [n for n in pin_nets if not g.is_gnd_net(n) and draft_net(n) not in grounds]
             if len(non_gnd) == 1:
                 in_s = draft_net(non_gnd[0])
-                blocks.append({"name": f"{ref} {cn.value}", "type": "clamp", "stage": "schematic", "part": ref, "in": in_s, "protects": []})
+                behind = {non_gnd[0]} | {g.resolve_net(x["out"]) for x in blocks if x.get("type") in ("series", "filter") and x["in"] == in_s}
+                guard = sorted({t.ref for n in behind for t in g.nets[n].terminals if g.nodes[t.ref].is_a("Q") or (g.nodes[t.ref].is_a("U") and t.kicad_type.startswith("power_in"))})
+                blocks.append({"name": f"{ref} {cn.value}", "type": "clamp", "stage": "schematic", "part": ref, "in": in_s, "protects": guard})
                 nodes_spec[ref] = {"kind": "tvs", "source": "", "limits": _blank_limits("clamp"), "pin_specs": {}}
                 taken.add(ref)
                 nets_spec.setdefault(in_s, {"class": "power_rail", "v_range": None})
@@ -1097,7 +1321,8 @@ def cmd_draft(args: argparse.Namespace) -> int:
         "board": net_path.stem,
         "ambient_c": None,
         "copper_oz": _draft_stackup_oz(args.board),
-        "supplies": {},
+        **({"grounds": grounds} if grounds else {}),
+        "supplies": {draft_net(n): {"connector": r, "v_range": None, "i_max_a": None} for n, r in _draft_inputs(g).items() if draft_net(n) in nets_spec and draft_net(n) not in {x.get("out") for x in blocks}},
         "nets": nets_spec,
         "nodes": nodes_spec,
         "blocks": blocks,
