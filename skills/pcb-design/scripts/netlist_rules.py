@@ -130,11 +130,11 @@ def part_kind(ref: str, value: str, footprint: str, about: str, names: list[str]
     letters = (re.match(r"[A-Za-z_+-]*", ref) or [""])[0].upper().strip("_+-")
     if letters in ("CN", "CON", "CONN", "TB"):
         return "J"
+    body = footprint.split(":")[-1]
     if letters in USUAL:
-        return letters
+        return "J" if letters == "U" and re.search(r"AMASS|(^|_)(XT|MR|MT)(30|60|90)|JST|TerminalBlock|Pin(Header|Socket)", body, re.I) and not CHIP_BODY.search(body) else letters  # a battery plug that somebody numbered as a chip
     if letters in ("IC", "ASIC"):
         return "U"
-    body = footprint.split(":")[-1]
     text, pads = f"{body} {value}", len(names)
     fns = {re.sub(r"^(GATE|DRAIN|SOURCE|BASE|COLLECTOR|EMITTER)", lambda m: m[0][0], n.upper())[:1] for n in names if re.fullmatch(r"([GDSBCE]|GATE|DRAIN|SOURCE|BASE|COLLECTOR|EMITTER)_?[1-4AB]?", n, re.I)}
     if letters in ("RT", "TH", "NTC", "RV", "MOV", "FID", "ANT", "AE") or NO_KIND.search(text):

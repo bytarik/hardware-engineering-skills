@@ -1005,6 +1005,8 @@ def _node_limits(g: BoardGraph, ref: str, role: str) -> dict[str, Any]:
     cn = g.nodes[ref]
     has_rth_chain = cn.limits.get("rth_jc") is not None and cn.limits.get("rth_sa") is not None
     lack = [k for k in BLOCK_LIMIT_NEEDS[role] if cn.limits.get(k) is None and not (k == "rth_ja" and has_rth_chain)]
+    if "rds_ls_mohm" in lack and role == "buck" and any(b.get("ic") == ref and g.freewheel(b) for b in g.blocks):
+        lack.remove("rds_ls_mohm")  # a diode takes the place of the lower transistor
     if not cn.source:
         lack.append("source")
     if lack:
@@ -1047,11 +1049,16 @@ def _buck_loss_w(
     if p.get("c_sw_pf") is None:
         g.assume(f"{ic}:c-sw-270pf", f"{ic}: 270 pF equivalent switch-node capacitance (c_sw_pf)")
     f_hz = parse_range(p["fsw_khz"], f"{ic}.fsw_khz")[1] * 1e3
-    cond = i_out * i_out * (duty * float(p["rds_hs_mohm"]) + (1.0 - duty) * float(p["rds_ls_mohm"])) / 1e3 * hot
+    free = g.freewheel(b) if p.get("rds_ls_mohm") is None else None
+    if p.get("rds_ls_mohm") is None and not free:
+        raise Uncheckable(f"{ic}: missing rds_ls_mohm")
+    vf = float(p.get("diode_vf_v") or g.nodes[free].limits.get("vf_v") or 0.5) if free else 0.0
+    diode_w = vf * i_out * (1.0 - duty)
+    cond = i_out * i_out * (duty * float(p["rds_hs_mohm"]) + (1.0 - duty) * float(p.get("rds_ls_mohm") or 0.0)) / 1e3 * hot
     sw = 0.5 * vin * i_out * t_sw * 1e-9 * f_hz + 0.8 * i_out * 60e-9 * f_hz + c_sw * 1e-12 * vin * vin * f_hz
     iq_w = vin * float(p.get("iq_ma") or 1.0) / 1e3
     g.assume("buck-loss-margin", "estimated buck IC loss carries a 25% margin; supply datasheet 'efficiency' to override")
-    return 1.25 * (cond + sw + iq_w), i_out * i_out * dcr_ohm
+    return 1.25 * (cond + sw + iq_w), i_out * i_out * dcr_ohm + diode_w  # the diode heats itself, not the chip
 
 
 def _boost_loss_w(
@@ -1167,6 +1174,8 @@ def solve_power_network(
     feeds: set[str] = set()
     for sname in g.supplies:
         feeds.add(g.resolve_net(sname))
+    from_pin = g.pin_feeds()  # lit at the highest level of the pin in both corners
+    feeds |= from_pin
     makers: dict[str, dict[str, Any]] = {}
     for b in g.blocks:
         if b.get("out") and b["type"] in ("buck", "boost", "linear", "series", "filter", "switch"):
@@ -1256,7 +1265,7 @@ def solve_power_network(
             if supply_override and fnet in supply_override:
                 volts[fnet] = supply_override[fnet]
             else:
-                volts[fnet] = _block_v_range(g, fnet)[corner]
+                volts[fnet] = _block_v_range(g, fnet)[1 if fnet in from_pin else corner]
         amps: dict[str, float] = defaultdict(float)
         loss_by_block: dict[str, float] = {}
         ic_loss_by_ref: dict[str, float] = {}
@@ -1573,6 +1582,13 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 _limit_check(add, name, "ilim-min", f"{coil_ref} peak vs {ic} I_lim,min", pk_total, float(p["ilim_min"]), "A")
                 _limit_check(add, name, "inductor-sat", f"{coil_ref} peak vs I_sat", pk_total, float(q["isat_a"]), "A")
                 _limit_check(add, name, "inductor-rms", f"{coil_ref} RMS", math.sqrt(i_c * i_c + ripple * ripple / 12.0), float(q["irms_a"]), "A")
+                if p.get("rds_ls_mohm") is None and (free := g.freewheel(b)):
+                    fl = g.nodes[free].limits
+                    if fl.get("i_max_a") is None or fl.get("v_abs_max") is None:
+                        add("MISSING", name, "missing-limits", f"{free} ({g.nodes[free].value}) carries the coil current while the switch is off: give i_max_a and v_abs_max (reverse voltage)")
+                    else:
+                        _limit_check(add, name, "freewheel-current", f"{free} average current", i_c * (1.0 - min(1.0, vmin / hi)), float(fl["i_max_a"]), "A")
+                        _limit_check(add, name, "freewheel-voltage", f"{free} reverse voltage", hi, float(fl["v_abs_max"]), "V", tight=0.8)
                 if p.get("ton_min_ns") and vmin / hi / fmax * 1e9 < float(p["ton_min_ns"]):
                     note = f"t_on {vmin / hi / fmax * 1e9:.0f} ns at {hi:g} V < t_on,min {p['ton_min_ns']:g} ns"
                     if p.get("f_foldback"):  # the datasheet says the chip slows down by itself and keeps regulating
@@ -1816,6 +1832,10 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
             ends = cn.ends
             if not rv:
                 continue
+            if any(any(g.nodes[t.ref].is_a("Q") and re.fullmatch(r"G\d?|GATE", t.fn, re.I) for t in g.nets[e].terminals) and all(
+                    t.ref == ref or g.nodes[t.ref].is_a("(C|D|TP)") or g.nodes[t.ref].is_a("Q") and re.fullmatch(r"G\d?|GATE", t.fn, re.I) for t in g.nets[e].terminals) for e in ends):
+                res_checked += 1
+                continue  # in series with a gate: only charging pulses flow, two voltage ranges say nothing about them
             if cn.limits.get("i_rms_a") is not None and (size_m or cn.limits.get("p_max_w")):
                 res_checked += 1
                 rating = float(cn.limits.get("p_max_w") or CHIP_RESISTOR[size_m[1]][0])

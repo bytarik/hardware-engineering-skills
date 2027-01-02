@@ -1460,7 +1460,47 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         net = xml("bead", {"U1": "AP2204", "FB1": "600R", "U2": "MCU", "J1": "IN"}, {"VBUS": "J1.1 U1.1/VIN/power_in", "+3V3": "U1.3/VOUT/power_out FB1.1 U2.1/VDD/power_in", "+3V3A": "FB1.2 U2.2/VDDA/power_in", "GND": "J1.2 U1.2/GND/power_in U2.3/VSS/power_in"})
         Path(net).write_text(Path(net).read_text(encoding="utf-8").replace("<value>AP2204</value>", '<value>AP2204</value><libsource lib="R" part="AP2204" description="linear regulator"/>'), encoding="utf-8")
         go("board_graph.py", "draft", net, "--out", str(d / "bead.json"))
-        return [b["type"] for b in json.loads((d / "bead.json").read_text(encoding="utf-8"))["blocks"]].count("filter") == 1
+        return [b["type"] for b in json.loads((d / "bead.json").read_text(encoding="utf-8"))["blocks"]].count("series") == 1
+
+    def sketch_bridge() -> bool:
+        nets = {"VBAT": "U6.1 D1.1/K U1.1/VM/passive " + " ".join(f"Q{k}.3/D" for k in (1, 3, 5, 7)), "GND": "U6.2 D1.2/A U1.2/GND/passive Q8.2/S " + " ".join(f"R{k}.2" for k in (1, 2, 3)), "LX": "Q7.2/S Q8.3/D L1.1", "VO": "L1.2 U1.9"}
+        for k, (h, low) in enumerate(((1, 2), (3, 4), (5, 6)), 1):
+            nets |= {f"PH{k}": f"Q{h}.2/S Q{low}.3/D U6.{k + 2}", f"SH{k}": f"Q{low}.2/S R{k}.1", f"GH{k}": f"Q{h}.1/G U1.{k + 2}", f"GL{k}": f"Q{low}.1/G U1.{k + 5}"}
+        net = Path(xml("bridge", {**{f"Q{k}": "CSD18540Q5B" for k in range(1, 9)}, **{f"R{k}": "50m" for k in (1, 2, 3)}, "U1": "DRV8323", "U6": "XT30PW", "D1": "SMBJ26A", "L1": "33u"}, nets))
+        net.write_text(net.read_text(encoding="utf-8").replace("<value>XT30PW</value>", "<value>XT30PW</value><footprint>C:AMASS_XT30PW-M_1x02</footprint>"), encoding="utf-8")
+        go("board_graph.py", "draft", str(net), "--out", str(d / "bridge.json"))
+        got = json.loads((d / "bridge.json").read_text(encoding="utf-8"))
+        three = [b for b in got["blocks"] if "bridge" in b["type"]]
+        return len(three) == 1 and three[0]["high_fets"] == ["Q1", "Q3", "Q5"] and three[0]["low_fets"] == ["Q2", "Q4", "Q6"] and "U1" in next(b for b in got["blocks"] if b["type"] == "clamp")["protects"] and got["supplies"]["VBAT"]["connector"] == "U6"
+
+    buck_parts = {"U1": "LMR16006", "L1": "33u", "D3": "PMEG6010", "C1": "10u", "C2": "22u", "C3": "100n", "R1": "100k", "R2": "17.8k", "J1": "IN"}
+    buck_nets = {"VIN": "J1.1 U1.1/VIN/power_in C1.1", "SW": "U1.2/SW/output L1.1 D3.1/K C3.1", "CB": "U1.3/CB/passive C3.2", "+5V": "L1.2 C2.1 R1.1", "FB": "R1.2 R2.1 U1.4/FB/input", "GND": "J1.2 U1.5/GND/power_in D3.2/A C1.2 C2.2 R2.2"}
+    buck_ic = {"vin_min": 4, "vin_max": 60, "iout_max": 0.6, "ilim_min": 1.2, "fsw_khz": 700, "rds_hs_mohm": 900, "tj_max": 150, "rth_ja": 50, "vref": 0.765, "t_ss_ms": 2}
+
+    def graph_of(name: str, parts: dict, nets: dict, spec: dict, about: dict[str, str] | None = None) -> str:
+        net = Path(xml(name, parts, nets))
+        text = net.read_text(encoding="utf-8")
+        for r, words in (about or {}).items():
+            text = text.replace(f'<comp ref="{r}"><value>{parts[r]}</value>', f'<comp ref="{r}"><value>{parts[r]}</value><libsource lib="D" part="{r[0]}" description="{words}"/>')
+        net.write_text(text, encoding="utf-8")
+        (d / f"{name}.json").write_text(json.dumps({"schema_version": 1, "ambient_c": [0, 40], "nodes": {}, **spec}), encoding="utf-8")
+        return go("board_graph.py", "check", str(d / f"{name}.json"), str(net))[1]
+
+    def diode_buck() -> bool:
+        say = lambda name, free, **ic: graph_of(name, buck_parts, buck_nets, {"supplies": {"VIN": {"connector": "J1", "v_range": [9, 25]}}, "nets": {"VIN": {"v_range": [9, 25]}, "+5V": {"v_range": [4.9, 5.2]}},
+            "nodes": {"U1": {"source": "x", "limits": {**buck_ic, **ic}}, "L1": {"source": "x", "limits": {"isat_a": 2.5, "irms_a": 1.8, "dcr_mohm": 170}}, "D3": {"source": "x", "limits": free}},
+            "blocks": [{"name": "buck", "type": "buck", "stage": "schematic", "ic": "U1", "in": "VIN", "out": "+5V"}, {"name": "load", "type": "load", "stage": "schematic", "in": "+5V", "parts": ["R1"], "current_a": 0.5, "source": "x"}]})
+        good, weak, blank = say("dbuck1", {"vf_v": 0.6, "i_max_a": 1.0, "v_abs_max": 60}), say("dbuck2", {"vf_v": 0.6, "i_max_a": 0.2, "v_abs_max": 20}), say("dbuck3", {})
+        return "rds_ls_mohm" not in good + blank and "VIOLATION" not in good and "VIOLATION   [freewheel-current]" in weak and "VIOLATION   [freewheel-voltage]" in weak and "missing D3.vf_v" in blank
+
+    def small_things() -> bool:
+        parts = {"U1": "MCU", "D4": "LED", "R23": "1k", "Q1": "N-Channel 2N7002", "R16": "10", "C1": "10u", "J1": "IN", "R5": "100k"}
+        nets = {"+3V3": "J1.1 U1.1/VDD/power_in C1.1", "GND": "J1.2 U1.2/VSS/power_in D4.1/K C1.2 Q1.2/S", "LED_OUT": "U1.3/PC10/bidirectional R23.1", "LA": "R23.2 D4.2/A", "GD": "U1.4/PA0/output R16.1", "G": "R16.2 Q1.1/G", "LOAD": "Q1.3/D J1.3"}
+        say = lambda name, **r: graph_of(name, {**parts, **r}, nets, {"supplies": {"+3V3": {"connector": "J1", "v_range": [3.2, 3.4]}}, "nets": {"+3V3": {"v_range": [3.2, 3.4]}, "LED_OUT": {"v_range": [0, 3.4]}, "GD": {"v_range": [0, 12]}, "G": {"v_range": [0, 12]}},
+            "nodes": {"D4": {"source": "x", "limits": {"vf_v": 2.0, "i_max_a": 0.02}}},
+            "blocks": [{"name": "led", "type": "led", "stage": "schematic", "in": "LED_OUT", "r": "R23", "parts": ["D4", "R23"]}, {"name": "mcu", "type": "load", "stage": "schematic", "in": "+3V3", "parts": ["U1"], "current_a": 0.05, "source": "x"}]}, {"C1": "10u,50V X7R"})
+        good, hot = say("led1"), say("led2", R23="10")
+        return not any(w in good for w in ("orphan-rail", "collapsed", "resistor-stress", "cap-unrated", "VIOLATION   [led")) and "VIOLATION   [led" in hot
 
     def undriven_ok() -> bool:
         net = xml("und", {"U1": "LNK3202", "U2": "PC817", "U3": "STM32F030", "C1": "100n", "U4": "PAM8403", "C2": "1u", "U5": "X", "C3": "1n", "J1": "P"},
@@ -1591,7 +1631,10 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
          and "[supply-pin] U1" in rules(xml("rd2", {"U1": "LDO", "C1": "1u", "U2": "X"}, {"VBAT": "U1.3/GND/power_in C1.2 U2.1/Z/power_in", "VISO": "U1.1/IN/power_in C1.1"}))),
         ("project scan: a parts list belongs to the board it is named after, else to the nearest one", (lambda o, a, b: o(Path("/p/A/fab/A_BOM.csv"), [a, b]) == [a] and o(Path("/p/B/fab/bom.csv"), [a, b]) == [b] and o(Path("/p/bom.csv"), [a, b]) == [a, b])(__import__("project_scan").owners, Path("/p/A/A.kicad_pcb"), Path("/p/B/B.kicad_pcb"))),
         ("one command: two versions of one board are not plugged into each other", "MATES" not in go("run_checks.py", folder("twins", {n: plug_part("J1", "GND", "+3V3", "SIG_A", "SIG_B", "SIG_C") + cap + res for n in ("full", "lite")}))[1]),
+        ("draft: three half-bridges with shunts are one three-phase bridge, the clamp protects the driver too, a battery plug called U6 is an input, and a converter's own pair is no bridge", sketch_bridge()),
         ("draft: one bead is one block, also when it is reached from both sides", sketch_bead()),
+        ("graph: a buck with a diode instead of a lower transistor is calculated, its diode is judged for current and reverse voltage, and a wrong diode fails", diode_buck()),
+        ("graph: an LED on a controller pin is calculated, a resistor in front of a gate has no steady heat, and '10u,50V' in the description is a rating", small_things()),
         ("graph: an input that only an optocoupler without pin types can drive is a question, NRST of an STM32 with its capacitor is none, an unused audio input on a capacitor neither", undriven_ok()),
         ("rules: a signal that meets ground in the plug is a violation, a detect pin is none", "a signal is held at ground" in plug("plsig", "GND", "+5V", "GND", "B") and "mate-ground" not in rules(xml("det1", {"J1": "H", "U1": "X"}, {"GND": "J1.1 U1.1/GND/power_in", "A": "J1.2", "PLUG_DET": "J1.3", "B": "J1.4"}), "--mate", xml("det2", {"J9": "H", "U3": "X"}, {"GND": "J9.1 J9.3 U3.1/GND/power_in", "A": "J9.2", "B": "J9.4"}), "J1:J9")),
         ("rules: a P channel whose gate resistor or clamp goes to the drain is reversed, one with both at the source is not, and a charger must not reach the battery through the body diode",

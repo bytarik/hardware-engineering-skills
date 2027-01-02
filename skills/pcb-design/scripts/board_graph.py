@@ -212,6 +212,8 @@ class ComponentNode:
         for text in (self.value, *told):
             if m := re.search(r"(?<![\w.])(\d+(?:\.\d+)?)\s*V(?:DC)?(?![A-Za-z])", text.replace(",", "."), re.I):
                 return float(m[1])
+        if self.is_a("C") and (m := re.search(r"(?:^|\s)\d+(?:[.,]\d+)?\s*[pnuµμ]F?\s*[,;/ ]\s*(\d+(?:\.\d+)?)\s*V\b", self.about)):
+            return float(m[1])  # many write "22u,50V" into the description and only "22u" into the value
         for k, v in self.fields.items():
             if re.fullmatch(r"\s*(rated\s*)?volt(age|s)?(\s*(rating|rated|max))?\s*", k, re.I) and re.fullmatch(r"\s*\d+(\.\d+)?\s*", v):
                 return float(v)
@@ -612,6 +614,17 @@ class BoardGraph:
                 return o
         return None
 
+    def freewheel(self, b: dict[str, Any]) -> str | None:
+        """The diode from ground to the switch node of a buck that has no lower transistor."""
+        hit = self.coil_of(b) if b.get("type") == "buck" else None
+        return next((t.ref for t in self.nets[hit[1]].terminals if self.nodes[t.ref].is_a("D") and any(self.is_gnd_net(n) for n in self.nodes[t.ref].other_nets(hit[1]))), None) if hit else None
+
+    def pin_feeds(self) -> set[str]:
+        """Nets on which a chip pin, no supply, feeds an LED."""
+        rails = {self.resolve_net(str(n)) for n in [*self.supplies, *(b["out"] for b in self.blocks if b.get("out"))]}
+        nets = {self.resolve_net(str(b["in"])) for b in self.blocks if b.get("type") == "led" and b.get("in")} - rails
+        return {n for n in nets if any(self.nodes[t.ref].is_a("U") and not t.kicad_type.startswith("power") for t in self.nets[n].terminals)}
+
     def twins(self, b: dict[str, Any]) -> list[str]:
         """The part of a series or switch block and every part wired in parallel with it."""
         return [str(r) for r in dict.fromkeys([b.get("part"), *(b.get("parallel") or [])]) if r]
@@ -980,6 +993,8 @@ def check_c1_integrity(
             cn = g.nodes[ref]
             has_rth_chain = cn.limits.get("rth_jc") is not None and cn.limits.get("rth_sa") is not None
             lack = [k for k in BLOCK_LIMIT_NEEDS[role] if cn.limits.get(k) is None and not (k == "rth_ja" and has_rth_chain)]
+            if "rds_ls_mohm" in lack and role == "buck" and (free := g.freewheel(b)):  # a diode takes the place of the lower transistor
+                lack = [k for k in lack if k != "rds_ls_mohm"] + ([] if cn.limits.get("diode_vf_v") or g.nodes[free].limits.get("vf_v") else [f"{free}.vf_v"])
             if not cn.source:
                 lack.append("source")
             if lack:
@@ -1012,6 +1027,10 @@ def check_c1_integrity(
                         pass
             if b.get("type") in ("buck", "boost") and (hit := g.coil_of(b)):
                 rails.add(hit[1])
+        try:
+            makers |= g.pin_feeds()
+        except Uncheckable:
+            pass  # the wrong name is reported where it is used
 
         for r, name in _helper_diodes(g).items():
             if r not in owners:
@@ -1293,7 +1312,9 @@ def _draft_power_path(g: BoardGraph, draft_net: Any, taken: set[str], returns: s
                 found.append(({"name": f"{cn.ref} {cn.value}", "type": "series", **base, "part": cn.ref}, {**_blank_limits("series"), "vf_v": None, "tj_max": None, "rth_ja": None}))
             elif cn.is_a("R") and (rv := ohms(cn.value)) is not None and rv <= 0.1:
                 found.append(({"name": f"{cn.ref} shunt", "type": "series", **base, "part": cn.ref}, {**_blank_limits("series"), "r_mohm": round(rv * 1e3, 4), "p_max_w": None}))
-            elif cn.is_a("(FB|L)") and power_pin(far):
+            elif (cn.is_a("FB") or cn.is_a("L") and re.search(r"ferrite|bead", f"{cn.value} {cn.about}", re.I)) and power_pin(far):  # a bead has an impedance and no inductance to calculate with
+                found.append(({"name": f"{cn.ref} {cn.value}", "type": "series", **base, "part": cn.ref}, {**_blank_limits("series"), "r_mohm": None, "p_max_w": None}))
+            elif cn.is_a("L") and power_pin(far):
                 found.append(({"name": f"{cn.ref} {cn.value}", "type": "filter", **base, "l": cn.ref}, _blank_limits("filter")))
             else:
                 continue
@@ -1301,6 +1322,27 @@ def _draft_power_path(g: BoardGraph, draft_net: Any, taken: set[str], returns: s
                 seen.add(far)
                 todo.append(far)
     return found
+
+
+def _draft_bridges(g: BoardGraph) -> list[tuple[str, str, str]]:
+    """(rail, upper transistor, lower transistor) of every half-bridge: one net that is the far end of the upper and the near end of the lower one."""
+    found: dict[tuple[str, str], tuple[list[str], list[str]]] = {}
+    legs = {r: (cn.pin_net(r"D\d?|DRAIN"), cn.pin_net(r"S\d?|SOURCE")) for r, cn in g.nodes.items() if cn.is_a("Q")}
+
+    def to_ground(net: str) -> bool:
+        return g.is_gnd_net(net) or any(g.nodes[t.ref].is_a("R") and (v := ohms(g.nodes[t.ref].value)) is not None and v <= 0.1 and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(net)) for t in g.nets[net].terminals)
+
+    for low, (phase, foot) in legs.items():
+        if not phase or not foot or g.is_gnd_net(phase) or not to_ground(foot) or any(g.nodes[t.ref].is_a("L") for t in g.nets[phase].terminals):
+            continue  # with a coil on the middle it is the power stage of a converter
+        for high, (d, s) in legs.items():
+            rail = d if s == phase else s if d == phase and fet_type(g.rules, high) == "P" else None
+            if high != low and rail and rail != phase and not g.is_gnd_net(rail) and (g.nets[rail].is_supply or INPUT_NAME.search(g.nets[rail].short_name)) and not re.search(r"SENS|DET|_OK|EN$", g.nets[rail].short_name, re.I):
+                up, down = found.setdefault((rail, phase), ([], []))
+                up += [high] * (high not in up)
+                down += [low] * (low not in down)
+    by_number = lambda r: int(re.sub(r"\D", "", r) or 0)
+    return sorted(((rail, h, x) for (rail, _), (up, down) in found.items() for h, x in zip(sorted(up, key=by_number), sorted(down, key=by_number))), key=lambda p: (p[0], by_number(p[1])))  # transistors in parallel become pairs of their own, each with its share of the current
 
 
 def cmd_draft(args: argparse.Namespace) -> int:
@@ -1334,6 +1376,10 @@ def cmd_draft(args: argparse.Namespace) -> int:
             nodes_spec[ref] = {"kind": "regulator_buck", "source": "", "limits": {**_blank_limits("buck"), "vref": None}, "pin_specs": {}}
             nodes_spec[hit[0]] = {"kind": "inductor", "source": "", "limits": _blank_limits("inductor"), "pin_specs": {}}
             taken |= {ref, hit[0]}
+            if free := g.freewheel(blocks[-1]):
+                del nodes_spec[ref]["limits"]["rds_ls_mohm"]
+                nodes_spec[free] = {"kind": "diode", "source": "", "limits": {"vf_v": None, "i_max_a": None, "v_abs_max": None}, "pin_specs": {}}
+                taken.add(free)
             nets_spec.setdefault(in_s, {"class": "power_rail", "v_range": None})
             nets_spec.setdefault(out_s, {"class": "power_rail", "v_range": None})
         elif vout and vin and vin != vout and re.search(r"regul|LDO|linear", cn.about, re.I):
@@ -1365,6 +1411,21 @@ def cmd_draft(args: argparse.Namespace) -> int:
             nets_spec.setdefault(in_s, {"class": "power_rail", "v_range": None})
             nets_spec.setdefault(out_s, {"class": "power_rail", "v_range": None})
 
+    rows: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+    for rail, high, low in _draft_bridges(g):
+        rows[rail, g.nodes[high].value].append((high, low))
+    for (rail, _), pairs in rows.items():
+        three = len(pairs) == 3
+        for group in [pairs] if three else [[p] for p in pairs]:
+            highs, lows = [h for h, _ in group], [x for _, x in group]
+            blk = {"name": f"bridge {'/'.join(highs)}", "type": "three_phase_bridge" if three else "half_bridge", "stage": "schematic", "in": draft_net(rail),
+                   **({"high_fets": highs, "low_fets": lows} if three else {"high": highs[0], "low": lows[0]}), "current_a": None, "bus_current_a": None, "fsw_khz": None, "source": ""}
+            blocks.append(blk)
+            for r in (*highs, *lows):
+                nodes_spec[r] = {"kind": "mosfet_p" if fet_type(g.rules, r) == "P" else "mosfet_n", "source": "", "limits": {**_blank_limits(blk["type"]), "vgs_max": None}, "pin_specs": {}}
+                taken.add(r)
+            nets_spec.setdefault(draft_net(rail), {"class": "power_rail", "v_range": None})
+
     # 3. Follow the power from the input connectors through diodes, transistors, shunts, and beads
     grounds = sorted({draft_net(far) for n, nn in g.nets.items() if nn.is_gnd for t in nn.terminals
                       if g.nodes[t.ref].is_a("R") and (rv := ohms(g.nodes[t.ref].value)) is not None and 0 < rv <= 0.02
@@ -1386,7 +1447,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
             if len(non_gnd) == 1:
                 in_s = draft_net(non_gnd[0])
                 behind = {non_gnd[0]} | {g.resolve_net(x["out"]) for x in blocks if x.get("type") in ("series", "filter") and x["in"] == in_s}
-                guard = sorted({t.ref for n in behind for t in g.nets[n].terminals if g.nodes[t.ref].is_a("Q") or (g.nodes[t.ref].is_a("U") and t.kicad_type.startswith("power_in"))})
+                guard = sorted({t.ref for n in behind for t in g.nets[n].terminals if g.nodes[t.ref].is_a("Q") or (g.nodes[t.ref].is_a("U") and (t.kicad_type.startswith("power_in") or re.fullmatch(r"P?V(M|IN|DD|CC|S|DRAIN|BAT|SUP|PP)\w*", t.fn)))})
                 blocks.append({"name": f"{ref} {cn.value}", "type": "clamp", "stage": "schematic", "part": ref, "in": in_s, "protects": guard})
                 nodes_spec[ref] = {"kind": "tvs", "source": "", "limits": _blank_limits("clamp"), "pin_specs": {}}
                 taken.add(ref)
