@@ -1028,234 +1028,6 @@ def test_field_checks(d: Path) -> list[tuple[str, bool]]:
     ]
 
 
-def test_block_check(d: Path) -> list[tuple[str, bool]]:
-    """One 24 V -> 5 V supply worked out by hand; every case changes a single thing in it."""
-    comps = {"F1": "2A", "U1": "BUCK", "L1": "10uH 3A", "R1": "30k", "R2": "10k", "C1": "22uF 25V", "U2": "LDO", "U3": "MCU", "D1": "SS14", "Q1": "FET", "Q2": "FET"}
-    nets = {"VBAT": "F1.1", "VIN": "F1.2 U1.1/VIN/power_in", "SW": "U1.2/SW/output L1.1", "+5V": "L1.2 R1.1 C1.1 D1.2/A", "VD": "D1.1/K U2.1/VIN/power_in",
-            "FB": "R1.2 R2.1 U1.3/FB/input", "+3V3": "U2.2/VOUT/power_out U3.1/VDD/power_in", "GND": "R2.2 C1.2 U1.4/GND/power_in U2.3/GND/power_in U3.2/VSS/power_in"}
-
-    def netlist(name: str, comps: dict, nets: dict, size: str = "") -> str:
-        body = "".join(f'<net name="{n}">' + "".join('<node ref="{}" pin="{}" pinfunction="{}" pintype="{}"/>'.format(*(t.split("/")[0].split(".") + (t.split("/")[1:] + ["", "passive"])[:2])) for t in nodes.split()) + "</net>" for n, nodes in nets.items())
-        cs = "".join(f'<comp ref="{r}"><value>{v}</value><footprint>{size}</footprint><libsource part="{v}" description="{"LDO regulator" if v == "LDO" else ""}"/></comp>' for r, v in comps.items())
-        f = d / f"bc_{name}.xml"
-        f.write_text(f"<export><components>{cs}</components><nets>{body}</nets></export>", encoding="utf-8")
-        return str(f)
-
-    xml = netlist("ok", comps, nets)
-    (d / "sweep.md").write_text("fault sweep log\n", encoding="utf-8")
-    base = {
-        "ambient_c": [-20, 40], "copper_oz": [1, 0.5], "supplies": {"VBAT": None},
-        "nets": {"VBAT": [20.1, 24], "VIN": [20, 24], "+5V": [4.7, 5.3], "VD": [4.1, 5.0], "+3V3": [3.2, 3.4]},
-        "parts": {
-            "F1": {"source": "ds", "i_max_a": 2, "r_mohm": 50, "p_max_w": 1},
-            "U1": {"source": "ds", "vin_min": 6, "vin_max": 36, "iout_max": 2, "ilim_min": 2, "fsw_khz": [400, 500], "rds_hs_mohm": 100, "rds_ls_mohm": 60, "tj_max": 125, "rth_ja": 40, "vref": 1.25, "efficiency": 0.9},
-            "L1": {"source": "ds", "isat_a": 3, "irms_a": 3, "dcr_mohm": 50, "tol": 0}, "C1": {"c_eff_uf": 10},
-            "D1": {"source": "ds", "i_max_a": 2, "vf_v": 0.5, "p_max_w": 2}, "U2": {"source": "ds", "cmos_pass": True, "vin_max": 5.5, "vdo_v": 0.4, "iout_max": 1.25, "tj_max": 125, "rth_ja": 25}},
-        "blocks": [
-            {"name": "fuse", "type": "series", "part": "F1", "in": "VBAT", "out": "VIN"}, {"name": "buck", "type": "buck", "ic": "U1", "in": "VIN", "out": "+5V", "evidence": {"stability": "sweep.md"}},
-            {"name": "diode", "type": "series", "part": "D1", "in": "+5V", "out": "VD"}, {"name": "ldo", "type": "linear", "ic": "U2", "in": "VD", "out": "+3V3", "evidence": {"stability": "sweep.md"}},
-            {"name": "mcu", "type": "load", "in": "+3V3", "parts": ["U3"], "current_a": 1.0, "source": "ds"}, {"name": "spare", "type": "other", "parts": ["Q*"]}],
-        "evidence": {"fault": "sweep.md", "startup": "sweep.md", "protection": "NA: current-limited bench supply only"}}
-    count = iter(range(999))
-
-    def go(rc: int, *needles: str, x: str = xml, extra: tuple = (), **change) -> bool:
-        """change: 'parts__U1__ilim_min=1.5' sets one value; None deletes it; blocks are addressed by name."""
-        s = json.loads(json.dumps(base))
-        for path, val in change.items():
-            *way, last = path.split("__")
-            node = s
-            for k in way:
-                node = next(b for b in node if b["name"] == k) if isinstance(node, list) else node[k]
-            if val is None:
-                node.pop(last, None)
-            elif isinstance(node, dict):
-                node[last] = val
-        f = d / f"bc_{next(count)}.json"
-        f.write_text(json.dumps(s), encoding="utf-8")
-        c, o, e = run("block_check.py", "check", str(f), x, *extra)
-        return c == rc and all(t in o + e for t in needles) and "Traceback" not in e
-
-    def board(name: str, width: float, more: str = "", hop: bool | str = False) -> tuple:
-        p = d / f"bc_{name}.kicad_pcb"
-        w = lambda net, x1, x2, y, wd=2.0: f'  (segment (start {x1} {y}) (end {x2} {y}) (width {wd}) (layer "F.Cu") (net "{net}"))\n'
-        p.write_text(BOARD4 % (80, 80) + _fp("F1", 5, 20, _pad("1", "VBAT") + _pad("2", "VIN", 5)) + _fp("U1", 20, 20, _pad("1", "VIN") + _pad("2", "SW", 5)) + _fp("L1", 40, 20, _pad("1", "SW") + _pad("2", "+5V", 5))
-                     + _fp("D1", 55, 20, _pad("2", "+5V") + _pad("1", "VD", 5)) + _fp("U2", 65, 20, _pad("1", "VD") + _pad("2", "+3V3", 5)) + _fp("U3", 75, 20, _pad("1", "+3V3"))
-                     + w("VIN", 10, 20, 20) + w("SW", 25, 32, 20) + (w("SW", 32, 34, 20, width) if not hop else w("SW", 31, 32, 20).replace("F.Cu", hop) + w("SW", 32, 34, 20, width).replace("F.Cu", hop) + w("SW", 34, 35, 20).replace("F.Cu", hop) if isinstance(hop, str) else _via("SW", 32, 20) + w("SW", 32, 34, 20).replace("F.Cu", "B.Cu") + _via("SW", 34, 20)) + w("SW", 34, 40, 20) + w("+5V", 45, 55, 20) + w("VD", 60, 65, 20) + w("+3V3", 70, 75, 20) + more + ")\n", encoding="utf-8")
-        return ("--board", str(p))
-
-    bridge = {"name": "spare", "type": "half_bridge", "high": "Q1", "low": "Q2", "in": "VIN", "current_a": 20, "bus_current_a": 0.1, "fsw_khz": 20, "source": "motor", "overshoot_v": 10}
-    fet = {"source": "ds", "vds_max": 60, "rds_hot_mohm": 2, "t_on_ns": 60, "t_off_ns": 40, "qg_nc": 100, "tj_max": 150, "rth_ja": 10}
-
-    def with_bridge(rc: int, *needles: str, **over) -> bool:
-        s = json.loads(json.dumps(base))
-        s["blocks"][-1] = {**bridge, **over}
-        s["parts"].update(Q1=fet, Q2=fet)
-        f = d / f"bc_{next(count)}.json"
-        f.write_text(json.dumps(s), encoding="utf-8")
-        c, o, e = run("block_check.py", "check", str(f), xml)
-        return c == rc and all(t in o + e for t in needles) and "Traceback" not in e
-
-    def filt(rc: int, *needles: str, amps: float = 1, **over) -> bool:
-        x = netlist("filt", {"L1": "10uH", "C1": "22uF", "U1": "CONV"}, {"VBAT": "L1.1", "VF": "L1.2 C1.1 U1.1/VIN/power_in", "GND": "C1.2 U1.2/GND/power_in"})
-        s = {"ambient_c": 25, "supplies": {"VBAT": None}, "nets": {"VBAT": [12, 14], "VF": [11.7, 14]}, "parts": {"L1": {"source": "ds", "dcr_mohm": 50, "isat_a": 3, "irms_a": 3}, "C1": {"c_eff_uf": 10}}, "evidence": base["evidence"],
-             "blocks": [{"name": "f", "type": "filter", "l": "L1", "in": "VBAT", "out": "VF", **over}, {"name": "u", "type": "load", "in": "VF", "parts": ["U1"], "current_a": amps, "source": "ds"}]}
-        f = d / f"bc_{next(count)}.json"
-        f.write_text(json.dumps(s), encoding="utf-8")
-        c, o, e = run("block_check.py", "check", str(f), x)
-        return c == rc and all(t in o + e for t in needles) and "Traceback" not in e
-
-    def trunk() -> bool:
-        """0.25 mm trunk (0.87 A) splitting to two 0.6 A loads: each branch alone fits, the sum does not."""
-        x = netlist("trunk", {"J1": "IN", "U1": "A", "U2": "B"}, {"V5": "J1.1 U1.1/VDD/power_in U2.1/VDD/power_in", "GND": "J1.2 U1.2/VSS/power_in U2.2/VSS/power_in"})
-        p = d / "bc_trunk.kicad_pcb"
-        line = lambda x1, y1, x2, y2, w: f'  (segment (start {x1} {y1}) (end {x2} {y2}) (width {w}) (layer "F.Cu") (net "V5"))\n'
-        p.write_text(BOARD4 % (80, 80) + _fp("J1", 5, 20, _pad("1", "V5")) + _fp("U1", 40, 10, _pad("1", "V5")) + _fp("U2", 40, 30, _pad("1", "V5")) + line(5, 20, 20, 20, 0.25) + line(20, 20, 40, 10, 1) + line(20, 20, 40, 30, 1) + ")\n", encoding="utf-8")
-        s = {"ambient_c": 25, "copper_oz": [1, 0.5], "supplies": {"V5": "J1"}, "nets": {"V5": [4.9, 5.1]}, "evidence": base["evidence"], "blocks": [{"name": u, "type": "load", "in": "V5", "parts": [u], "current_a": 0.6, "source": "ds"} for u in ("U1", "U2")]}
-        f = d / "bc_trunk.json"
-        f.write_text(json.dumps(s), encoding="utf-8")
-        c, o, _ = run("block_check.py", "check", str(f), x, "--board", str(p))
-        return c == 1 and "1.20 A, copper carries 0.87 A" in o and "0.25 mm track at (5.0, 20.0)" in o
-
-    def small(name: str, comps: dict, nets: dict, spec: dict, body: str = "") -> tuple[int, str]:
-        x = netlist(name, comps, nets)
-        f = d / f"bc_{name}.json"
-        f.write_text(json.dumps({"ambient_c": 25, "copper_oz": [1, 0.5], "evidence": base["evidence"], **spec}), encoding="utf-8")
-        extra = ()
-        if body:
-            b = d / f"bc_{name}.kicad_pcb"
-            b.write_text(BOARD4 % (80, 80) + body + ")\n", encoding="utf-8")
-            extra = ("--board", str(b))
-        c, o, e = run("block_check.py", "check", str(f), x, *extra)
-        return (9 if "Traceback" in e else c), o + e
-
-    def loadsw(rc: int, *needles: str, low: float) -> bool:
-        c, o = small(f"lsw{low}", {"Q1": "FET", "U1": "A"}, {"VBAT": "Q1.1/D", "VSW": "Q1.2/S U1.1/VDD/power_in", "GND": "U1.2/VSS/power_in"}, {
-            "supplies": {"VBAT": None}, "nets": {"VBAT": [12, 12], "VSW": [low, 12]}, "parts": {"Q1": {"source": "ds", "vds_max": 40, "rds_hot_mohm": 100, "tj_max": 150, "rth_ja": 20}},
-            "blocks": [{"name": "sw", "type": "switch", "part": "Q1", "in": "VBAT", "out": "VSW", "evidence": {"turn-off": "sweep.md"}}, {"name": "u", "type": "load", "in": "VSW", "parts": ["U1"], "current_a": 5, "source": "ds"}]})
-        return c == rc and all(t in o for t in needles)
-
-    def middle() -> bool:
-        line = lambda x1, y1, x2, y2, w, layer="F.Cu": f'  (segment (start {x1} {y1}) (end {x2} {y2}) (width {w}) (layer "{layer}") (net "V5"))\n'
-        load = lambda u, a: {"name": u, "type": "load", "in": "V5", "parts": [u], "current_a": a, "source": "ds"}
-        nets = {"V5": "J1.1 U1.1/VDD/power_in U2.1/VDD/power_in", "GND": "J1.2 U1.2/VSS/power_in U2.2/VSS/power_in"}
-        spec = {"supplies": {"V5": "J1"}, "nets": {"V5": [4.9, 5.1]}}
-        c1, o1 = small("mid", {"J1": "IN", "U1": "A", "U2": "B"}, nets, {**spec, "blocks": [load("U1", 1), load("U2", 1)]},
-                       _fp("J1", 30, 20, _pad("1", "V5")) + _fp("U1", 10, 20, _pad("1", "V5")) + _fp("U2", 50, 20, _pad("1", "V5")) + line(10, 20, 50, 20, 0.5))
-        # four 0.3 mm vias 0.45 mm beside the centerline of a 2 mm track: two per layer change, 1.48 A
-        side = "".join(_via("V5", x, y) for x in (20, 30) for y in (19.55, 20.45))
-        c2, o2 = small("side", {"J1": "IN", "U1": "A"}, {"V5": "J1.1 U1.1/VDD/power_in", "GND": "J1.2 U1.2/VSS/power_in"}, {**spec, "blocks": [load("U1", 1)]},
-                       _fp("J1", 5, 20, _pad("1", "V5")) + _fp("U1", 45, 20, _pad("1", "V5")) + line(5, 20, 20, 20, 2) + line(20, 20, 30, 20, 2, "B.Cu") + line(30, 20, 45, 20, 2) + side)
-        return c1 == 0 and "2.00 A, copper carries 2.88 A" in o1 and c2 == 0 and "copper carries 1.48 A" in o2
-
-    def clamp(rc: int, *needles: str, survive: float | None = 40, **limits) -> bool:
-        c, o = small(f"cl{next(count)}", {"D1": "TVS", "U1": "A"}, {"VBAT": "D1.1/K U1.1/VDD/power_in", "GND": "D1.2/A U1.2/VSS/power_in"}, {
-            "supplies": {"VBAT": None}, "nets": {"VBAT": [12, 24]}, "parts": {"D1": {"source": "ds", "vrwm": 26, **limits}, "U1": {"v_abs_max": survive}},
-            "blocks": [{"name": "tvs", "type": "clamp", "part": "D1", "in": "VBAT", "protects": ["U1"]}, {"name": "u", "type": "load", "in": "VBAT", "parts": ["U1"], "current_a": 1, "source": "ds"}]})
-        return c == rc and all(t in o for t in needles)
-
-    def handed_on() -> bool:
-        out = d / "bc_copper.json"
-        b = board("hand", 2.0, _zone("SW", "F.Cu", _rect(25, 15, 40, 25)))
-        ok = go(0, "1 path(s) run through pours and are NOT judged", extra=(*b, "--write-copper", str(out)))
-        rule = json.loads(out.read_text(encoding="utf-8"))["rules"][0]
-        c, o, _ = run("copper_solver.py", b[1], str(out), "--outer-oz", "1", "--inner-oz", "0.5")
-        return ok and rule["net"] == "SW" and rule["a"] == ["U1.2"] and rule["b"] == ["L1.1"] and rule["current_a"] == 1.0 and "U1.2->L1.1" in o and c in (0, 1)
-
-    def crossing() -> bool:
-        line = lambda x1, y1, x2, y2: f'  (segment (start {x1} {y1}) (end {x2} {y2}) (width 0.5) (layer "F.Cu") (net "V5"))\n'
-        c, o = small("cross", {"J1": "IN", "U1": "A"}, {"V5": "J1.1 U1.1/VDD/power_in", "GND": "J1.2 U1.2/VSS/power_in"}, {
-            "supplies": {"V5": "J1"}, "nets": {"V5": [4.9, 5.1]}, "blocks": [{"name": "u", "type": "load", "in": "V5", "parts": ["U1"], "current_a": 0.5, "source": "ds"}]},
-            _fp("J1", 10, 20, _pad("1", "V5")) + _fp("U1", 30, 40, _pad("1", "V5")) + line(10, 20, 50, 20) + line(30, 5, 30, 40))
-        return c == 0 and "0.50 A, copper carries 1.44 A" in o
-
-    def values() -> bool:
-        from block_check import si
-        want = {"4n7": 4.7e-9, "2,2uF 100V": 2.2e-6, "68uH 2A": 68e-6, "100nF": 1e-7, "10u": 1e-5, "4u7 25V": 4.7e-6, "DNP": None}
-        return all((si(k, "H" if "H" in k else "F") is None) if v is None else abs(si(k, "H" if "H" in k else "F") / v - 1) < 1e-9 for k, v in want.items())
-
-    def draft() -> bool:
-        out = d / "bc_draft.json"
-        c, o, _ = run("block_check.py", "draft", xml, "--out", str(out))
-        s = json.loads(out.read_text(encoding="utf-8"))
-        kinds = {(b["type"], b.get("ic") or b.get("part")): (b["in"], b.get("out")) for b in s["blocks"]}
-        s["ambient_c"] = 40
-        out.write_text(json.dumps(s), encoding="utf-8")
-        c2, o2, _ = run("block_check.py", "check", str(out), xml)
-        return c == 0 and kinds.get(("buck", "U1")) == ("VIN", "+5V") and kinds.get(("linear", "U2")) == ("VD", "+3V3") and kinds.get(("series", "F1")) == ("VBAT", "VIN") and c2 == 2 and "UNCHECKABLE" in o2
-
-    return [
-        # ripple 5.3(1-5.3/24)/(10u x 400k) = 1.032 A; peak 1 + 0.516; loss 5 W x (1/0.9 - 1) - 0.05 = 0.51 W -> 40 + 20 = 60 C;
-        # 1.032/(8 x 400k x 10u) = 32.3 mV; input RMS sqrt(0.265 x 0.735 + 0.265 x 1.032^2/12) = 0.47 A; fuse (5.3 + 0.506 + 0.05)/20 = 0.293 A; divider 4.93-5.08 V
-        ("blocks: hand-calculated supply passes", go(0, "1.52 A of 2 A", "loses 0.51 W -> T_J 60 C", "32.3 mV", "0.47 A RMS", "0.293 A of 2 A", "set 4.93-5.08 V", "L1 RMS 1.04 A of 3 A", "violations: 0")),
-        ("blocks: peak above the guaranteed current limit", go(1, "VIOLATION current: L1 peak vs guaranteed", parts__U1__ilim_min=1.5)),
-        ("blocks: load peak counts for limits, not for heat", go(1, "2.02 A of 2 A", "T_J 60 C", blocks__mcu__peak_a=1.5) and go(1, "ldo", "1.5 A of 1.25 A", blocks__mcu__peak_a=1.5)),
-        ("blocks: missing limit blocks the part and all blocks above it", go(2, "missing U1 (BUCK): rth_ja", "blocks without data: 2", parts__U1__rth_ja=None)),
-        ("blocks: a limit without a source is not used", go(2, "U2 (LDO): source", parts__U2__source=" ")),
-        ("blocks: wrong feedback resistor", go(1, "R1/R2 set 1.6", x=netlist("fb", {**comps, "R1": "3k"}, nets))),
-        ("blocks: part in no block, and its rail is called optimistic", go(2, "MISSING current of U3 on +3V3", blocks__mcu__parts=[])),
-        ("blocks: rail that nothing feeds", go(2, "MISSING what feeds VBAT", supplies={})),
-        ("blocks: diode drop contradicts the stated range", go(1, "D1 leaves 4.20 V", nets__VD=[4.6, 5.0])),
-        ("blocks: LDO without headroom", go(1, "headroom 0.10 V", nets__VD=[3.5, 5.0])),
-        ("blocks: a loop in the current tree is reported, not followed", go(1, "feeds itself", "power in and out differ", blocks__diode__out="VBAT")),
-        ("blocks: missing evidence and an empty NA are not a pass", go(2, "file not found: none.md", evidence__fault="none.md") and go(2, "MISSING board fault", evidence__fault="NA: ok") and go(2, "MISSING stability", blocks__buck__evidence={"stability": "NA: ok"})),
-        ("blocks: zero limit and reversed range are missing data, not a pass", go(2, "rth_ja must be above zero", parts__U2__rth_ja=0) and go(2, "usable voltage range of net VD", nets__VD=[5.0, 4.1])),
-        ("blocks: IC fed from a second rail must be counted there too", go(2, "MISSING current of U3 on +5V", x=netlist("two", comps, {**nets, "+5V": nets["+5V"] + " U3.3/VDD5/power_in"}))),
-        ("blocks: strict mode does not let a tight margin pass", go(2, "REVIEW current", parts__U1__ilim_min=1.6, extra=("--strict",)) and go(0, "REVIEW current", parts__U1__ilim_min=1.6) and go(2, "read 4 stated file(s)", extra=("--strict",))),
-        ("blocks: mistyped reference", go(2, "U9 is not in the netlist", blocks__ldo__ic="U9")),
-        # 20^2 x 2m + 0.5 x 24 x 20 x 100n x 20k = 0.8 + 0.48 = 1.28 W -> 52.8 C; gate 2 x 100n x 20k = 4 mA
-        ("blocks: half bridge loss, V_DS with ringing, gate current", with_bridge(0, "loses 1.28 W -> T_J 53 C", "34 V of 60 V", "4.0 mA", "losses 3.54 W") and with_bridge(1, "64 V of 60 V", overshoot_v=40) and with_bridge(2, "MISSING turn-off", overshoot_v=0)),
-        # 1 A in a 0.1 mm, 1 oz neck: 0.048 x 10^0.44 x 5.39^0.725 = 0.45 A
-        ("blocks: board neck found without a rule list", go(1, "U1.2 feeds L1.1 on SW: 1.00 A, copper carries 0.45 A at 10 C rise; tightest: 0.10 mm track at (32.0, 20.0)", extra=board("thin", 0.1)) and go(0, "tightest: 2.00 mm track", extra=board("wide", 2.0))),
-        # each 0.3 mm via, 18 um plating: 0.024 x 10^0.44 x 27.9^0.725 = 0.74 A
-        ("blocks: a path that needs vias but has too few", go(1, "copper carries 0.74 A at 10 C rise; tightest: 0.30 mm via", extra=board("via", 2.0, '  (segment (start 10 60) (end 10 61) (width 0.2) (layer "F.Cu") (net "GND"))\n', True))),
-        ("blocks: current path through a pour is handed on, not passed", go(2, "run through pours", extra=board("pour", 2.0, _zone("SW", "F.Cu", _rect(25, 15, 40, 25))))),
-        # two 0.1 mm branches side by side: 2 x 0.45 A; a thin inner-layer sense branch must not lower the outer path
-        ("blocks: parallel tracks add up, a side branch on an inner layer does not matter",
-         go(1, "copper carries 0.90 A", extra=board("para", 0.1, '  (segment (start 32 20) (end 33 22) (width 0.1) (layer "F.Cu") (net "SW"))\n  (segment (start 33 22) (end 34 20) (width 0.1) (layer "F.Cu") (net "SW"))\n'))
-         and go(0, "tightest: 2.00 mm track", extra=board("sense", 2.0, _via("SW", 28, 20) + '  (segment (start 28 20) (end 28 30) (width 0.1) (layer "In2.Cu") (net "SW"))\n'))),
-        # 0.5 mm of 0.5 oz inner copper: 0.024 x 10^0.44 x 13.5^0.725 = 0.44 A, against 1.44 A on the 1 oz outer layer
-        ("blocks: inner layers use their own copper weight and curve", go(1, "copper carries 0.44 A", "0.50 mm track at (32.0, 20.0) In2.Cu", extra=board("inner", 0.5, "".join(_via("SW", x, y) for x in (31, 35) for y in (19.6, 20, 20.4)), "In2.Cu"))),
-        ("blocks: shared trunk is judged with the sum of its branches", trunk()),
-        ("blocks: forgotten catch diode or clamp on a rail", go(2, "D2 (SS54)", x=netlist("diode", {**comps, "D2": "SS54"}, {**nets, "SW": nets["SW"] + " D2.1/K", "GND": nets["GND"] + " D2.2/A"}))),
-        ("blocks: LDO dropout is not scaled down unless the pass element is CMOS", go(1, "headroom 0.60 V, dropout 1.20 V", parts__U2__cmos_pass=None, parts__U2__vdo_v=1.2, nets__VD=[4.0, 5.0])),
-        ("blocks: adjustable regulator without vref", go(2, "U1: vref", parts__U1__vref=None)),
-        ("blocks: dual FET package heats one junction with both losses", with_bridge(2, "loses 2.56 W -> T_J 66 C", "4.0 mA", low="Q1")),
-        # Z0 = 1 ohm: undamped 1/0.05 = 20 ohm; 47 uF + 1 ohm damps it; 2.2 uF cannot (theoretical floor 9.6 ohm)
-        ("blocks: filter damping needs enough capacitance", filt(1, "20 ohm of 11.7 ohm") and filt(0, "OK damping", damping_ohm=1.0, damping_c_uf=47) and filt(1, "VIOLATION damping", amps=2, damping_ohm=1.0, damping_c_uf=2.2) and filt(1, "L1 peak vs saturation: 4 A of 3 A", amps=4, damping_ohm=1.0, damping_c_uf=47)),
-        # lowest input: 5 V x 1 A + 0.556 W through the fuse = 5.56 W; diode 0.5, LDO (4.5 - 3.3) x 1 = 1.2, load 3.3 W
-        ("blocks: whole board balances power from input to load", go(0, "VBAT 20.1 V 0.277 A | in 5.56 W = loads 3.30 W + losses 2.26 W")),
-        ("blocks: solved voltage outside the stated range", go(1, "VD settles at 4.50 V", nets__VD=[4.1, 4.4])),
-        # 24^2/100 = 5.76 W and 24^2/10k = 57.6 mW, both in 0402 (62.5 mW)
-        ("blocks: resistor power from rail voltages", go(1, "R7 100 0402: up to 24 V, 5.76e+03 mW", x=netlist("res", {**comps, "R7": "100"}, {**nets, "VBAT": nets["VBAT"] + " R7.1", "GND": nets["GND"] + " R7.2"}, "R_0402_1005Metric"))
-         and go(0, "REVIEW resistor: R7 10k 0402: up to 24 V, 57.6 mW", x=netlist("res2", {**comps, "R7": "10k"}, {**nets, "VBAT": nets["VBAT"] + " R7.1", "GND": nets["GND"] + " R7.2"}, "R_0402_1005Metric"))),
-        # 22 uF x 5.3 V / 0.2 ms = 0.583 A + 1 A load + 0.516 A half ripple: only the ripple takes it over 2 A
-        ("blocks: start-up peak includes capacitors, load, and ripple", go(1, "plus load and ripple: 2.1 A of 2 A", parts__U1__t_ss_ms=0.2, blocks__buck__startup_load_a=1.0) and go(0, "REVIEW current: start-up peak", parts__U1__t_ss_ms=0.2)),
-        # 5 A through 100 mOhm from 12 V: 0.5 V and 2.5 W
-        ("blocks: load switch drop and loss reach the whole-board result", loadsw(1, "VSW settles at 11.50 V", "losses 2.50 W", low=11.8) and loadsw(0, "losses 2.50 W", low=11.4)),
-        ("blocks: resistor across a diode sees the drop, not the rail", go(0, "violations: 0", x=netlist("rdiode", {**comps, "R7": "100"}, {**nets, "+5V": nets["+5V"] + " R7.1", "VD": nets["VD"] + " R7.2"}, "R_0402_1005Metric"))),
-        ("blocks: 01005 is not read as 0402, and heat derates the part",
-         go(1, "R7 10k 01005: up to 24 V", x=netlist("r01005", {**comps, "R7": "10k"}, {**nets, "VBAT": nets["VBAT"] + " R7.1", "GND": nets["GND"] + " R7.2"}, "Resistor_SMD:R_01005_0402Metric"))
-         and go(1, "rated 50 V, 37 mW", ambient_c=105, parts__U1__tj_max=200, parts__U2__tj_max=200, x=netlist("rhot", {**comps, "R7": "10k"}, {**nets, "VBAT": nets["VBAT"] + " R7.1", "GND": nets["GND"] + " R7.2"}, "R_0402_1005Metric"))),
-        # 0.5 mm, 1 oz carries 1.44 A; fed in the middle, each half carries 1 A
-        ("blocks: one track fed in its middle, and vias beside its centerline", middle()),
-        # 24 V: (0.208 x 100m + 0.792 x 60m) x 1.6 + 0.12 + 0.024 + 270p x 576 x 500k + 0.024 = 0.355 W, x 1.25 = 0.44 W (20 V gives 0.39 W)
-        ("blocks: estimated regulator loss at the worse input corner", go(0, "loses 0.44 W -> T_J 58 C", "25% margin", parts__U1__efficiency=None)),
-        ("blocks: 100 nF is not an output capacitor", go(1, "no output capacitor of 1 uF", x=netlist("c100n", {**comps, "C1": "100nF"}, nets), parts__C1=None) and go(2, "believable c_eff_uf", x=netlist("c100n", {**comps, "C1": "100nF"}, nets))),
-        ("blocks: clamp order, standoff, and missing data", clamp(0, "clamps at 38 V; U1 survives 40 V", vc_max=38) and clamp(1, "VIOLATION clamping: clamps at 42 V", vc_max=42) and clamp(1, "standoff 20 V, net reaches 24 V", vc_max=38, vrwm=20) and clamp(2, "v_abs_max", vc_max=38, survive=None)),
-        ("blocks: pour rules are written with the rail current and accepted by the solver", handed_on()),
-        ("blocks: tracks that cross in the middle are connected", crossing()),
-        ("blocks: value notations", values()),
-        ("blocks: workbook that contradicts the schematic", go(1, "U2 has no pin on VD", x=netlist("moved", comps, {**nets, "VD": "D1.1/K", "+5V": nets["+5V"] + " U2.1/VIN/power_in"}))
-         and go(1, "U2 input pin is on +5V, although the block says VD", x=netlist("moved2", comps, {**nets, "VD": "D1.1/K U2.4/EN/input", "+5V": nets["+5V"] + " U2.1/VIN/power_in"})) and go(1, "isat_a is given as 3 A, but the schematic value reads '10uH 1,2A'", x=netlist("coil", {**comps, "L1": "10uH 1,2A"}, nets)) and go(1, "C1 22uF 4V: up to 5.3 V across a 4 V part", x=netlist("c4v", {**comps, "C1": "22uF 4V"}, nets))),
-        # 1.5 V x (1 + 100k/10k) = 16.5 V starts from 20 V; with 5k it needs 31.5 V
-        ("blocks: enable divider against the lowest input", all(go(rc, text, parts__U1__ven_rise_v=v, x=netlist(f"uv{i}", {**comps, "R5": "100k", "R6": low}, {**nets, "VIN": nets["VIN"] + " R5.1", "EN": "R5.2 R6.1 U1.5/EN/input", "GND": nets["GND"] + " R6.2"}))
-                                                               for i, (rc, text, v, low) in enumerate(((0, "start at 16.5 V", 1.5, "10k"), (1, "VIOLATION output: R5/R6 let U1 start at 31.5 V", 1.5, "5k"), (2, "ven_rise_v", None, "10k"))))),
-        ("blocks: feedback taken from another rail", go(1, "regulates +5V, but its feedback divider measures +3V3", x=netlist("fbx", comps, {**nets, "+5V": nets["+5V"].replace(" R1.1", ""), "+3V3": nets["+3V3"] + " R1.1"}))),
-        ("blocks: enable pin on ground keeps the output off, active-low does not", go(1, "U1 pin 5 (EN) is tied to ground", x=netlist("en", comps, {**nets, "GND": nets["GND"] + " U1.5/EN/input"})) and go(0, "violations: 0", x=netlist("enb", comps, {**nets, "GND": nets["GND"] + " U1.5/~{EN}/input"}))),
-        ("blocks: draft finds the supply chain and never passes unfilled", draft()),
-    ]
-
-
 def test_empty_input(d: Path) -> list[tuple[str, bool]]:
     """No check may call an empty design clean. Commands are read from the scripts, so a new one without a case here fails too."""
     w = lambda name, text: (d / name).write_text(text, encoding="utf-8") and str(d / name)
@@ -1273,7 +1045,6 @@ def test_empty_input(d: Path) -> list[tuple[str, bool]]:
         "drc_audit.py": {"drc": [w("drc.json", "{}")], "erc": [w("erc.json", "{}")], "gerber-match": [pcb, zipped], "bom-cpl-match": [bom, cpl]},
         "gerber_audit.py": {"open-vias": [zipped]},
         "assembly_prep.py": {"cpl-fix": [cpl, "--out", str(d / "o.csv")], "lcsc-check": [bom, "--mock-json", w("mock.json", "{}")]},
-        "block_check.py": {"draft": [w("e0.xml", "<export/>"), "--out", str(d / "b.json")], "check": [w("blocks.json", '{"ambient_c": 25, "blocks": []}'), net]},
         "board_graph.py": {"draft": [w("e0g.xml", "<export/>"), "--out", str(d / "bg.json")], "import-blocks": [w("b0.json", "{}"), net, "--out", str(d / "bgi.json")], "check": [w("bg0.json", '{"schema_version": 1, "ambient_c": 25, "supplies": {}, "blocks": []}'), net]},
         "gate_state.py": {"verify-evidence": [str(project)], "verify-manifest": [str(project)], "manifest": [str(project), "--rev", "0.1", "--files", bom, "--strict"], "init": None, "status": None, "record": None, "invalidate": None},
         "netlist_rules.py": {"": [net]}, "intent_check.py": {"": [w("intent.json", '{"must_connect": [], "must_not_connect": [], "must_be_open": []}'), net]},
@@ -3460,8 +3231,8 @@ def _test_graph_step2(d: Path) -> bool:
 def mutate(script: str, limit: int) -> int:
     """Break one line at a time in a copy of the scripts and see whether the tests notice."""
     graph = ",".join(n for n in globals() if n.startswith(("test_board_graph", "test_graph_")))
-    groups = {"block_check.py": "test_block_check", "board_graph.py": graph, "bg_checks.py": graph, "bg_physics.py": graph, "bg_postlayout.py": graph, "netlist_rules.py": "test_netlist_rules", "pcb_audit.py": "test_pcb_audit,test_field_checks", "gerber_audit.py": "test_gerber_audit",
-              "copper_solver.py": "test_field_checks,test_graph_copper,test_block_check,test_board_graph", "run_checks.py": "test_field_checks,test_project_scan", "project_scan.py": "test_project_scan", "ledger.py": "test_ledger", "drc_audit.py": "test_drc_audit", "assembly_prep.py": "test_assembly_prep", "gate_state.py": "test_gates", "intent_check.py": "test_intent"}
+    groups = {"board_graph.py": graph, "bg_checks.py": graph, "bg_physics.py": graph, "bg_postlayout.py": graph, "netlist_rules.py": "test_netlist_rules", "pcb_audit.py": "test_pcb_audit,test_field_checks", "gerber_audit.py": "test_gerber_audit",
+              "copper_solver.py": "test_field_checks,test_graph_copper,test_board_graph", "run_checks.py": "test_field_checks,test_project_scan", "project_scan.py": "test_project_scan", "ledger.py": "test_ledger", "drc_audit.py": "test_drc_audit", "assembly_prep.py": "test_assembly_prep", "gate_state.py": "test_gates", "intent_check.py": "test_intent"}
     if script not in groups:
         print(f"UNCHECKABLE: no test group for {script}; use {', '.join(groups)}")
         return 2
@@ -3532,7 +3303,7 @@ def main() -> int:
         return mutate(args.mutate, args.limit)
     with tempfile.TemporaryDirectory() as t, ThreadPoolExecutor(8) as pool:
         groups = (test_intent, test_gates, test_drc_audit, test_pcb_audit, test_assembly_prep, test_datasheet_lookup,
-                  test_gerber_audit, test_field_checks, test_project_scan, test_ledger, test_netlist_rules, test_block_check, test_graph_gaps, test_graph_power_path, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
+                  test_gerber_audit, test_field_checks, test_project_scan, test_ledger, test_netlist_rules, test_graph_gaps, test_graph_power_path, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
                   test_empty_input, test_validator)
         if args.only:
             groups = tuple(fn for fn in groups if fn.__name__ in args.only.split(","))

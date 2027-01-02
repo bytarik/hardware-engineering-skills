@@ -29,7 +29,7 @@ from drc_audit import find_kicad_cli
 from project_scan import HARD_RULES, RULE_FLOOR
 
 HERE = Path(__file__).resolve().parent
-ALLOWED = {"pcb_audit.py", "drc_audit.py", "intent_check.py", "gerber_audit.py", "netlist_rules.py", "copper_solver.py", "assembly_prep.py", "gate_state.py", "block_check.py", "board_graph.py", "project_scan.py", "ledger.py"}
+ALLOWED = {"pcb_audit.py", "drc_audit.py", "intent_check.py", "gerber_audit.py", "netlist_rules.py", "copper_solver.py", "assembly_prep.py", "gate_state.py", "board_graph.py", "project_scan.py", "ledger.py"}
 LEVEL = [
     (re.compile(r"^\s*(VIOLATION|UNDER-WASHER|OUT-OF-BOARD|MISMATCH|ERROR:|\[(ERROR|UNCONNECTED|PARITY)\])"), "error"),
     (re.compile(r"^\s*(OPEN/MISSING|MISSING|UNCHECKABLE|\[CRITICAL WARNING\]|REVIEW\b|\[REVIEW\]|DENSE CELL|WARNING)"), "warning"),

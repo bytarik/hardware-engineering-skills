@@ -1345,7 +1345,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
 
 
 def cmd_import_blocks(args: argparse.Namespace) -> int:
-    """Convert an existing block_check.py blocks.json into board-graph.json format losslessly."""
+    """Convert a blocks.json of skill version 1.2 into board-graph.json format losslessly."""
     src_path = Path(args.blocks_json)
     out_path = Path(args.out)
     if out_path.exists() and not args.force:
