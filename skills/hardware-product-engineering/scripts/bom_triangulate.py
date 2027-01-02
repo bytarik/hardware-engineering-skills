@@ -198,7 +198,8 @@ def audit_quotes(args: argparse.Namespace) -> tuple[dict[str, Any] | None, int]:
             if not mpn or not supplier:
                 raise ValueError("Empty mpn or supplier.")
             part_label = _get("part") or mpn
-            qpb = _parse_int(_get("qty_per_board"), "qty_per_board", default=1)
+            raw_qpb = _get("qty_per_board")
+            qpb = _parse_int(raw_qpb, "qty_per_board", default=1)
             if qpb <= 0:
                 raise ValueError("qty_per_board must be > 0.")
             region = _norm_region(_get("region"))
@@ -225,8 +226,10 @@ def audit_quotes(args: argparse.Namespace) -> tuple[dict[str, Any] | None, int]:
             return None, _fail(f"Row {rno}: {exc}")
 
         key = mpn.upper()
-        p = parts.setdefault(key, {"part": part_label, "mpn": mpn, "qty_per_board": qpb, "quotes": []})
+        p = parts.setdefault(key, {"part": part_label, "mpn": mpn, "qty_per_board": qpb, "explicit_qtys": set(), "quotes": []})
         p["qty_per_board"] = max(p["qty_per_board"], qpb)
+        if raw_qpb != "":
+            p["explicit_qtys"].add(qpb)
         p["quotes"].append({
             "supplier": supplier,
             "region": region,
@@ -265,6 +268,9 @@ def audit_quotes(args: argparse.Namespace) -> tuple[dict[str, Any] | None, int]:
         auth_live = [q for q in live if q["is_authorized"]]
 
         flags: list[str] = []
+        if len(p["explicit_qtys"]) > 1:
+            vals = ",".join(str(x) for x in sorted(p["explicit_qtys"]))
+            flags.append(f"QTY_MISMATCH({vals}: using max; too low if rows are separate BOM lines)")
         if not live:
             flags.append("NO_IN_STOCK_QUOTES")
         else:

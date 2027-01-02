@@ -237,6 +237,16 @@ def test_drc_audit(d: Path) -> list[tuple[str, bool]]:
         ("drc_audit: DNP=No missing from CPL caught", chk(1, "MISMATCH", "bom-cpl-match", str(bom_dnp), str(cpl_miss))),
         ("drc_audit: Do Not Populate=No kept & =Yes skipped", chk(0, "1:1 CLEAN", "bom-cpl-match", str(bom_dnp_long), str(cpl_ok))),
         ("drc_audit: Populate=No skipped & Populate=Yes kept", chk(0, "1:1 CLEAN", "bom-cpl-match", str(bom_pop), str(cpl_ok))),
+        ("drc_audit: ERC downgraded critical warning fails rc=1", chk(1, "[CRITICAL WARNING] / power_pin_not_driven", "erc", jw("erc_down.json", {"sheets": [{"path": "/", "violations": [{"type": "power_pin_not_driven", "severity": "warning", "description": "undriven", "items": []}]}]}))),
+        ("drc_audit: ERC --waive excuses downgraded critical warning", chk(0, "[WAIVED] power_pin_not_driven", "erc", jw("erc_down2.json", {"sheets": [{"path": "/", "violations": [{"type": "power_pin_not_driven", "severity": "warning", "description": "undriven", "items": []}]}]}), "--waive", "power_pin_not_driven")),
+        ("drc_audit: ERC review warning does not fail", chk(0, "[REVIEW] / similar_labels", "erc", jw("erc_rev.json", {"sheets": [{"path": "/", "violations": [{"type": "similar_labels", "severity": "warning", "description": "sim", "items": []}]}]}))),
+        ("drc_audit: DRC reports ignored rules from .kicad_pro and JSON exclusions",
+         (lambda pro: chk(0, "pth_inside_courtyard", "drc", jw("drc_ign.json", {**base, "exclusions": ["ex1"]}), "--project", str(pro))
+          and "ex1" in run("drc_audit.py", "drc", str(d / "drc_ign.json"), "--project", str(pro))[1])(
+             (d / "ign.kicad_pro").write_text(json.dumps({"board": {"design_settings": {"rule_severities": {"pth_inside_courtyard": "ignore"}, "drc_exclusions": ["drc_ex1"]}}}), encoding="utf-8") and (d / "ign.kicad_pro"))),
+        ("drc_audit: dead thermal_relief removed from CRITICAL_WARNINGS",
+         chk(0, "1 other", "drc", jw("drc_tr.json", {**base, "violations": [{"type": "thermal_relief", "severity": "warning", "description": "old", "items": []}]}))
+         and chk(1, "[CRITICAL WARNING] starved_thermal", "drc", jw("drc_st.json", {**base, "violations": [{"type": "starved_thermal", "severity": "warning", "description": "st", "items": []}]}))),
     ]
 
 
@@ -463,7 +473,91 @@ def test_pcb_audit(d: Path) -> list[tuple[str, bool]]:
         ("pcb_audit: board-mate aligned & flipped 180",
          chk(0, "0 mismatch", "board-mate", str(pcb_main), str(pcb_child_ok), "--dx", "10", "--dy", "5", "--pairs", "J1:J2")
          and chk(1, "VIOLATION J1.2", "board-mate", str(pcb_main), str(pcb_child_bad), "--dx", "10", "--dy", "5", "--pairs", "J1:J2")),
+        ("pcb_audit: omitted pad angle is 0 deg (not footprint angle), quoted net '3', F&B.Cu, {slash}, edges, drill, attrs, stackup",
+         (lambda: _test_pcb_parser_fixes(d))()),
     ]
+
+
+def _test_pcb_parser_fixes(d: Path) -> bool:
+    import copper_solver as cs
+    import pcb_audit as pa
+    p = d / "parser_fixes.kicad_pcb"
+    p.write_text(
+        """(kicad_pcb (version 20241229) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (setup
+    (stackup
+      (layer "F.Cu" (type "copper") (thickness 0.07))
+      (layer "In1.Cu" (type "copper") (thickness 0.035))
+      (layer "B.Cu" (type "copper") (thickness 0.07))
+    )
+  )
+  (net 0 "") (net 1 "/Main/AIN{slash}GND") (net 2 "/Main/GND") (net 3 "WRONG_NUM_3") (net 4 "Net-(U1-EN{slash}UV)")
+  (gr_circle (center 20 15) (end 40 15) (layer "Edge.Cuts"))
+  (gr_curve (pts (xy 0 0) (xy 5 -4) (xy 15 -4) (xy 20 0)) (layer "Edge.Cuts"))
+  (gr_arc (start 10 0) (mid 0 10) (end 10 20) (layer "Edge.Cuts"))
+  (gr_poly (pts (xy 0 0) (xy 2 0) (xy 2 2)) (layer "F.Cu"))
+  (footprint "Test:Rot" (layer "F.Cu") (at 10 10 90)
+    (property "Reference" "U101" (at 0 0))
+    (attr smd)
+    (pad "1" smd rect (at 0 0) (size 2.0 0.5) (layers "F.Cu") (net 1 "/Main/AIN{slash}GND") (pintype "power_in"))
+    (pad "2" thru_hole rect (at 3 0) (size 2.0 2.0) (drill 0.8) (layers "F&B.Cu") (net 2 "/Main/GND"))
+    (pad "3" thru_hole oval (at 6 0) (size 2.0 3.0) (drill oval 0.6 1.7) (layers "*.Cu") (net "3"))
+    (fp_line (start -15 0) (end -15 5) (layer "Edge.Cuts"))
+  )
+  (footprint "Test:Dup" (layer "F.Cu") (at 20 10)
+    (property "Reference" "TP1" (at 0 0))
+    (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 4 "Net-(U1-EN{slash}UV)"))
+  )
+  (footprint "Test:Dup" (layer "F.Cu") (at 25 10)
+    (property "Reference" "TP1" (at 0 0))
+    (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "/Main/GND"))
+  )
+  (footprint "Test:DnpCap" (layer "F.Cu") (at 10.5 10)
+    (property "Reference" "C1" (at 0 0))
+    (attr smd dnp)
+    (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net 1 "/Main/AIN{slash}GND"))
+    (pad "2" smd rect (at 1 0) (size 0.6 0.6) (layers "F.Cu") (net 2 "/Main/GND"))
+  )
+  (zone (net 2) (net_name "/Main/GND") (layers "F&B.Cu")
+    (filled_polygon (layer "F.Cu") (pts (xy 0 0) (xy 5 0) (xy 5 5) (xy 0 5))))
+)
+""",
+        encoding="utf-8",
+    )
+    b = pa.load_board(p, all_zone_layers=True)
+    # Pad 1 omitted angle inside 90-deg footprint must stay 0.0 (KiCad absolute angle)
+    ok_ang = b.footprints["U101"].pads[0].angle_deg == 0.0
+    # Quoted net "3" must resolve to "3", NOT nets[3] == "WRONG_NUM_3"
+    ok_q = b.footprints["U101"].pads[2].net == "3"
+    # {slash} decoded once, and /Main/AIN{slash}GND must NOT be treated as ground
+    ok_sl = b.footprints["U101"].pads[0].net == "/Main/AIN/GND" and b.footprints["TP1"].pads[0].net in ("/Main/GND", "Net-(U1-EN/UV)")
+    ok_gnd = (not pa._is_ground("/Main/AIN/GND", b)) and pa._is_ground("/Main/GND", b) and pa._short("Net-(U1-EN/UV)", b) == "Net-(U1-EN/UV)"
+    # F&B.Cu expands strictly to F.Cu and B.Cu (never In1.Cu)
+    ok_fb = b.footprints["U101"].pads[1].layers == {"F.Cu", "B.Cu"} and b.zones[0].layers == {"F.Cu", "B.Cu"}
+    # Edge.Cuts circle (r=20 around (20,15) -> y reaches 35, x reaches 40), curve (y reaches -3), footprint edge (at 10,10 rot90 -> (-15,0) -> (10,25))
+    ys = [y for _, y in b.edge_points]
+    ok_edge = max(ys) >= 34.9 and min(ys) <= -2.9 and any(abs(y - 25.0) < 0.01 for y in ys)
+    # Graphic copper count, duplicate refs, stackup, attrs, drill
+    ok_meta = (
+        b.graphic_copper_count == 1
+        and b.duplicate_refs == ["TP1"]
+        and b.stackup.get("F.Cu") == 0.07
+        and b.stackup.get("In1.Cu") == 0.035
+        and "dnp" in b.footprints["C1"].attrs
+        and abs(b.footprints["U101"].pads[1].drill - 0.8) < 1e-6
+        and abs(b.footprints["U101"].pads[2].drill - 0.6) < 1e-6
+        and abs(b.footprints["U101"].pads[2].drill_y - 1.7) < 1e-6
+    )
+    # copper_solver uses real drill (and oval equivalent diameter w + 2*(L-w)/pi)
+    net_g = cs.Net(b, "/Main/GND", ["U101.2"], ["U101.2"], 0.9)
+    net_3 = cs.Net(b, "3", ["U101.3"], ["U101.3"], 0.9)
+    d_oval_eq = 0.6 + 2.0 * (1.7 - 0.6) / math.pi
+    ok_cs = any(abs(v[2] - 0.8) < 1e-6 for v in net_g.vias) and any(abs(v[2] - d_oval_eq) < 1e-4 for v in net_3.vias)
+    # decoupling must NOT credit DNP capacitor C1 (so U101 on /Main/AIN/GND has NO cap -> rc=1)
+    c_dc, o_dc, _ = run("pcb_audit.py", "decoupling", str(p))
+    ok_dc = c_dc == 1 and "no capacitor to ground" in o_dc
+    return ok_ang and ok_q and ok_sl and ok_gnd and ok_fb and ok_edge and ok_meta and ok_cs and ok_dc
 
 
 def test_assembly_prep(d: Path) -> list[tuple[str, bool]]:
@@ -1259,7 +1353,53 @@ def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
         ("rules: enable pin with only a capacitor", chk(1, "[floating-control] U1", net("en", {"U1": "MCU", "C1": "1uF"}, {"EN": "U1.3/EN/input C1.1", "GND": "C1.2 U1.1/GND/power_in"}))),
         ("rules: IC pin alone on a drawn net", chk(1, "[single-pin] U1: pin 4 (RON)", net("ron", {"U1": "BUCK", "C1": "1uF"}, {"RON": "U1.4/RON/input", "VIN": "U1.2/VIN/power_in C1.1", "GND": "U1.1/GND/power_in C1.2"})) and chk(0, "0 violations", net("nc", {"U1": "BUCK", "C1": "1uF"}, {"unconnected-(U1-PG-Pad6)": "U1.6/PG/open_collector", "VIN": "U1.2/VIN/power_in C1.1", "GND": "U1.1/GND/power_in C1.2"}))),
         ("rules: non-netlist XML is uncheckable", chk(2, "UNCHECKABLE", str(Path(ok).with_name("n.xml")))),
+        ("rules: short() preserves Net-(...) and parenthesized sheets; duplicate net raises Uncheckable",
+         (lambda: _test_netlist_rules_fixes(d))()),
     ]
+
+
+def _test_netlist_rules_fixes(d: Path) -> bool:
+    import netlist_rules as nr
+    ok_short = (
+        nr.short("Net-(U4-MODE/GND_SEL)") == "Net-(U4-MODE/GND_SEL)"
+        and not nr.is_ground("Net-(U4-MODE/GND_SEL)")
+        and nr.short("/Motor (A)/GND") == "GND"
+        and nr.is_ground("/Motor (A)/GND")
+        and nr.short("/Besleme/Net-(U201-EN/UVLO)") == "Net-(U201-EN/UVLO)"
+    )
+    # Duplicate net name raises Uncheckable
+    dup = d / "nr_dup.xml"
+    dup.write_text('<export><components><comp ref="R1"><value>10k</value></comp></components><nets><net name="A"><node ref="R1" pin="1"/></net><net name="A"><node ref="R1" pin="2"/></net></nets></export>', encoding="utf-8")
+    try:
+        nr.Netlist(str(dup))
+        ok_dup = False
+    except nr.Uncheckable:
+        ok_dup = True
+    # DNP gate pull-down must be ignored (review fires); exclude_from_bom is NOT DNP; single-pin ignores DNP option
+    dnp_xml = d / "nr_dnp.xml"
+    dnp_xml.write_text(
+        '<export><sheets><sheet name="/"/><sheet name="/Main/"/></sheets><components>'
+        '<comp ref="Q1"><value>AO4292</value><footprint>Package_SO:SOIC-8</footprint><property name="exclude_from_bom"/></comp>'
+        '<comp ref="R1"><value>330</value><footprint>R</footprint></comp>'
+        '<comp ref="R2"><value>10k</value><footprint>R</footprint><property name="dnp"/></comp>'
+        '<comp ref="R3"><value>10k</value><footprint>R</footprint><property name="dnp"/></comp>'
+        '<comp ref="U1"><value>DRV</value><footprint>U</footprint></comp>'
+        '<comp ref="J1"><value>OUT</value><footprint>J</footprint></comp>'
+        '<comp ref="D1"><value>SS510</value><footprint>D</footprint></comp>'
+        '</components><nets>'
+        '<net name="/Main/AIN/GND"><node ref="U1" pin="2" pinfunction="IN" pintype="input"/><node ref="R3" pin="1"/></net>'
+        '<net name="VBUS"><node ref="D1" pin="1" pinfunction="K"/><node ref="J1" pin="2"/><node ref="U1" pin="8" pinfunction="VCC" pintype="power_in"/></net>'
+        '<net name="SW"><node ref="Q1" pin="5" pinfunction="D"/><node ref="D1" pin="2" pinfunction="A"/><node ref="J1" pin="1"/></net>'
+        '<net name="G"><node ref="Q1" pin="4" pinfunction="G"/><node ref="R1" pin="2"/><node ref="R2" pin="1"/></net>'
+        '<net name="DRV"><node ref="R1" pin="1"/><node ref="U1" pin="1" pinfunction="OUT" pintype="output"/></net>'
+        '<net name="GND"><node ref="Q1" pin="1" pinfunction="S"/><node ref="U1" pin="4" pinfunction="GND" pintype="power_in"/><node ref="R2" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    c, o, e = run("netlist_rules.py", str(dnp_xml))
+    # R2 is DNP -> Q1 must trigger [gate-pulldown], and /Main/AIN/GND must NOT trigger false ground or single-pin violation
+    ok_dnp = c == 0 and "[gate-pulldown] Q1" in o and "single-pin" not in o and "supply-pin" not in o and "DNP" in o
+    return ok_short and ok_dup and ok_dnp
 
 
 def test_board_graph(d: Path) -> list[tuple[str, bool]]:

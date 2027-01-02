@@ -32,8 +32,22 @@ CRITICAL_WARNINGS = {
     "shorting_items",
     "clearance",
     "unresolved_variable",
-    "thermal_relief",
     "silk_over_copper",
+}
+
+CRITICAL_ERC_WARNINGS = {
+    "pin_not_driven",
+    "power_pin_not_driven",
+    "hier_label_mismatch",
+    "label_dangling",
+    "global_label_dangling",
+    "unconnected_wire_endpoint",
+}
+
+REVIEW_ERC_WARNINGS = {
+    "similar_labels",
+    "lib_symbol_mismatch",
+    "multiple_net_names",
 }
 
 DESIGNATOR_HEADERS = ("designator", "designators", "ref", "reference", "parts", "part")
@@ -89,6 +103,39 @@ def _is_cosmetic(vtype: str) -> bool:
     if vtype == "silk_over_copper":
         return False
     return vtype.startswith("silk_") or vtype == "lib_footprint_mismatch"
+
+
+def _report_ignored_and_exclusions(kind: str, inp: Path, data: dict[str, Any], project_arg: str | None) -> None:
+    """Report ignored rules / exclusions from JSON and adjacent (or --project) .kicad_pro."""
+    json_ex = data.get("exclusions") or []
+    if json_ex:
+        print(f"  [EXCLUSIONS] {len(json_ex)} in report JSON: {', '.join(str(x)[:60] for x in json_ex[:5])}")
+    pro_path: Path | None = None
+    if project_arg:
+        pro_path = Path(project_arg)
+    elif inp.suffix.lower() in (".kicad_pcb", ".kicad_sch"):
+        cand = inp.with_suffix(".kicad_pro")
+        if cand.is_file():
+            pro_path = cand
+    if not pro_path or not pro_path.is_file():
+        return
+    try:
+        pro = json.loads(pro_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return
+    if kind == "drc":
+        ds = (pro.get("board") or {}).get("design_settings") or {}
+        sev = ds.get("rule_severities") or {}
+        ex = ds.get("drc_exclusions") or []
+    else:
+        erc = pro.get("erc") or {}
+        sev = erc.get("rule_severities") or {}
+        ex = erc.get("erc_exclusions") or []
+    ignored = sorted(k for k, v in sev.items() if str(v).lower() == "ignore")
+    if ignored:
+        print(f"  [IGNORED RULES] {len(ignored)} in {pro_path.name}: {', '.join(ignored)}")
+    if ex:
+        print(f"  [EXCLUSIONS] {len(ex)} in {pro_path.name}: {', '.join(str(x)[:60] for x in ex[:5])}")
 
 
 def cmd_drc(args: argparse.Namespace) -> int:
@@ -209,6 +256,7 @@ def cmd_drc(args: argparse.Namespace) -> int:
         for v in crit_waived:
             print(f"  [WAIVED] {v.get('type')}: {v.get('description', '')[:80]}")
 
+        _report_ignored_and_exclusions("drc", inp, data, args.project)
         failed = bool(errors or unconnected or parity or crit_active)
         print("RESULT:", "VIOLATIONS FOUND" if failed else "CLEAN")
         return 1 if failed else 0
@@ -221,6 +269,7 @@ def cmd_erc(args: argparse.Namespace) -> int:
     inp = Path(args.input)
     if not inp.is_file():
         return _err(f"File not found: {inp}")
+    waived = _parse_waive(args.waive)
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     try:
         if inp.suffix.lower() == ".kicad_sch":
@@ -261,8 +310,14 @@ def cmd_erc(args: argparse.Namespace) -> int:
 
         errors = [v for v in violations if v.get("severity") == "error"]
         warns = [v for v in violations if v.get("severity") != "error"]
+        crit_active = [v for v in warns if v.get("type") in CRITICAL_ERC_WARNINGS and v.get("type") not in waived]
+        crit_waived = [v for v in warns if v.get("type") in CRITICAL_ERC_WARNINGS and v.get("type") in waived]
+        review_warns = [v for v in warns if v.get("type") in REVIEW_ERC_WARNINGS]
         w_counts = Counter(str(v.get("type", "?")) for v in warns)
-        print(f"ERC SUMMARY: {len(errors)} errors | {len(warns)} warnings")
+        print(
+            f"ERC SUMMARY: {len(errors)} errors | {len(warns)} warnings | "
+            f"{len(crit_active)} critical warnings | {len(crit_waived)} waived | {len(review_warns)} review"
+        )
         if w_counts:
             print("  Warning types:", ", ".join(f"{k}:{v}" for k, v in sorted(w_counts.items())))
         for v in errors:
@@ -270,8 +325,22 @@ def cmd_erc(args: argparse.Namespace) -> int:
             loc = _fmt_pos(items[0]) if items else ""
             sh = v.get("_sheet", "")
             print(f"  [ERROR] {sh} {v.get('type')}{loc}: {v.get('description', '')}")
-        print("RESULT:", "VIOLATIONS FOUND" if errors else "CLEAN")
-        return 1 if errors else 0
+        for v in crit_active:
+            items = v.get("items") or []
+            loc = _fmt_pos(items[0]) if items else ""
+            sh = v.get("_sheet", "")
+            print(f"  [CRITICAL WARNING] {sh} {v.get('type')}{loc}: {v.get('description', '')}")
+        for v in crit_waived:
+            print(f"  [WAIVED] {v.get('type')}: {v.get('description', '')[:80]}")
+        for v in review_warns:
+            items = v.get("items") or []
+            loc = _fmt_pos(items[0]) if items else ""
+            sh = v.get("_sheet", "")
+            print(f"  [REVIEW] {sh} {v.get('type')}{loc}: {v.get('description', '')}")
+        _report_ignored_and_exclusions("erc", inp, data, args.project)
+        failed = bool(errors or crit_active)
+        print("RESULT:", "VIOLATIONS FOUND" if failed else "CLEAN")
+        return 1 if failed else 0
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
@@ -516,10 +585,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_drc.add_argument("--out-json", default=None, help="Output DRC JSON path when input is .kicad_pcb")
     p_drc.add_argument("--strict-parity", action="store_true", help="Fail rc=2 on standalone JSON unless --parity-verified")
     p_drc.add_argument("--parity-verified", action="store_true", help="Attest standalone DRC JSON was exported with --schematic-parity")
+    p_drc.add_argument("--project", default=None, help="Optional .kicad_pro to report ignored rules and exclusions")
     p_drc.set_defaults(func=cmd_drc)
 
     p_erc = sub.add_parser("erc", help="Summarize KiCad ERC JSON or .kicad_sch.")
     p_erc.add_argument("input", help="ERC .json report or .kicad_sch")
+    p_erc.add_argument("--waive", action="append", default=[], help="Critical ERC warning type to waive (repeatable)")
+    p_erc.add_argument("--project", default=None, help="Optional .kicad_pro to report ignored rules and exclusions")
     p_erc.set_defaults(func=cmd_erc)
 
     p_g = sub.add_parser("gerber-match", help="Re-export Gerbers from .kicad_pcb and compare against package.")

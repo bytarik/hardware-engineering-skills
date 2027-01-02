@@ -216,8 +216,16 @@ class Net:
                 found |= names & ends
                 extra = [pts for pts, _ in p.outline[1:] if len(pts) > 2]  # custom pads: the anchor alone misses most of a power tab
                 self.polys += [(mark, k, pts) for k in lys for pts in [pad_polygon(p), *extra]]
-                if len(lys) > 1:  # hole size is not in the parsed pad; 60% of the pad is a typical finished hole
-                    self.vias.append((p.wx, p.wy, 0.6 * min(p.sx, p.sy), min(p.sx, p.sy), min(lys), max(lys)))
+                if len(lys) > 1:
+                    if p.drill > 0:
+                        if p.drill_y > 0 and abs(p.drill_y - p.drill) > 1e-6:
+                            w, length = min(p.drill, p.drill_y), max(p.drill, p.drill_y)
+                            drill_eq = w + 2.0 * (length - w) / math.pi  # oval slot perimeter equivalent diameter
+                        else:
+                            drill_eq = p.drill
+                    else:
+                        drill_eq = 0.6 * min(p.sx, p.sy)  # fallback only when drill is absent
+                    self.vias.append((p.wx, p.wy, drill_eq, min(p.sx, p.sy), min(lys), max(lys)))
         if lost := ends - found:
             raise Uncheckable(f"pin(s) not on net {net}: {', '.join(sorted(lost))}")
 

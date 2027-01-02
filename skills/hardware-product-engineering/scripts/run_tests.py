@@ -229,6 +229,27 @@ def main() -> int:
             ok_bl = itb["best_landed_usd"] == 1234.56 and "UNKNOWN_STOCK" in itb["flags"] and itb["live_sources"] == 2
         results.append(("bom_triangulate: blank stock respects in_stock + 1,234.56 & 1.234,56", ok_bl))
 
+        # M11: explicit qty mismatch vs blank default
+        q_qm = td / "quotes_qmm.csv"
+        q_qm.write_text(
+            "mpn,supplier,region,channel,currency,unit_price,fx_to_usd,incoterm,shipping_usd,duty_pct,stock,quote_date,qty_per_board\n"
+            "M1,DK,na,authorized,USD,1.0,1.0,DDP,0,0,500,2026-12-20,4\n"
+            "M1,Mouser,eu,authorized,USD,1.1,1.0,DDP,0,0,500,2026-12-20,\n"
+            "M2,DK,na,authorized,USD,1.0,1.0,DDP,0,0,500,2026-12-20,2\n"
+            "M2,Mouser,eu,authorized,USD,1.1,1.0,DDP,0,0,500,2026-12-20,4\n",
+            encoding="utf-8",
+        )
+        c_qm, o_qm, e_qm = run(bt, str(q_qm), "--build-qty", "10", "--as-of", "2026-12-29", "--json")
+        ok_qm = False
+        if c_qm == 1 and "Traceback" not in e_qm:
+            by_m = {it["mpn"]: it for it in json.loads(o_qm)["items"]}
+            ok_qm = (
+                by_m["M1"]["qty_per_board"] == 4 and "QTY_MISMATCH" not in " ".join(by_m["M1"]["flags"])
+                and by_m["M2"]["qty_per_board"] == 4 and "QTY_MISMATCH" in " ".join(by_m["M2"]["flags"])
+                and "separate BOM" in " ".join(by_m["M2"]["flags"])
+            )
+        results.append(("bom_triangulate: QTY_MISMATCH only for conflicting explicit qty_per_board", ok_qm))
+
         c_e1, _, er1 = run(bt, str(td / "missing.csv"))
         q_bad = td / "bad.csv"
         q_bad.write_text("mpn,supplier\nX,Y\n", encoding="utf-8")

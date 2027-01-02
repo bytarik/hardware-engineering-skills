@@ -258,11 +258,18 @@ def _check_evidence(
 
 
 def _detect_kicad_cli_version() -> str | None:
-    candidates = [
-        shutil.which("kicad-cli"),
-        "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
-    ]
-    for cand in candidates:
+    try:
+        from drc_audit import find_kicad_cli
+        cand_list = [find_kicad_cli()]
+    except ImportError:
+        cand_list = [
+            shutil.which("kicad-cli"),
+            "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
+            r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe",
+            r"C:\Program Files\KiCad\9.0\bin\kicad-cli.exe",
+            r"C:\Program Files\KiCad\8.0\bin\kicad-cli.exe",
+        ]
+    for cand in cand_list:
         if not cand or not Path(cand).is_file():
             continue
         try:

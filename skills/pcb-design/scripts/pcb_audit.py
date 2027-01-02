@@ -40,6 +40,8 @@ class Pad:
     pinfunction: str = ""
     pintype: str = ""
     outline: list[tuple[list[tuple[float, float]], float]] = field(default_factory=list)  # real copper: (points, rounding radius) per piece
+    drill: float = 0.0
+    drill_y: float = 0.0
 
 
 @dataclass
@@ -51,6 +53,7 @@ class Footprint:
     fy: float
     deg: float
     pads: list[Pad] = field(default_factory=list)
+    attrs: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -93,6 +96,36 @@ class Board:
     zones: list[ZonePour] = field(default_factory=list)
     copper_net_nodes: int = 0
     resolved_copper_nets: int = 0
+    net_shorts: dict[str, str] = field(default_factory=dict)
+    stackup: dict[str, float] = field(default_factory=dict)
+    duplicate_refs: list[str] = field(default_factory=list)
+    graphic_copper_count: int = 0
+
+
+class QuotedStr(str):
+    """Distinguishes quoted string net names (e.g. KiCad 10 (net "3")) from numeric net IDs."""
+    pass
+
+
+def _decode_pcb_net(raw: str) -> str:
+    """Decode only KiCad's {slash} escape; preserve ~{HOLD} and IO_{3}."""
+    return raw.replace("{slash}", "/")
+
+
+def _raw_short_net(raw: str) -> str:
+    """Extract unambiguous short name BEFORE decoding {slash}."""
+    if not raw.startswith("/"):
+        return _decode_pcb_net(raw)
+    if m := re.search(r"/(Net-\(|unconnected-\()", raw):
+        return _decode_pcb_net(raw[m.start() + 1:])
+    return _decode_pcb_net(raw.rsplit("/", 1)[-1])
+
+
+def _register_net(raw: str, net_shorts: dict[str, str]) -> str:
+    dec = _decode_pcb_net(raw)
+    if dec and dec not in net_shorts:
+        net_shorts[dec] = _raw_short_net(raw)
+    return dec
 
 
 def _err(msg: str, rc: int = 2) -> int:
@@ -136,7 +169,7 @@ def _tokenize_sexp(block: str) -> list[Any]:
                     break
                 buf.append(ch)
                 j += 1
-            stack[-1].append("".join(buf))
+            stack[-1].append(QuotedStr("".join(buf)))
             i = j + 1
             continue
         j = i
@@ -240,9 +273,12 @@ def _f(val: Any, default: float = 0.0) -> float:
 
 def _expand_layers(raw_layers: list[str], copper_layers: list[str]) -> set[str]:
     out: set[str] = set()
+    cu_set = set(copper_layers)
     for lyr in raw_layers:
         if lyr == "*.Cu":
             out.update(copper_layers)
+        elif lyr == "F&B.Cu":
+            out.update({"F.Cu", "B.Cu"} & cu_set)
         elif lyr.endswith(".Cu"):
             out.add(lyr)
     return out
@@ -288,15 +324,41 @@ def _pad_world_xy(fx: float, fy: float, fp_deg: float, px: float, py: float) -> 
 
 
 def _resolve_net_node(nn: list[Any] | None, nets: dict[int, str]) -> tuple[bool, str]:
-    """Resolve KiCad 9 numeric (net 1) / (net 1 "VBUS") and KiCad 10 string (net "VBUS")."""
+    """Resolve KiCad 9 numeric (net 1) / (net 1 "VBUS") and KiCad 10 string (net "VBUS") or (net "3")."""
     if not nn or len(nn) < 2:
         return False, ""
     if len(nn) >= 3:
         return True, str(nn[2])
-    tok = str(nn[1])
+    raw = nn[1]
+    if isinstance(raw, QuotedStr):
+        return True, str(raw)
+    tok = str(raw)
     if tok.lstrip("-").isdigit():
         return True, nets.get(int(tok), "")
     return True, tok
+
+
+def _sample_circle(cx: float, cy: float, r: float, steps: int = 16) -> list[tuple[float, float]]:
+    return [(cx + r * math.cos(2.0 * math.pi * i / steps), cy + r * math.sin(2.0 * math.pi * i / steps)) for i in range(steps)]
+
+
+def _sample_curve(pts: list[tuple[float, float]], steps: int = 16) -> list[tuple[float, float]]:
+    if len(pts) != 4:
+        return pts
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = pts
+    out: list[tuple[float, float]] = []
+    for i in range(steps + 1):
+        t = i / steps
+        u = 1.0 - t
+        out.append((
+            u**3 * x0 + 3 * u**2 * t * x1 + 3 * u * t**2 * x2 + t**3 * x3,
+            u**3 * y0 + 3 * u**2 * t * y1 + 3 * u * t**2 * y2 + t**3 * y3,
+        ))
+    return out
+
+
+def _is_copper_layer(layer: str) -> bool:
+    return layer in ("F.Cu", "B.Cu") or bool(re.fullmatch(r"In\d+\.Cu", layer))
 
 
 def _sample_arc(
@@ -385,8 +447,10 @@ def _parse_outer_zone(blk: str, nets: dict[int, str], outer: tuple[str, str]) ->
     if lm:
         for tok in re.findall(r'"([^"]+)"|(\S+)', lm.group(1)):
             name = tok[0] or tok[1]
-            if name in ("*.Cu", "F&B.Cu"):
+            if name == "*.Cu":
                 z_layers.update(outer)
+            elif name == "F&B.Cu":
+                z_layers.update({"F.Cu", "B.Cu"} & set(outer))
             elif name in outer:
                 z_layers.add(name)
     lm1 = re.search(r'\(layer\s+(?:"([^"]+)"|(\S+))\)', hdr)
@@ -433,17 +497,75 @@ def _parse_outer_zone(blk: str, nets: dict[int, str], outer: tuple[str, str]) ->
     return ZonePour(layers=z_layers, net=net_name, polygons=polys), has_net, bool(net_name)
 
 
+def _collect_edge_graphic(
+    tag: str,
+    node: list[Any],
+    edge_points: list[tuple[float, float]],
+    bad_arcs: list[tuple[float, float, float]],
+    xform: Any = None,
+) -> int:
+    """Append Edge.Cuts points for a graphic node; return 1 if drawn on a copper layer."""
+    ln = _child(node, "layer")
+    if not ln or len(ln) < 2:
+        return 0
+    lyr = str(ln[1])
+    if _is_copper_layer(lyr):
+        return 1
+    if lyr != "Edge.Cuts":
+        return 0
+    tx = xform if xform is not None else (lambda x, y: (x, y))
+    if tag in ("gr_line", "fp_line", "gr_rect", "fp_rect"):
+        s, e = _child(node, "start"), _child(node, "end")
+        if s and e and len(s) >= 3 and len(e) >= 3:
+            edge_points.extend([tx(_f(s[1]), _f(s[2])), tx(_f(e[1]), _f(e[2]))])
+    elif tag in ("gr_arc", "fp_arc"):
+        s, m, e = _child(node, "start"), _child(node, "mid"), _child(node, "end")
+        if s and m and e and len(s) >= 3 and len(m) >= 3 and len(e) >= 3:
+            ps = tx(_f(s[1]), _f(s[2]))
+            pm = tx(_f(m[1]), _f(m[2]))
+            pe = tx(_f(e[1]), _f(e[2]))
+            segs = _sample_arc(ps, pm, pe, steps=16)
+            if segs:
+                edge_points.append(segs[0][0])
+                edge_points.extend(p2 for _, p2 in segs)
+            sw = _arc_sweep_deg(ps, pm, pe)
+            if sw is not None and sw > 185.0:
+                bad_arcs.append((pm[0], pm[1], sw))
+    elif tag in ("gr_circle", "fp_circle"):
+        c, e = _child(node, "center"), _child(node, "end")
+        if c and e and len(c) >= 3 and len(e) >= 3:
+            pc, pe = tx(_f(c[1]), _f(c[2])), tx(_f(e[1]), _f(e[2]))
+            r = math.hypot(pe[0] - pc[0], pe[1] - pc[1])
+            edge_points.extend(_sample_circle(pc[0], pc[1], r))
+    elif tag in ("gr_poly", "fp_poly"):
+        pts = _child(node, "pts")
+        if pts:
+            for xy in _children(pts, "xy"):
+                if len(xy) >= 3:
+                    edge_points.append(tx(_f(xy[1]), _f(xy[2])))
+    elif tag in ("gr_curve", "fp_curve"):
+        pts = _child(node, "pts")
+        if pts:
+            raw_pts = [tx(_f(xy[1]), _f(xy[2])) for xy in _children(pts, "xy") if len(xy) >= 3]
+            edge_points.extend(_sample_curve(raw_pts))
+    return 0
+
+
 def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool = False) -> Board:
     text = path.read_text(encoding="utf-8")
     if "(kicad_pcb" not in text[:200]:
         raise ValueError(f"Does not appear to be a KiCad PCB file: {path}")
 
-    wanted = {"layers", "net", "footprint", "segment", "arc", "via", "gr_line", "gr_arc", "gr_rect", "gr_poly"}
+    wanted = {"layers", "setup", "net", "footprint", "segment", "arc", "via", "gr_line", "gr_arc", "gr_rect", "gr_poly", "gr_circle", "gr_curve"}
     if load_outer_zones or all_zone_layers:
         wanted.add("zone")
     copper_layers: list[str] = []
+    stackup: dict[str, float] = {}
     nets: dict[int, str] = {}
+    net_shorts: dict[str, str] = {}
     footprints: dict[str, Footprint] = {}
+    duplicate_refs: list[str] = []
+    graphic_copper_count = 0
     segments: list[Segment] = []
     vias: list[Via] = []
     zones: list[ZonePour] = []
@@ -459,6 +581,8 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
             zone_layers = tuple(copper_layers) if all_zone_layers and copper_layers else outer
             zp, has_n, res_n = _parse_outer_zone(blk, nets, zone_layers)
             if zp is not None:
+                raw_zn = zp.net
+                zp.net = _register_net(raw_zn, net_shorts) if raw_zn else ""
                 zones.append(zp)
                 if has_n:
                     copper_net_nodes += 1
@@ -472,12 +596,25 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
             for el in node[1:]:
                 if isinstance(el, list) and len(el) >= 3 and isinstance(el[1], str):
                     nm = el[1]
-                    if nm in ("F.Cu", "B.Cu") or re.fullmatch(r"In\d+\.Cu", nm):
+                    if _is_copper_layer(nm):
                         copper_layers.append(nm)
+        elif tag == "setup":
+            su = _child(node, "stackup")
+            if su:
+                for ly in _children(su, "layer"):
+                    if len(ly) >= 2 and isinstance(ly[1], str) and _is_copper_layer(ly[1]):
+                        th = _child(ly, "thickness")
+                        if th and len(th) >= 2:
+                            t_mm = _f(th[1], -1.0)
+                            if t_mm > 0:
+                                stackup[str(ly[1])] = t_mm
         elif tag == "net":
             if len(node) >= 3:
                 try:
-                    nets[int(node[1])] = str(node[2])
+                    raw_nm = str(node[2])
+                    nets[int(node[1])] = raw_nm
+                    if raw_nm:
+                        _register_net(raw_nm, net_shorts)
                 except ValueError:
                     pass
         elif tag == "footprint":
@@ -488,7 +625,8 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
                 _child(node, "width"), _child(node, "layer"), _child(node, "net"),
             )
             if sn and en and wn and ln and len(sn) >= 3 and len(en) >= 3:
-                has_n, net_name = _resolve_net_node(nn, nets)
+                has_n, raw_net = _resolve_net_node(nn, nets)
+                net_name = _register_net(raw_net, net_shorts) if raw_net else ""
                 if has_n:
                     copper_net_nodes += 1
                 if net_name:
@@ -506,7 +644,8 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
                 _child(node, "width"), _child(node, "layer"), _child(node, "net"),
             )
             if sn and mn and en and wn and ln and len(sn) >= 3 and len(mn) >= 3 and len(en) >= 3:
-                has_n, net_name = _resolve_net_node(nn, nets)
+                has_n, raw_net = _resolve_net_node(nn, nets)
+                net_name = _register_net(raw_net, net_shorts) if raw_net else ""
                 if has_n:
                     copper_net_nodes += 1
                 if net_name:
@@ -521,7 +660,8 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
                 _child(node, "drill"), _child(node, "layers"), _child(node, "net"),
             )
             if an and sn and len(an) >= 3:
-                has_n, net_name = _resolve_net_node(nn, nets)
+                has_n, raw_net = _resolve_net_node(nn, nets)
+                net_name = _register_net(raw_net, net_shorts) if raw_net else ""
                 if has_n:
                     copper_net_nodes += 1
                 if net_name:
@@ -534,35 +674,13 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
                     layers=l_pair,
                     net=net_name,
                 ))
-        elif tag in ("gr_line", "gr_arc", "gr_rect", "gr_poly"):
-            ln = _child(node, "layer")
-            if not ln or str(ln[1]) != "Edge.Cuts":
-                continue
-            if tag == "gr_line":
-                s, e = _child(node, "start"), _child(node, "end")
-                if s and e and len(s) >= 3 and len(e) >= 3:
-                    edge_points.extend([(_f(s[1]), _f(s[2])), (_f(e[1]), _f(e[2]))])
-            elif tag == "gr_rect":
-                s, e = _child(node, "start"), _child(node, "end")
-                if s and e and len(s) >= 3 and len(e) >= 3:
-                    edge_points.extend([(_f(s[1]), _f(s[2])), (_f(e[1]), _f(e[2]))])
-            elif tag == "gr_arc":
-                s, m, e = _child(node, "start"), _child(node, "mid"), _child(node, "end")
-                if s and m and e and len(s) >= 3 and len(m) >= 3 and len(e) >= 3:
-                    ps, pm, pe = (_f(s[1]), _f(s[2])), (_f(m[1]), _f(m[2])), (_f(e[1]), _f(e[2]))
-                    edge_points.extend([ps, pm, pe])
-                    sw = _arc_sweep_deg(ps, pm, pe)
-                    if sw is not None and sw > 185.0:
-                        bad_arcs.append((pm[0], pm[1], sw))
-            elif tag == "gr_poly":
-                pts = _child(node, "pts")
-                if pts:
-                    for xy in _children(pts, "xy"):
-                        if len(xy) >= 3:
-                            edge_points.append((_f(xy[1]), _f(xy[2])))
+        elif tag in ("gr_line", "gr_arc", "gr_rect", "gr_poly", "gr_circle", "gr_curve"):
+            graphic_copper_count += _collect_edge_graphic(tag, node, edge_points, bad_arcs)
 
     if not copper_layers:
         copper_layers = ["F.Cu", "B.Cu"]
+
+    nets = {k: _register_net(v, net_shorts) if v else "" for k, v in nets.items()}
 
     for node in raw_fps:
         lib_id = str(node[1]) if len(node) >= 2 else ""
@@ -587,7 +705,13 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
         if not ref:
             continue
 
-        fp = Footprint(ref=ref, lib_id=lib_id, layer=fp_layer, fx=fx, fy=fy, deg=deg)
+        attr_n = _child(node, "attr")
+        fp_attrs = {str(x) for x in attr_n[1:] if isinstance(x, str)} if attr_n else set()
+        fp = Footprint(ref=ref, lib_id=lib_id, layer=fp_layer, fx=fx, fy=fy, deg=deg, attrs=fp_attrs)
+        fp_xform = lambda x, y, _fx=fx, _fy=fy, _d=deg: _pad_world_xy(_fx, _fy, _d, x, y)
+        for el in node[1:]:
+            if isinstance(el, list) and el and el[0] in ("fp_line", "fp_arc", "fp_rect", "fp_poly", "fp_circle", "fp_curve"):
+                graphic_copper_count += _collect_edge_graphic(el[0], el, edge_points, bad_arcs, xform=fp_xform)
         for pn in _children(node, "pad"):
             if len(pn) < 4:
                 continue
@@ -597,18 +721,28 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
             psn = _child(pn, "size")
             pln = _child(pn, "layers")
             pnet = _child(pn, "net")
+            pdrill = _child(pn, "drill")
             pfunc_n = _child(pn, "pinfunction")
             pfunc = str(pfunc_n[1]) if pfunc_n and len(pfunc_n) >= 2 else ""
             ptype_n = _child(pn, "pintype")
             ptype = str(ptype_n[1]) if ptype_n and len(ptype_n) >= 2 else ""
             px = _f(pan[1]) if pan and len(pan) >= 3 else 0.0
             py = _f(pan[2]) if pan and len(pan) >= 3 else 0.0
-            pdeg = _f(pan[3]) if pan and len(pan) >= 4 else deg
+            # KiCad stores absolute pad rotation and omits it when 0 degrees.
+            pdeg = _f(pan[3]) if pan and len(pan) >= 4 else 0.0
             sx = _f(psn[1]) if psn and len(psn) >= 3 else 0.0
             sy = _f(psn[2]) if psn and len(psn) >= 3 else 0.0
+            drill_x = drill_y = 0.0
+            if pdrill and len(pdrill) >= 2:
+                nums = [x for x in pdrill[1:] if isinstance(x, str) and x != "oval"]
+                if str(pdrill[1]) == "oval" and len(nums) >= 2:
+                    drill_x, drill_y = _f(nums[0]), _f(nums[1])
+                elif nums:
+                    drill_x = drill_y = _f(nums[0])
             raw_l = [str(x) for x in pln[1:]] if pln else []
             lset = _expand_layers(raw_l, copper_layers)
-            has_n, net_name = _resolve_net_node(pnet, nets)
+            has_n, raw_net = _resolve_net_node(pnet, nets)
+            net_name = _register_net(raw_net, net_shorts) if raw_net else ""
             if has_n:
                 copper_net_nodes += 1
             if net_name:
@@ -617,14 +751,19 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
             outline = _pad_outline(pn, sx, sy, lambda x, y, c=math.cos(math.radians(pdeg)), s=math.sin(math.radians(pdeg)): (wx + x * c + y * s, wy - x * s + y * c))
             fp.pads.append(Pad(
                 ref=ref, num=pnum, wx=wx, wy=wy, sx=sx, sy=sy,
-                angle_deg=pdeg, layers=lset, net=net_name, attr=pattr, pinfunction=pfunc, pintype=ptype, outline=outline,
+                angle_deg=pdeg, layers=lset, net=net_name, attr=pattr, pinfunction=pfunc, pintype=ptype,
+                outline=outline, drill=drill_x, drill_y=drill_y,
             ))
+        if ref in footprints and ref not in duplicate_refs:
+            duplicate_refs.append(ref)
         footprints[ref] = fp
 
     return Board(
         copper_layers=copper_layers, nets=nets, footprints=footprints,
         segments=segments, vias=vias, edge_points=edge_points, bad_arcs=bad_arcs,
         zones=zones, copper_net_nodes=copper_net_nodes, resolved_copper_nets=resolved_copper_nets,
+        net_shorts=net_shorts, stackup=stackup, duplicate_refs=duplicate_refs,
+        graphic_copper_count=graphic_copper_count,
     )
 
 
@@ -1139,12 +1278,18 @@ def cmd_board_mate(args: argparse.Namespace) -> int:
 GROUND_RE = re.compile(r"(?!GND_?(?:FLT|FAULT|SENSE|DET|OK|LOSS))(?:(?:[ADPS]|PWR_|CHASSIS_)?GND(?:A|D|PWR|REF|S)?|VSSA?)(?:$|[_\d])", re.I)
 
 
-def _short(net: str) -> str:
+def _short(net: str, board: Board | None = None) -> str:
+    if board is not None and net in board.net_shorts:
+        return board.net_shorts[net]
+    if not net.startswith("/"):
+        return net
+    if m := re.search(r"/(Net-\(|unconnected-\()", net):
+        return net[m.start() + 1:]
     return net.rsplit("/", 1)[-1]
 
 
-def _is_ground(net: str) -> bool:
-    return bool(GROUND_RE.match(_short(net)))
+def _is_ground(net: str, board: Board | None = None) -> bool:
+    return bool(GROUND_RE.match(_short(net, board)))
 
 
 def _in_poly(pts: list[tuple[float, float]], x: float, y: float) -> bool:
@@ -1241,9 +1386,9 @@ def cmd_via_budget(args: argparse.Namespace) -> int:
         length[s.net] += math.hypot(s.x2 - s.x1, s.y2 - s.y1)
     # Poured nets and rails may use many vias on purpose, but a net named critical is never exempt.
     rail = re.compile(r"\+|V(?:CC|DD|BUS|BAT|IN|OUT|SYS|M)(?:$|[_\d])", re.I)
-    every = [n for n in set(count) | set(length) if n and not _is_ground(n)]
-    critical = [n for n in every if crit.search(_short(n))]
-    nets = [n for n in every if n in critical or (n not in poured and not rail.match(_short(n)))]
+    every = [n for n in set(count) | set(length) if n and not _is_ground(n, board)]
+    critical = [n for n in every if crit.search(_short(n, board))]
+    nets = [n for n in every if n in critical or (n not in poured and not rail.match(_short(n, board)))]
     if not critical:
         return _err(f"No net matches --critical {args.critical!r}; name the board's safety/fault nets.")
     bad = 0
@@ -1251,7 +1396,7 @@ def cmd_via_budget(args: argparse.Namespace) -> int:
         limit = args.max_critical if n in critical else args.max_other
         if count[n] > limit:
             bad += 1
-            print(f"VIOLATION {_short(n)}: {count[n]} vias over {length[n]:.0f} mm (> {limit}{', critical net' if n in critical else ''})")
+            print(f"VIOLATION {_short(n, board)}: {count[n]} vias over {length[n]:.0f} mm (> {limit}{', critical net' if n in critical else ''})")
     print(f"VIA BUDGET: {len(nets)} signal nets ({len(critical)} critical) | violations: {bad}")
     return 1 if bad else 0
 
@@ -1264,11 +1409,15 @@ def cmd_esd_ground(args: argparse.Namespace) -> int:
     refs = [r.strip() for r in args.refs.split(",") if r.strip()]
     if not refs:
         return _err("--refs is empty; name the board's clamps.")
-    gv = [v for v in board.vias if _is_ground(v.net)]
+    gv = [v for v in board.vias if _is_ground(v.net, board)]
     bad = missing = 0
     for ref in refs:
         fp = board.footprints.get(ref)
-        gnd = [p for p in fp.pads if _is_ground(p.net)] if fp else []
+        if fp and "dnp" in fp.attrs:
+            print(f"MISSING {ref}: marked DNP on board")
+            missing += 1
+            continue
+        gnd = [p for p in fp.pads if _is_ground(p.net, board)] if fp else []
         if not gnd:
             print(f"MISSING {ref}: " + ("no ground pad" if fp else "not found on board"))
             missing += 1
@@ -1290,8 +1439,10 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
         return _err(board)
     caps = []
     for fp in board.footprints.values():
-        if re.match(r"C\d", fp.ref) and any(_is_ground(p.net) for p in fp.pads):
-            caps += [p for p in fp.pads if p.net and not _is_ground(p.net)]
+        if "dnp" in fp.attrs:
+            continue
+        if re.match(r"C\d", fp.ref) and any(_is_ground(p.net, board) for p in fp.pads):
+            caps += [p for p in fp.pads if p.net and not _is_ground(p.net, board)]
     types: dict[tuple[str, str], str] = {}
     if args.netlist:
         try:
@@ -1301,18 +1452,18 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
         types = {(d.get("ref", ""), d.get("pin", "")): d.get("pintype") or "" for d in root.iter("node")}
     checked = bad = 0
     for fp in sorted(board.footprints.values(), key=lambda f: f.ref):
-        if not re.match(r"(U|IC)\d", fp.ref):
+        if "dnp" in fp.attrs or not re.match(r"(U|IC)\d", fp.ref):
             continue
         pins: dict[str, list[Pad]] = defaultdict(list)
         for p in fp.pads:
-            if (types.get((fp.ref, p.num)) or p.pintype).startswith("power_in") and p.net and not _is_ground(p.net):
+            if (types.get((fp.ref, p.num)) or p.pintype).startswith("power_in") and p.net and not _is_ground(p.net, board):
                 pins[p.net].append(p)
         for net, pads in pins.items():
             checked += 1
             mine = [c for c in caps if c.net == net]
             if not mine:
                 bad += 1
-                print(f"VIOLATION {fp.ref} {_short(net)}: no capacitor to ground on this net")
+                print(f"VIOLATION {fp.ref} {_short(net, board)}: no capacitor to ground on this net")
                 continue
             far = []
             for p in pads:  # judge every supply pin: one served pin must not hide the others
@@ -1322,7 +1473,7 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
             if far:
                 bad += 1
                 gap, pin, ref = max(far)
-                print(f"VIOLATION {fp.ref} {_short(net)}: {len(far)} of {len(pads)} supply pin(s) too far, worst pin {pin}: nearest is {ref} at {gap:.1f} mm (> {args.max_mm:g} mm)")
+                print(f"VIOLATION {fp.ref} {_short(net, board)}: {len(far)} of {len(pads)} supply pin(s) too far, worst pin {pin}: nearest is {ref} at {gap:.1f} mm (> {args.max_mm:g} mm)")
     if not checked:
         return _err("No IC pad has pin type 'power_in' (pass --netlist netlist.xml, or update the PCB from the schematic).")
     print(f"DECOUPLING: {checked} supply net(s) at ICs | violations: {bad} | straight-line distance only: check loop and vias by eye")
@@ -1341,17 +1492,17 @@ def cmd_noisy_plane(args: argparse.Namespace) -> int:
     order = _stack_order(board)
     pours = []
     for z in board.zones:
-        if z.net and noisy.match(_short(z.net)):
+        if z.net and noisy.match(_short(z.net, board)):
             for lyr, pts in z.polygons:
                 xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-                pours.append((order.index(lyr), min(xs), max(xs), min(ys), max(ys), pts, _short(z.net)))
+                pours.append((order.index(lyr), min(xs), max(xs), min(ys), max(ys), pts, _short(z.net, board)))
     if not pours:
         return _err(f"No filled pour matches --noisy {args.noisy!r} (refill zones, or fix the net name).")
     hit: dict[str, float] = defaultdict(float)
     where: dict[str, set[str]] = defaultdict(set)
     seen = 0
     for s in board.segments:
-        if not s.net or not victim.search(_short(s.net)) or s.layer not in order:
+        if not s.net or not victim.search(_short(s.net, board)) or s.layer not in order:
             continue
         seen += 1
         k = order.index(s.layer)
@@ -1369,7 +1520,7 @@ def cmd_noisy_plane(args: argparse.Namespace) -> int:
         return _err(f"No routed net matches --victims {args.victims!r}.")
     bad = [n for n in sorted(hit, key=lambda q: -hit[q]) if hit[n] > args.max_mm]
     for n in bad:
-        print(f"VIOLATION {_short(n)}: {hit[n]:.0f} mm next to {', '.join(sorted(where[n]))} pour on the adjacent layer (> {args.max_mm:g} mm)")
+        print(f"VIOLATION {_short(n, board)}: {hit[n]:.0f} mm next to {', '.join(sorted(where[n]))} pour on the adjacent layer (> {args.max_mm:g} mm)")
     print(f"NOISY PLANE: {seen} victim segments | violations: {len(bad)}")
     return 1 if bad else 0
 
@@ -1432,7 +1583,7 @@ def _plane_detour(plane: list[bytearray], a: tuple[int, int], b: tuple[int, int]
 def _ground_polys(board: Board) -> dict[str, list[list[tuple[float, float]]]]:
     polys: dict[str, list[list[tuple[float, float]]]] = defaultdict(list)
     for z in board.zones:
-        if _is_ground(z.net):
+        if _is_ground(z.net, board):
             for lyr, pts in z.polygons:
                 polys[lyr].append(pts)
     return polys
@@ -1517,7 +1668,7 @@ def cmd_return_path(args: argparse.Namespace) -> int:
     order, polys = _stack_order(board), _ground_polys(board)
     routed: dict[str, float] = defaultdict(float)
     for s in board.segments:
-        if not _is_ground(s.net):
+        if not _is_ground(s.net, board):
             routed[s.layer] += math.hypot(s.x2 - s.x1, s.y2 - s.y1)
     if args.planes:
         planes = [x.strip() for x in args.planes.split(",") if x.strip()]
@@ -1539,7 +1690,7 @@ def cmd_return_path(args: argparse.Namespace) -> int:
     poured = {z.net for z in board.zones}
     tracks: dict[tuple[str, str], list[Segment]] = defaultdict(list)
     for s in board.segments:
-        if s.net and s.net not in poured and not _is_ground(s.net) and s.layer in order and want.search(_short(s.net)):
+        if s.net and s.net not in poured and not _is_ground(s.net, board) and s.layer in order and want.search(_short(s.net, board)):
             tracks[s.net, s.layer].append(s)
     if not tracks:
         return _err(f"No routed signal net matches --nets {args.nets or '.'!r}.")
@@ -1554,7 +1705,7 @@ def cmd_return_path(args: argparse.Namespace) -> int:
     first = _plane_gaps(tracks, refs, polys, box, args.grid_mm, args.max_extra_mm)
     # A coarse cell can cut a thin but real copper bridge, so every finding must repeat on a grid twice as fine.
     again = _plane_gaps(tracks, {k: refs[k] for k, v in first.items() if v}, polys, box, args.grid_mm / 2, args.max_extra_mm)
-    found = sorted(((*hit, _short(net), lyr) for (net, lyr), hits in again.items() for hit in hits), reverse=True)
+    found = sorted(((*hit, _short(net, board), lyr) for (net, lyr), hits in again.items() for hit in hits), reverse=True)
     far = max(20.0, 2 * args.max_extra_mm)
     for extra, gap, x, y, ref, name, lyr in found:
         print(f"{tag} {name} {lyr}: crosses a {gap:.1f} mm gap in {ref} near ({x:.1f}, {y:.1f}); return current detours {f'> {far:.0f}' if extra == math.inf else f'{extra:.0f}'} mm")
@@ -1657,19 +1808,19 @@ def cmd_layout_diff(args: argparse.Namespace) -> int:
             vias[v.net].append(v)
         for fp in board.footprints.values():
             for p in fp.pads:
-                if p.net and not _is_ground(p.net) and not p.net.startswith("unconnected-") and want.search(_short(p.net)):
+                if p.net and not _is_ground(p.net, board) and not p.net.startswith("unconnected-") and want.search(_short(p.net, board)):
                     pads[p.net].append(p)
         sides.append((board, segs, vias, pads, {z.net for z in board.zones}))
     old, new = sides
     common = sorted(n for n in old[3] if n in new[3] and (old[1][n] or new[1][n] or n in old[4] or n in new[4]))
     if not common:
         return _err("No routed net with the same name in both boards.")
-    gone = sorted(_short(n) for n in old[3] if n not in new[3])
+    gone = sorted(_short(n, old[0]) for n in old[3] if n not in new[3])
     if gone:
         print(f"REVIEW {len(gone)} net(s) no longer exist under the same name: {', '.join(gone[:5])}")
     bad = notes = poured = 0
     for net in common:
-        name = _short(net)
+        name = _short(net, new[0])
         if net in old[4] or net in new[4]:
             poured += 1
             ta, tb = (min((q.width for q in side[1][net]), default=0.0) for side in (old, new))
