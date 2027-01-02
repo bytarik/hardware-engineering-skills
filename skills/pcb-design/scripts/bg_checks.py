@@ -11,6 +11,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from netlist_rules import (
+    PORT_PIN,
     Netlist,
     Uncheckable,
     check_channels,
@@ -374,6 +375,15 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
 
     # 2. Pin-level direction conflicts (multi-driver push-pull contention) & undriven inputs
     checked_pins = 0
+    kinds: dict[str, set[str]] = {}
+
+    def dumb(ref: str) -> bool:
+        """A symbol that calls every signal pin an input says nothing about inputs."""
+        if ref not in kinds:
+            pins = g.nodes[ref].pins.values()
+            kinds[ref] = {p.kicad_type.split("+")[0] for p in pins if not p.kicad_type.startswith(("power", "no_connect"))} if len(pins) >= 12 else {"-"}
+        return kinds[ref] <= {"input", "passive"}
+
     for nname, nn in sorted(g.nets.items()):
         if allowed_nets is not None and nname not in allowed_nets:
             continue
@@ -384,13 +394,14 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
         strict_inputs: list[str] = []
         has_passive = False
         on_cap = any(g.nodes[t.ref].is_a("C") for t in nn.terminals)
+        coupled = any(g.nodes[t.ref].is_a("C") and not any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(nname)) for t in nn.terminals)  # a signal comes through the capacitor
         for t in nn.terminals:
             cn = g.nodes[t.ref]
             ps = _pin_spec_for(cn, t)
             role = ps.get("role", "")
             if ps:
                 checked_pins += 1
-            if cn.is_a("R") or cn.is_a("L") or cn.is_a("F") or cn.is_a("FB") or cn.is_a("J") or cn.is_a("SW"):
+            if not cn.is_a("(U|C|TP|D|Q)"):  # a resistor, plug, button, crystal, coil, or a part of unknown kind may set the level
                 has_passive = True
             # Determine driver vs input from explicit pin_spec first, then KiCad pintype
             if role in ("cmos_out", "analog_out", "gate_drv", "power_out"):
@@ -407,7 +418,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
                     any_drivers.append(f"{t.ref}.{t.pin}")
                 elif kt in ("bidirectional", "open_collector", "open_emitter", "tri_state"):
                     any_drivers.append(f"{t.ref}.{t.pin}")
-                elif kt == "input" and not (on_cap and CAP_ONLY_PIN_RE.fullmatch(t.fn)):
+                elif kt == "input" and not (on_cap and (coupled or CAP_ONLY_PIN_RE.fullmatch(t.fn) or re.search(r"BP$|VMID|VCM|VR[PN]$|REF", t.fn))) and not PORT_PIN.match(t.fn) and not dumb(t.ref):
                     strict_inputs.append(f"{t.ref}.{t.pin}({t.fn or kt})")
 
         if len(push_pull_drivers) >= 2:
@@ -416,7 +427,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
             if len(distinct_refs) >= 2:
                 add("VIOLATION", scope, "multi-driver",
                     f"net {nn.short_name} has {len(distinct_refs)} push-pull drivers: {', '.join(push_pull_drivers[:4])}")
-        if strict_inputs and not any_drivers and not has_passive and not nn.is_supply and nn.v_range is None:
+        if strict_inputs and len(nn.terminals) > 1 and not any_drivers and not has_passive and not nn.is_supply and nn.v_range is None:
             add("VIOLATION", scope, "undriven-input",
                 f"net {nn.short_name} feeds input(s) {', '.join(strict_inputs[:4])} with no driver, pull resistor, or supply")
 

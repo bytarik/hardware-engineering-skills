@@ -234,8 +234,8 @@ def _check_crystals(g: BoardGraph, target_block: str | None, add) -> int:
     allowed = None if target_block is None else set().union(*(g.block_members(b) for b in g.blocks if b["name"] == target_block))
     checked = 0
     for ref, cn in sorted(g.nodes.items()):
-        if not cn.is_a("Y"):
-            continue
+        if not cn.is_a("Y") or re.search(r"oscillator|\bosc\d*|[TV]C?XO|MEMS", f"{cn.value} {cn.about}", re.I) or any(re.fullmatch(r"VDD|VCC|OUT\d?|ST|OE|EN", p.fn, re.I) for p in cn.pins.values()):
+            continue  # an oscillator has its own amplifier
         if allowed is not None and ref not in allowed:
             continue
         lim = cn.limits

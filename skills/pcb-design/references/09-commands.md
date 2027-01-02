@@ -26,6 +26,9 @@ python3 -B <S>/scripts/ledger.py accept design/ledger.json design/gates/netlist.
 
 `run_checks.py <folder>` looks for `board-graph.json`, `ledger.json`, `intent.json`, `baseline.xml`, `baseline.kicad_pcb`, and `change-plan.json` in `design/`, and for datasheets in `design/datasheets/`, `datasheets/`, or `docs/datasheets/`.
 
+- **Several boards in one folder:** each gets the whole round (up to six; more need `--board`). Connectors that carry the same nets on two boards are found and compared pin by pin (`MATES`, `mate-names`, `mate-ground`).
+- **A board in the making:** `STAGE` says whether it is placed, partly routed, or routed, and `NEXT` what comes first. Open connections are normal then; every other line is not. A `.kicad_pcb` can be given in place of the folder.
+- **A file from a newer KiCad, or no `kicad-cli`:** the wiring is checked from the board file. The report says so, because changes in the schematic that are not on the board yet are not in it.
 - `NOT DONE` could have been checked and was not: no `kicad-cli`, no report from it, no board graph, no ledger. The exit code is then 2.
 - `NOT CHECKED` is what no script judges. It is for you to answer and does not change the exit code.
 - The second DRC and ERC raise the rules against shorts, bad holes, and open pins that were ignored, turned into warnings, lowered, or excluded. Exceptions in `.kicad_dru` stay in force and are listed as `rule-exception`: read their conditions.
@@ -96,6 +99,9 @@ python3 -B <S>/scripts/pcb_audit.py density board.kicad_pcb --grid-mm 10
 python3 -B <S>/scripts/pcb_audit.py trace-drop board.kicad_pcb design/trace-drop.json --oz 1.0 --temp-c 60
 python3 -B <S>/scripts/pcb_audit.py board-mate main.kicad_pcb daughter.kicad_pcb --dx 112 --dy 90 --pairs J1:J2,J3:J4
 python3 -B <S>/scripts/pcb_audit.py decoupling board.kicad_pcb --netlist netlist.xml --max-mm 5
+python3 -B <S>/scripts/pcb_audit.py progress board.kicad_pcb --netlist netlist.xml     # placed, partly routed, or routed, and what comes next
+python3 -B <S>/scripts/pcb_audit.py parity board.kicad_pcb netlist.xml                 # the same pads joined as in the schematic, whatever the nets are called
+python3 -B <S>/scripts/pcb_audit.py netlist board.kicad_pcb --out from-board.xml       # netlist without kicad-cli
 python3 -B <S>/scripts/pcb_audit.py assembly-limits board.kicad_pcb --min-board 70x70 --rail-mm 5 --fiducial-edge-mm 3.35  # use YOUR assembler's limits
 python3 -B <S>/scripts/pcb_audit.py via-budget board.kicad_pcb --critical "ESTOP|FAULT|ENABLE" --max-critical 8
 python3 -B <S>/scripts/pcb_audit.py esd-ground board.kicad_pcb --refs D1,D2,U7

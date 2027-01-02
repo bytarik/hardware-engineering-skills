@@ -30,6 +30,7 @@ Lessons distilled from real production repositories and automated EDA runs:
 - **MCP audit caveats:** *(Verify against your installed version.)* Some MCP decoupling audits check connectivity only (`pcb_distance_checked: false`), returning `INCOMPLETE` when distance proof is missing; some release-evidence helpers treat missing fields as zero — always verify schematic-to-PCB parity independently.
 
 - **List-free rules are screening, not a gate:** `scripts/netlist_rules.py` produced no false violation on three real boards (679 parts), but caught only **2 of 22** faults that an independent reviewer chose blind. It sees names and topology (reversed parts, swapped buses, odd-one-out channels); it cannot see wrong *values* such as a 10× smaller inductor, an undersized fuse, or a bad RC. Those need `intent.json`, `pcb_calc.py`, the datasheet, and an independent reviewer reading the raw netlist.
+- **Try a checker on boards it has never seen.** On some forty public boards the first run of these scripts called many good circuits wrong and passed over whole chips, although all tests were green. What helped was running them on finished products, where nearly every violation is a mistake of the checker, and putting faults into the same files, so that fewer false alarms did not come from looking away.
 - **Part-name lists go stale:** an ESD, package, or bus-name regex silently misses the next vendor's part. Prefer pin types and topology; print what was *not* recognized.
 
 ### 1B. Where faults survive, and what catches them
@@ -54,6 +55,13 @@ Each row cost somebody a board or a wrong review. The right column is the method
 | **A tolerance somebody typed in** (`five_v_tolerant`) | The calculation believes it, so everything is green | the graph lists it as an assumption; the ledger compares it with the quoted pin table |
 | **Equal parts that are wired unequally** | The first channel is checked, the others are "the same" | `same_as` in the ledger, `check_channels` in `netlist_rules.py` |
 | **Voltages that move together** (gate and source, cell taps) | Highest minus lowest gives absurd numbers, so the check is ignored | `rides` in the board graph |
+| **Names that a tool writes for itself.** KiCad 10 puts the pad number behind every pin name (`VCP_12`), in the netlist and in the board. Every rule that looks for `VCP` goes quiet, and quiet looks like clean | The output still says "0 violations" | the scripts take the number off again; for your own scripts, count how many pins a rule looked at |
+| **A part that is not called what it is:** `IC2`, `GL850G1`, `FET1`, `LAN_CON1`. Imported and older projects do it all the time | A rule for `U*` skips the main chip and nobody is told | `part_kind` reads package, value, and pins; the ledger lists every part |
+| **Symbols whose pins are all "passive"** (many maker libraries) | ERC passes, because it has nothing to compare | `pin-types` in `netlist_rules.py` names them: read their pins one by one |
+| **A label on two sheets.** `NMI` on the root sheet and `NMI` inside `/Power/` are two nets. On one public board the interrupt of the power chip never reaches the processor | Both ends are drawn and have the same name | `single-pin` in `netlist_rules.py` shows the twin; use a hierarchical or global label |
+| **A package from another family.** `BC547` is C-B-E in TO-92. On an SOT-23 footprint the same symbol needs a part that nobody sells under that name | Schematic, footprint, and DRC agree with each other | `package-pinout` in `netlist_rules.py` |
+| **Copper areas older than the layout.** The file keeps the last fill; DRC from the command line may use it as it is | 3.3 V "touches" ground, or worse, the export carries the old fill | `zone-fill` in `drc_audit.py`; fill again (key B), save, repeat. `kicad-cli` 10 has `--refill-zones` |
+| **Net names that differ and connections that do not** (older KiCad, imported board) | Hundreds of parity lines hide the one that matters | `pcb_audit.py parity` compares what is joined, not what it is called |
 | **The current limit at its guaranteed end, not its typical one** | The curve in the datasheet shows typical | `i_max_from_r` with the datasheet minimum |
 
 **Reading traps in KiCad files and datasheets**

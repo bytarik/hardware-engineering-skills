@@ -20,12 +20,12 @@ import math
 import re
 import sys
 import xml.etree.ElementTree as ET
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from netlist_rules import GROUND, Uncheckable, _xml_flag, array_parts, is_ground, ohms, part_kind, plain_name, read_xml, short
+from netlist_rules import GROUND, Netlist, Uncheckable, _xml_flag, array_parts, fet_type, is_ground, ohms, part_kind, plain_name, read_xml, short
 
 SCHEMA_VERSION = 1
 
@@ -1017,7 +1017,7 @@ def check_c1_integrity(
             if r not in owners:
                 owners[r].append(name)
                 helpers.add(r)
-        active = [r for r in sorted(g.nodes) if ACTIVE_REF_RE.match(r)]
+        active = [r for r in sorted(g.nodes) if is_active(g, r)]
         active += [
             r for r in sorted(g.nodes)
             if RAIL_TOUCH_REF_RE.match(r) and r not in active
@@ -1260,6 +1260,10 @@ def _steps_from_input(g: BoardGraph) -> dict[str, int]:
     return steps
 
 
+def is_active(g: BoardGraph, ref: str) -> bool:
+    return bool(ACTIVE_REF_RE.match(ref)) or g.nodes[ref].letter in ("U", "Q", "L", "F", "K")
+
+
 def _draft_power_path(g: BoardGraph, draft_net: Any, taken: set[str], returns: set[str], fed: list[str]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Blocks for the parts that carry the supply onward: (block, limits to fill). Direction is away from the input connectors."""
     found: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -1276,7 +1280,12 @@ def _draft_power_path(g: BoardGraph, draft_net: Any, taken: set[str], returns: s
             far = next(n for n in legs if n != net)
             tvs = re.search(r"SM[ABCDF]J|SMF|TVS|P[46]SM|zener|ESD", f"{cn.value} {cn.about}", re.I)
             base = {"stage": "schematic", "in": draft_net(net), "out": draft_net(far)}
-            if cn.is_a("Q") and (power_pin(far) or any(g.nodes[q.ref].is_a("Q") and q.ref != cn.ref for q in g.nets[far].terminals if q.fn in ("D", "S"))):
+            gate = cn.pin_net(r"G\d?|GATE")
+            if cn.is_a("Q") and fet_type(g.rules, cn.ref) == "P" and gate and cn.pin_net(r"D\d?|DRAIN") == net and (g.nets[gate].is_supply or any(
+                    g.nodes[q.ref].is_a("R") and any(g.is_gnd_net(x) for x in g.nodes[q.ref].other_nets(gate)) for q in g.nets[gate].terminals)):
+                # its body diode points the way the current goes: reverse-polarity protection or the battery side of a power path, no switch
+                found.append(({"name": f"{cn.ref} {cn.value}", "type": "series", **base, "part": cn.ref}, {**_blank_limits("series"), "r_mohm": None, "p_max_w": None}))
+            elif cn.is_a("Q") and (power_pin(far) or any(g.nodes[q.ref].is_a("Q") and q.ref != cn.ref for q in g.nets[far].terminals if q.fn in ("D", "S"))):
                 group = sorted((r for r, c in g.nodes.items() if c.is_a("Q") and {p.net for p in c.pins.values() if not re.fullmatch(r"G\d?|GATE", p.fn, re.I)} == legs), key=lambda r: int(re.sub(r"\D", "", r) or 0))
                 blk = {"name": f"{'/'.join(group)} {cn.value}", "type": "switch", **base, "part": group[0], **({"parallel": group[1:]} if len(group) > 1 else {})}
                 found.append((blk, {**_blank_limits("switch"), "i_max_a": None, "vgs_max": None}))
@@ -1300,6 +1309,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
     if out_path.exists() and not args.force:
         raise Uncheckable(f"{out_path} exists; use --force to overwrite")
     g = BoardGraph(net_path)
+    g.rules = Netlist(str(net_path))
     draft_net = lambda full: full if len(g._short_index[g.nets[full].short_name]) > 1 else g.nets[full].short_name
     nodes_spec: dict[str, Any] = {}
     blocks: list[dict[str, Any]] = []
@@ -1311,7 +1321,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
         cn = g.nodes[ref]
         if not cn.is_a("U"):
             continue
-        vin = cn.pin_net(r"P?V?IN\d?|PVIN|VCC|VI") or ""
+        vin = cn.pin_net(r"P?V?IN\d?|PVIN|VI") or cn.pin_net(r"VCC") or ""  # VCC of a buck is often the output of its own small regulator
         hit = g.coil_of({"type": "buck", "ic": ref})
         vout = cn.pin_net(r"V?OUT\d?|VO")
         if hit and vin and not g.is_gnd_net(hit[2]):
@@ -1362,7 +1372,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
     for blk, limits in _draft_power_path(g, draft_net, taken, {g.resolve_net(x) for x in grounds}, [g.resolve_net(x["out"]) for x in blocks if x.get("out")]):
         blocks.append(blk)
         for r in g.twins(blk) or [blk["l"]]:
-            nodes_spec[r] = {"kind": {"Q": "mosfet_p" if re.search(r"P-?(MOS|CH)", g.nodes[r].about, re.I) else "mosfet_n", "D": "diode", "L": "inductor"}.get(r[0], "other"), "source": "", "limits": dict(limits), "pin_specs": {}}
+            nodes_spec[r] = {"kind": {"Q": "mosfet_p" if fet_type(g.rules, r) == "P" else "mosfet_n", "D": "diode", "L": "inductor"}.get(g.nodes[r].letter or r[0], "other"), "source": "", "limits": dict(limits), "pin_specs": {}}
             taken.add(r)
         for side in ("in", "out"):
             nets_spec.setdefault(blk[side], {"class": "power_rail", "v_range": None})
@@ -1382,6 +1392,12 @@ def cmd_draft(args: argparse.Namespace) -> int:
                 taken.add(ref)
                 nets_spec.setdefault(in_s, {"class": "power_rail", "v_range": None})
 
+    seen_names: Counter[str] = Counter()
+    for blk in blocks:  # a bead or an inductor can lie in more than one path
+        seen_names[blk["name"]] += 1
+        if seen_names[blk["name"]] > 1:
+            blk["name"] += f" ({blk['in']})"
+
     # 4. Group remaining power_in ICs by supply rail
     for rail in sorted(nets_spec):
         try:
@@ -1394,7 +1410,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
             taken |= set(users)
 
     # 5. Summarize remaining active parts grouped by KiCad sheet (if hierarchical)
-    remaining = sorted(r for r in g.nodes if ACTIVE_REF_RE.match(r) and r not in taken)
+    remaining = sorted(r for r in g.nodes if is_active(g, r) and r not in taken)
     by_sheet: dict[str, list[str]] = defaultdict(list)
     hints: list[str] = []
     for r in remaining:
