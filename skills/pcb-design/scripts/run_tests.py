@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1052,7 +1053,7 @@ def test_empty_input(d: Path) -> list[tuple[str, bool]]:
         "project_scan.py": {"": [str(project)]},
         "ledger.py": {"draft": [w("e0l.xml", "<export/>"), "--out", str(d / "l.json")], "check": [w("l0.json", '{"parts": {}}'), net], "diff": [w("e1l.xml", "<export/>"), net], "text": [w("none.pdf", "%PDF-1.4 nothing")], "accept": [w("l1.json", '{"parts": {}}'), net, "X1.1", "--because", "a long enough reason"]},
     }
-    not_checks = {"pcb_calc.py", "datasheet_lookup.py", "validate_skill.py", "run_tests.py", "bg_checks.py", "bg_physics.py", "bg_postlayout.py"}
+    not_checks = {"pcb_calc.py", "datasheet_lookup.py", "validate_skill.py", "run_tests.py", "bg_checks.py", "bg_physics.py", "bg_postlayout.py", "bg_design.py"}
     out = [("empty input: every script is either listed here or declared not to be a check", {p.name for p in S.glob("*.py")} == set(cases) | not_checks)]
     for script, commands in cases.items():
         found = set(re.findall(r'add_parser\(\s*"([^"]+)"', (S / script).read_text(encoding="utf-8"))) or {""}
@@ -3223,6 +3224,139 @@ def test_graph_power_path(d: Path) -> list[tuple[str, bool]]:
     ]
 
 
+def test_graph_design(d: Path) -> list[tuple[str, bool]]:
+    """C8: hand calculations that are repeated, chip supplies, I2C addresses, reset levels, and limits nobody tied to a part."""
+    import bg_checks as checks
+    import bg_design as design
+    import board_graph as bg
+
+    parts = {"J1": "IN", "J2": "OUT", "U1": "STM32", "U2": "XCVR", "U3": "TMP1075", "U4": "ADS1115", "U5": "TPS2553", "Q1": "PMOS", "D2": "BZT52C12", "R1": "47k", "R2": "4.7k", "R3": "4.7k", "R4": "68k 1%", "R5": "10k",
+             "R6": "100k", "R7": "10k", "R8": "1k", "C1": "100nF", "L1": "33uH", "Q5": None}
+    nets = {"VB": "J1.1 Q1.2:D", "V24": "Q1.3:S J2.1 R6.1 D2.1:K L1.1", "GND": "J1.2 J2.2 U1.9:VSS:power_in U2.9:GND:power_in U3.9:GND:power_in U4.9:GND:power_in U5.9:GND:power_in R1.2 R4.2 R5.2 R7.2 U4.4:ADDR C1.2 U3.6:A1",
+            "V3": "U1.1:VDD:power_in U2.1:VCC:power_in U3.1:VCC:power_in U4.1:VDD:power_in R2.1 R3.1 U3.5:A0", "G": "Q1.1:G R1.1 D2.2:A", "SDA": "U1.2:PB7 U3.2:SDA U4.2:SDA R2.2", "SCL": "U1.3:PB6 U3.3:SCL U4.3:SCL R3.2",
+            "DE": "U1.4:PA1:bidirectional U2.2:DE:input R5.1", "ADC": "U1.5:PA2:bidirectional R6.2 R7.1 R8.1", "V5": "U5.1:IN:power_in J2.3", "SENS": "U5.6:OUT:power_out J2.4", "LIM": "U5.5:ILIM R4.1", "X": "C1.1 R8.2", "Y": "L1.2"}
+
+    def board(change: dict | None = None, rewire: dict | None = None, **top):
+        """A 24 V input FET, a controller, two I2C chips, and a load switch; `change` replaces values, None removes a part."""
+        p = {**parts, **(change or {})}
+        text = "<export><components>" + "".join(f'<comp ref="{k}"><value>{v}</value><footprint>F</footprint></comp>' for k, v in p.items() if v is not None) + "</components><nets>"
+        for n, pins in {**nets, **(rewire or {})}.items():
+            rows = [(tok.split(":") + ["", ""])[:3] for tok in pins.split() if p.get(tok.split(".")[0], "") is not None]
+            text += f'<net name="{n}">' + "".join(f'<node ref="{a.split(".")[0]}" pin="{a.split(".")[1]}" pinfunction="{fn}" pintype="{ty}"/>' for a, fn, ty in rows) + "</net>"
+        x = d / f"d{abs(hash((text, json.dumps(top, sort_keys=True))))}.xml"
+        x.write_text(text + "</nets></export>", encoding="utf-8")
+        more = top.pop("nodes", {})
+        nodes = {"Q1": {"source": "DS", "kind": "mosfet_p", "limits": {"i_max_a": 50, "r_mohm": 17, "vgs_max": 20, "tj_max": 175, "rth_ja": 40}}, "U5": {"source": "DS", "limits": {"i_max_a": 0.34, "r_mohm": 135}}}
+        spec = {"schema_version": 1, "ambient_c": [0, 50], "copper_oz": [1, 1], "supplies": {"VB": {"connector": "J1", "v_range": [18, 30]}}, "nets": {"VB": [18, 30], "V24": [18, 30], "V3": [3.2, 3.4], "V5": [4.8, 5.2], "SENS": [4.7, 5.2], **top.pop("nets", {})},
+                "nodes": {k: {**nodes.get(k, {"source": "DS"}), **more.get(k, {})} for k in {**nodes, **more}},
+                "blocks": [{"name": "in", "type": "series", "part": "Q1", "in": "VB", "out": "V24"}, {"name": "sens", "type": "series", "part": "U5", "in": "V5", "out": "SENS"}, {"name": "l", "type": "load", "in": "V24", "parts": ["J2"], "current_a": 4, "source": "x"}, *top.pop("blocks_extra", [])], **top}
+        return bg.BoardGraph(x, spec=spec)
+
+    def c8(**kw) -> list[str]:
+        g = board(**kw)
+        checks.check_c3_kcl_solver(g)
+        return [f"{f.level} {f.rule} {f.scope}: {f.text}" for f in design.check_c8_design(g).findings]
+
+    any_of = lambda got, *needles: any(all(n in t for n in needles) for t in got)
+    form = lambda expr, change=None, rewire=None, nodes=None, **lim: c8(change=change, rewire=rewire, nodes=nodes or {}, formulas=[{"name": "f", "expr": expr, "source": "eq. 3", **(lim or {"max": 1e9})}])
+    span = lambda expr, **kw: design.Formula(expr, board(**kw)).span()
+    near = lambda a, b, tol=1e-3: abs(a - b) <= tol * abs(b)
+
+    def refused(expr: str) -> bool:
+        try:
+            design.Formula(expr, board()).span()
+        except bg.Uncheckable:
+            return True
+        return False
+
+    def whole(**kw) -> list[str]:
+        g = board(**kw)
+        return [f"{f.level} {f.rule} {f.text}" for f in checks.check_c2_interface(g).findings]
+
+    limit = "25230 / (R4 / 1000) ** 1.016"
+    addr = {"U3": {"i2c_addr": {"base": "0x48", "pins": {"A0": 1, "A1": 2}}}, "U4": {"i2c_addr": {"pin": "ADDR", "map": {"GND": "0x48", "V3": "0x49", "SDA": "0x4A"}}}}
+    behind = {"DE": "U1.4:PA1:bidirectional R8.1", "GT": "R8.2 R5.1 Q5.1:G", "GND": nets["GND"] + " Q5.2:S", "ADC": "U1.5:PA2:bidirectional R6.2 R7.1", "X": "C1.1", "QD": "Q5.3:D J2.8"}
+    gate_line = {"GT": {"reset": {"level": "low", "boot": "pull-up"}}, "V3": [4.9, 5.0]}
+    gate_parts = {"R8": "100", "R5": "6.8k", "Q5": "NFET"}
+    two_rails = {"V5": nets["V5"] + " U1.8:VBUS:power_in", "V3": nets["V3"] + " U1.10:VDD:power_in"}
+    up = {"GND": nets["GND"].replace(" R5.2", ""), "V3": nets["V3"] + " R5.2"}
+    a0 = {"V3": nets["V3"].replace(" U3.5:A0", ""), "GND": nets["GND"] + " U3.5:A0"}
+    return [
+        ("graph design: a stored formula gives the limit of a load switch with 1 % of its resistor (68k: 343 to 350 mA)", (lambda s: near(s[0], 25230 / 68.68 ** 1.016) and near(s[1], 25230 / 67.32 ** 1.016))(span(limit)) and any_of(form(limit, min=300), "INFO formula-ok", "343", "350")),
+        ("graph design: the same formula fails when the resistor becomes 120k, and when it is taken out", any_of(form(limit, {"R4": "120k"}, min=300), "VIOLATION formula f:", "wanted at least 300") and any_of(form(limit, {"R4": None}, min=300), "VIOLATION formula-part-gone f:", "R4")),
+        ("graph design: a result above its maximum fails, one exactly on it does not", any_of(form("R1", max=47000), "VIOLATION formula f:", "wanted at most 47000") and any_of(form("R1", nodes={}, max=47470), "INFO formula-ok") and any_of(form("lim('Q1', 'vgs_max')", max=20, min=20), "INFO formula-ok")
+         and any_of(form("lim('Q1', 'vgs_max')", max=19.99), "VIOLATION") and any_of(c8(formulas=["R1"]), "UNCHECKABLE", "needs 'expr'") and refused("log(R1 - R1)") and refused("(0 - R1) ** 0.5")),
+        ("graph design: a line that must be high needs a pull-up that reaches 2 V, and the boot ROM may pull it down",
+         any_of(c8(nets={"DE": {"reset": "high"}}), "VIOLATION reset-state", "0.00 to 0.00") and any_of(c8(nets={"DE": {"reset": "high"}}, rewire=up), "INFO reset-state-ok", "3.20 to 3.40")
+         and any_of(c8(nets={"DE": {"reset": {"level": "high", "boot": "pull-down"}}}, rewire=up, change={"R5": "100k"}), "VIOLATION reset-state") and any_of(c8(nets={"DE": {"reset": {"level": "high", "boots": "low"}}}), "UNCHECKABLE reset-state")),
+        ("graph design: a regulator is judged by its block, a chip with two supplies is only counted, one chip on a bus has no conflict",
+         not any("U5" in t for t in c8(blocks_extra=[{"name": "reg", "type": "linear", "ic": "U5", "in": "V5", "out": "SENS"}]) if "supply" in t) and any("U2" in t for t in c8(nodes={"U2": {"limits": {"vin_min": 4.5}}}, rewire={"V5": nets["V5"] + " U2.7:VIO:power_in"}) if "supply-not-judged" in t)
+         and not any_of(c8(nodes={"U2": {"limits": {"vin_min": 4.5}}}, rewire={"V5": nets["V5"] + " U2.7:VIO:power_in"}), "VIOLATION supply-range") and not any_of(c8(change={"U4": None}), "i2c-address")),
+        ("graph design: parallel resistors, capacitors, coils, nets, limits, and Zener diodes can be used (1 / (2 pi sqrt(33u x 100n)) = 87.6 kHz)",
+         near(sum(span("par(R7, R5)")) / 2, 5000, 0.001) and near(sorted(span("1 / (2 * 3.14159265 * sqrt(L1 * C1))"))[0], 87612 / (1.2 * 1.1) ** 0.5, 0.001) and span('v("V24") - v("GND")') == (18, 30) and span('lim("Q1", "vgs_max")') == (20, 20) and near(span("D2")[1], 12.6)),
+        ("graph design: a tolerance comes from the value, the limits, or the board", near(span("R4")[1], 68680) and near(span("R1", r_tol=0.05)[1], 49350) and near(span("R1", nodes={"R1": {"limits": {"tol": 0.001}}})[1], 47047)),
+        ("graph design: code, unknown names, huge powers, pure numbers, and division by zero are refused", all(refused(x) for x in ("__import__('os')", "R1.real", "R1 ** 99", "2 ** R1", "1 + 2", "R1 / (R5 - R5 * 1) * 0 + 1 / 0", "open('x')", "R1 if 1 else 2", "J1 + 1", 'v("G")', 'lim("Q1", "nothing")', "max()", "R1, R2", "R1 +", "2 ** -R1", "R1 ** (~1)", "R1 ** (+(1/0))", "R1 ** (+exp(1000))", "exp(R1)", "R1 @ R5", "[R1]", "lambda: R1", "R1 < 2", "(" * 400 + "R1" + ")" * 400))),
+        ("graph design: a formula without limits, source, or known fields is named", any_of(c8(formulas=[{"name": "a", "expr": "R1"}]), "UNCHECKABLE formula a:", "needs 'min'") and any_of(c8(formulas=[{"expr": "R1", "max": 1e6}]), "MISSING formula-source formula 1:")
+         and any_of(c8(formulas=[{"expr": "R1", "maxi": 1, "max": 1e9}]), "UNCHECKABLE", "maxi") and any_of(c8(), "REVIEW no-formulas") and not any_of(form("R1"), "no-formulas") and any_of(c8(formulas={"a": 1}), "UNCHECKABLE", "must be a list")),
+        ("graph design: a 5 V transceiver on 3.3 V is a violation, a 3.3 V one is not, and chips without limits are counted",
+         any_of(c8(nodes={"U2": {"limits": {"vin_min": 4.5, "vin_max": 5.5}}}), "VIOLATION supply-range", "U2", "falls to 3.2 V") and any_of(c8(nodes={"U2": {"limits": {"vin_min": 1.8, "vin_max": 3.3}}}), "VIOLATION supply-range", "reaches 3.4 V")
+         and not any_of(c8(nodes={"U2": {"limits": {"vin_min": 3.0, "vin_max": 3.6}}}), "supply-range") and any_of(c8(), "REVIEW supply-not-judged", "U2")),
+        ("graph design: an address pin moved to ground gives two chips one address (0x48)", not any_of(c8(nodes=addr), "VIOLATION") and any_of(c8(nodes=addr, rewire=a0), "VIOLATION i2c-address", "U3 and U4", "0x48")
+         and any_of(c8(nodes={"U3": {"i2c_addr": "0x48"}, "U4": {"i2c_addr": 72}}), "VIOLATION i2c-address") and any_of(c8(nodes={"U3": addr["U3"]}), "REVIEW i2c-address-unknown", "U4")
+         and any_of(c8(nodes={**addr, "U3": {"i2c_addr": {"base": "0x48", "pins": {"A7": 1}}}}), "UNCHECKABLE i2c-address", "no pin A7")),
+        ("graph design: an address pin behind a resistor counts, one on a signal is refused", not any_of(c8(nodes=addr, rewire={"V3": nets["V3"].replace("U3.5:A0", "R8.2"), "AD": "U3.5:A0 R8.1", "ADC": "U1.5:PA2:bidirectional R6.2 R7.1", "X": "C1.1"}), "i2c-address") and any_of(c8(nodes=addr, rewire={"V3": nets["V3"].replace(" U3.5:A0", ""), "DE": nets["DE"] + " U3.5:A0"}), "UNCHECKABLE i2c-address", "A0")),
+        ("graph design: a line that must be low in reset is held by 10k to ground, not by 10k to the supply, and not by nothing",
+         any_of(c8(nets={"DE": {"reset": "low"}}), "INFO reset-state-ok", "0.00") and any_of(c8(nets={"DE": {"reset": "low"}}, rewire={"GND": nets["GND"].replace(" R5.2", ""), "V3": nets["V3"] + " R5.2"}), "VIOLATION reset-state", "3.40 V")
+         and any_of(c8(nets={"DE": {"reset": "low"}}, change={"R5": None}), "VIOLATION reset-state", "no resistor") and any_of(c8(nets={"DE": {"reset": {"level": "low", "by": "pull-down in U2"}}}, change={"R5": None}), "REVIEW reset-state", "pull-down in U2")),
+        ("graph design: a series resistor to a signal with a range of 0 to 3.4 V is no pull", any_of(c8(nets={"DE": {"reset": "low"}, "X": [0, 3.4]}, rewire={"DE": nets["DE"] + " R8.1", "ADC": "U1.5:PA2:bidirectional R6.2 R7.1"}), "INFO reset-state-ok", "0.00 to 0.00")),
+        ("graph design: an internal pull-up of 25k against 10k to ground leaves 0.97 V, which is not low; 2.2k leaves 0.28 V; a driven pin cannot be held",
+         any_of(c8(nets={"DE": {"reset": {"level": "low", "boot": "pull-up"}}}), "VIOLATION reset-state", "0.97 V") and any_of(c8(nets={"DE": {"reset": {"level": "low", "boot": "pull-up"}}}, change={"R5": "2.2k"}), "INFO reset-state-ok", "0.2")
+         and any_of(c8(nets={"DE": {"reset": {"level": "low", "boot": "high"}}}), "VIOLATION reset-state", "drives it high") and any_of(c8(nets={"DE": {"reset": "off"}}), "UNCHECKABLE reset-state")),
+        ("graph design: a declared reset level takes the pin off the boot list", any_of(whole(), "sch-boot-pins", "PA1") and not any_of(whole(nets={"DE": {"reset": "low"}}), "sch-boot-pins")),
+        ("graph design: a typed current limit beside an ILIM resistor is an open point, until a formula or i_max_from_r uses it",
+         any_of(c8(), "MISSING limit-resistor", "R4 (68k 1%)") and not any_of(form(limit, min=300), "limit-resistor") and not any_of(c8(nodes={"U5": {"limits": {"i_max_from_r": {"ref": "R4", "amp_ohm": 23000}}}}), "limit-resistor")),
+        ("graph design: a divider that lifts a port pin to 5.25 V on a 3.4 V chip is a violation, 2.7 V is not", any_of(c8(change={"R6": "47k"}), "VIOLATION pin-above-supply", "U1.5 (PA2)", "5.25 V") and not any_of(c8(), "pin-above-supply") and not any_of(c8(change={"R6": "47k"}, nodes={"U1": {"pin_specs": {"PA2": {"role": "analog_in"}}}}), "pin-above-supply")),
+        ("graph design: the input FET needs a gate limit; its Zener diode holds 12 V, and without it the gate sees 30 V",
+         any_of(c8(nodes={"Q1": {"limits": {"i_max_a": 50, "r_mohm": 17}}}), "MISSING gate-limit", "Q1") and not any_of(whole(), "sch-gate-drive") and not any_of(whole(), "VIOLATION gate-drive") and any_of(whole(change={"D2": None}), "VIOLATION gate-drive", "30.00 V", "limit 20 V")
+         and any_of(whole(change={"D2": "BZT52C24"}), "VIOLATION gate-drive", "25.20 V") and any_of(whole(change={"D2": "SS14"}), "REVIEW gate-drive", "must clamp")),
+        ("graph design: a draft leaves blanks for supplies, addresses, reset levels, and the resistor that sets a limit",
+         (lambda g: run("board_graph.py", "draft", str(g.netlist_path), "--out", str(d / "dd.json"))[0] == 0 and (lambda s: s["nodes"]["U2"]["limits"] == {"vin_min": None, "vin_max": None} and {r for r, n in s["nodes"].items() if "i2c_addr" in n} == {"U3", "U4"}
+          and [n for n, v in s["nets"].items() if "reset" in v] == ["DE"] and s["formulas"][0]["expr"] == "R4")(json.loads((d / "dd.json").read_text(encoding="utf-8"))))(board(rewire={"SDB": "U1.6:PB0 J2.5", "SDC": "U1.7:PB1 J2.6"}))),
+        ("graph design: a formula of 120 operations over 4096 corners takes no more than a few seconds",
+         (lambda t0, f: near(f.span()[1], 1.01 * 4000 * 122, 0.001) and time.monotonic() - t0 < 20)(time.monotonic(), design.Formula("+".join(f"R{k}" for k in range(20, 32)) + "+R20" * 110, board(change={f"R{k}": "4k" for k in range(20, 32)}, rewire={"Z": " ".join(f"R{k}.1" for k in range(20, 32))})))),
+        ("graph design: limits that are no numbers are refused, a limit of zero is not missed by rounding", any_of(c8(formulas=[{"expr": "R1", "max": float("nan")}]), "UNCHECKABLE", "finite") and any_of(form("R1 - R1", max=0), "INFO formula-ok") and any_of(form("R1 / 1e9", max=0), "VIOLATION formula")),
+        ("graph design: on a 1.8 V controller 1.71 V is high, on a 5 V one 2.66 V is not, and 0.75 V is not low at 1.8 V",
+         any_of(c8(nets={"V3": [1.71, 1.89], "DE": {"reset": "high"}}, rewire=up), "INFO reset-state-ok") and any_of(c8(nets={"V3": [4.9, 5.1], "DE": {"reset": {"level": "high", "boot": "pull-down"}}}, rewire=up, change={"R5": "22k"}), "VIOLATION reset-state", "70 % of 5.1 V")
+         and any_of(c8(nets={"V3": [1.8, 1.8], "DE": {"reset": {"level": "low", "boot": "pull-up"}}}, change={"R5": "18k"}), "VIOLATION reset-state", "30 % of 1.8 V")),
+        ("graph design: a ROM that drives the wanted level does not help while the controller is still in reset", any_of(c8(nets={"DE": {"reset": {"level": "low", "boot": "low"}}}, change={"R5": None}), "VIOLATION reset-state", "no resistor") and any_of(c8(nets={"DE": {"reset": {"level": "low", "boot": "low"}}}, rewire=up), "VIOLATION reset-state", "its resistors put it at")),
+        ("graph design: a 0 ohm link holds a line, and a series resistor to the gate is followed (5 V and 25k against 100 + 6.8k: 1.07 V)",
+         any_of(c8(nets={"DE": {"reset": "low"}}, change={"R5": "0R"}), "INFO reset-state-ok", "0.00") and any_of(c8(nets=gate_line, rewire=behind, change=gate_parts), "VIOLATION reset-state", "1.07") and any_of(c8(nets={"DE": {"reset": "low"}}, rewire=behind, change=gate_parts), "INFO reset-state-ok", "0.00")),
+        ("graph design: a level given at the gate also settles the port pin behind the series resistor, and only on its own sheet",
+         "PA1" not in " ".join(x for x in whole(nets={"GT": {"reset": "low"}}, rewire=behind, change=gate_parts) if "boot-pins" in x) and any_of(whole(nets={}, rewire=behind, change=gate_parts), "sch-boot-pins", "PA1")
+         and any_of(whole(nets={"/a/EN": {"reset": "low"}}, rewire={"DE": "R5.1", "/a/EN": "U1.4:PA1:bidirectional U2.2:DE:input", "/b/EN": "U1.6:PB0:bidirectional U2.3:STB:input"}), "sch-reset-level", "STB") and not any_of(whole(nets={"/a/EN": {"reset": "low"}}, rewire={"DE": "R5.1", "/a/EN": "U1.4:PA1:bidirectional U2.2:STB:input"}), "sch-reset-level")),
+        ("graph design: a reversed Zener diode holds the gate at 0.7 V, and a gate straight on ground sees the whole supply",
+         any_of(whole(rewire={"V24": nets["V24"].replace("D2.1:K", "D2.2:A"), "G": nets["G"].replace("D2.2:A", "D2.1:K")}), "VIOLATION gate-clamp-reversed", "D2") and any_of(whole(change={"D2": None}, rewire={"G": "R1.1", "GND": nets["GND"] + " Q1.1:G"}), "VIOLATION gate-drive", "gate on ground", "30 V")
+         and any_of(whole(nodes={"D2": {"limits": {"tol": 0.7}}}), "VIOLATION gate-drive", "20.40 V")),
+        ("graph design: a second supply does not raise the limit of a port pin, a direct wire to 5 V counts, and -1 V does too",
+         any_of(c8(change={"R6": "47k"}, rewire=two_rails), "VIOLATION pin-above-supply", "3.4 V supply") and any_of(c8(rewire={"V5": nets["V5"] + " U1.6:PB0"}), "VIOLATION pin-above-supply", "U1.6 (PB0)", "5.20 V") and any_of(c8(nets={"NEG": [-1, 0]}, rewire={"NEG": "U4.5:AIN0 J2.7"}), "VIOLATION pin-above-supply", "below ground")
+         and all(any_of(c8(rewire={"V5": nets["V5"] + f" U4.5:{fn}"}), "VIOLATION pin-above-supply") for fn in ("AIN0", "ADC1_IN0", "AN0", "CH0"))),
+        ("graph design: names of rails that are not on the board do not stop an address map, AGND is ground, misspelt fields are refused",
+         any_of(c8(nodes={"U3": {"i2c_addr": "0x48"}, "U4": {"i2c_addr": {"pin": "ADDR", "map": {"VDD": "0x49", "AGND": "0x48"}}}}), "VIOLATION i2c-address", "0x48") and any_of(c8(nodes={"U3": {"i2c_addr": {"base": "0x48", "pin": {"A0": 1}}}}), "UNCHECKABLE i2c-address")
+         and any_of(c8(nodes={"U3": {"i2c_addr": {"base": "0x48", "pins": {"A0": "0x01"}}}, "U4": {"i2c_addr": "0x49"}}), "VIOLATION i2c-address", "0x49") and any_of(c8(nodes={"U3": {"i2c_addr": {"base": "0x48", "pins": {"AD0": 1}}}, "U4": {"i2c_addr": "0x49"}}, rewire={"V3": nets["V3"].replace("U3.5:A0", "U3.5:AD0/SDO")}), "VIOLATION i2c-address", "0x49")),
+        ("graph design: limits of a chip whose supply pin is not seen, or only one of two limits, stay open",
+         any_of(c8(nodes={"U2": {"limits": {"vin_min": 4.5, "vin_max": 5.5}}}, rewire={"V3": nets["V3"].replace("U2.1:VCC:power_in", "U2.1:VCC:passive")}), "REVIEW supply-not-judged", "U2 (no power pin") and any_of(c8(nodes={"U2": {"limits": {"vin_max": 5.5}}}), "REVIEW supply-not-judged", "U2 (no vin_min)")),
+        ("graph design: hot below cold is impossible, a broken formula settles no limit, and a dual FET needs its gate limit too",
+         any_of(c8(nodes={"Q1": {"limits": {"i_max_a": 50, "r_mohm": 315, "rds_hot_mohm": 17, "vgs_max": 20}}}), "MISSING two-resistances") and any_of(c8(formulas=[{"expr": "R4"}]), "MISSING limit-resistor")
+         and any_of(c8(nodes={"Q1": {"limits": {"i_max_a": 50}}}, rewire={"G": nets["G"].replace("Q1.1:G", "Q1.1:G1")}), "MISSING gate-limit")),
+        ("graph design: Zener voltages are read from common part numbers", [design.zener_volts(bg.ComponentNode(ref="D1", value=v, footprint="", sheet="", about="")) for v in ("BZT52C12", "BZT52C5V1", "BZX84C15", "MMSZ5", "SS34", "1N4148W")] == [12.0, 5.1, 15.0, 5.0, None, None]),
+        ("graph design: a FET in a series block may name its resistance either way, and the larger one heats it",
+         (lambda g: g.nodes["Q1"].limits["r_mohm"] == 315 and any("two-resistances" in f.rule and "17" in f.text for f in design.check_c8_design(g).findings))(board(nodes={"Q1": {"limits": {"i_max_a": 50, "r_mohm": 17, "rds_hot_mohm": 315, "vgs_max": 20}}}))
+         and not any_of(c8(nodes={"Q1": {"limits": {"i_max_a": 50, "rds_hot_mohm": 315, "vgs_max": 20}}}), "two-resistances")
+         and board(nodes={"Q1": {"limits": {"i_max_a": 50, "rds_hot_mohm": 315, "vgs_max": 20}}}).nodes["Q1"].limits["r_mohm"] == 315
+         and (lambda g: g.nodes["Q1"].limits["r_mohm"] == 1.2 and not any("two-resistances" in f.rule for f in design.check_c8_design(g).findings))(board(nodes={"Q1": {"limits": {"i_max_a": 50, "r_mohm": 1.2, "rds_hot_mohm": 1.5, "vgs_max": 20}}}))),
+    ]
+
+
 def test_graph_copper(d: Path) -> list[tuple[str, bool]]:
     """Copper-side checks on boards built in memory, against hand-calculated distances, resistances, and currents."""
     import bg_postlayout as post
@@ -3496,7 +3630,7 @@ def _test_graph_step2(d: Path) -> bool:
 def mutate(script: str, limit: int) -> int:
     """Break one line at a time in a copy of the scripts and see whether the tests notice."""
     graph = ",".join(n for n in globals() if n.startswith(("test_board_graph", "test_graph_")))
-    groups = {"board_graph.py": graph, "bg_checks.py": graph, "bg_physics.py": graph, "bg_postlayout.py": graph, "netlist_rules.py": "test_netlist_rules", "pcb_audit.py": "test_pcb_audit,test_field_checks", "gerber_audit.py": "test_gerber_audit",
+    groups = {"board_graph.py": graph, "bg_checks.py": graph, "bg_physics.py": graph, "bg_postlayout.py": graph, "bg_design.py": "test_graph_design", "netlist_rules.py": "test_netlist_rules", "pcb_audit.py": "test_pcb_audit,test_field_checks", "gerber_audit.py": "test_gerber_audit",
               "copper_solver.py": "test_field_checks,test_graph_copper,test_board_graph", "run_checks.py": "test_field_checks,test_project_scan,test_one_command", "project_scan.py": "test_project_scan", "ledger.py": "test_ledger", "drc_audit.py": "test_drc_audit", "assembly_prep.py": "test_assembly_prep", "gate_state.py": "test_gates", "intent_check.py": "test_intent"}
     if script not in groups:
         print(f"UNCHECKABLE: no test group for {script}; use {', '.join(groups)}")
@@ -3568,7 +3702,7 @@ def main() -> int:
         return mutate(args.mutate, args.limit)
     with tempfile.TemporaryDirectory() as t, ThreadPoolExecutor(8) as pool:
         groups = (test_intent, test_gates, test_drc_audit, test_pcb_audit, test_assembly_prep, test_datasheet_lookup,
-                  test_gerber_audit, test_field_checks, test_project_scan, test_one_command, test_ledger, test_netlist_rules, test_graph_gaps, test_graph_power_path, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
+                  test_gerber_audit, test_field_checks, test_project_scan, test_one_command, test_ledger, test_netlist_rules, test_graph_gaps, test_graph_power_path, test_graph_design, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
                   test_empty_input, test_validator)
         if args.only:
             groups = tuple(fn for fn in groups if fn.__name__ in args.only.split(","))

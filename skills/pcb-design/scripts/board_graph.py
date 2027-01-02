@@ -82,19 +82,19 @@ POSITIVE_LIMIT_KEYS = {
 ALLOWED_TOP_KEYS = {
     "schema_version", "board", "ambient_c", "copper_oz", "enclosure_c_per_w",
     "trace_rise_c", "r_tol", "grounds", "supplies", "logic_families", "nets", "nodes", "blocks",
-    "fmea_targets", "accepted_assumptions", "evidence", "not_applicable", "single_fault_required",
+    "formulas", "fmea_targets", "accepted_assumptions", "evidence", "not_applicable", "single_fault_required",
 }
 
 # Every field a check reads. A field that is not listed here would be ignored, so it is reported instead of accepted.
 KNOWN_FIELDS: dict[str, set[str]] = {
-    "node": set("kind source limits pin_specs".split()),
+    "node": set("kind source limits pin_specs i2c_addr".split()),
     "limits": set().union(*BLOCK_LIMIT_NEEDS.values()) | POSITIVE_LIMIT_KEYS | set(
         "efficiency iq_ma rds_is_hot rds_alpha rds_ref_c t_sw_ns c_sw_pf diode_vf_v cmos_pass tol vref ven_rise_v ton_min_ns "
         "toff_min_ns vf_v vsd_v t_dead_ns qrr_nc coss_pf rth_cs rth_sa i_rms_max_a esr_mohm i2t_max_a2s life_hours t_rated_c i_rms_a "
-        "self_heat_c min_life_hours f_foldback vsw_max v_ovp_max c_out_min_uf io_v t_edge_ns i_peak_max_a qsw_nc v_plateau_v i_max_from_r internal_load_pf freq_mhz cl_pf c_stray_pf esr_ohm c0_pf gm_ma_v vpp dl_max_uw".split()),
+        "self_heat_c min_life_hours f_foldback vsw_max v_ovp_max c_out_min_uf io_v t_edge_ns i_peak_max_a qsw_nc v_plateau_v i_max_from_r internal_load_pf freq_mhz cl_pf c_stray_pf esr_ohm c0_pf gm_ma_v vpp dl_max_uw vz_v".split()),
     "pin_specs": set("role logic domain domain_plus_v v_abs_min v_abs_max five_v_tolerant clamp_max_ma c_in_pf max_rise_ns "
                      "r_in_ohm r_source_ohm internal_pull_up external_pull_up strap trip_v trips".split()),
-    "net": set("class v_range powered_when parasitics c_bus_pf clearance_min_mm rides".split()),
+    "net": set("class v_range powered_when parasitics c_bus_pf clearance_min_mm rides reset".split()),
     "logic_families": set("vdd vil_max vih_min vol_max voh_min open_drain".split()),
     "supply": set("connector v_range i_max_a source".split()),
     "port": set("net dir v_range i_max_a ripple_max_mv logic ored".split()),
@@ -193,6 +193,7 @@ class ComponentNode:
     source: str = ""
     limits: dict[str, Any] = field(default_factory=dict)
     pin_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    i2c_addr: Any = None  # address, or how the address pins make it
     dnp: bool = False
     exclude_from_board: bool = False
     fields: dict[str, str] = field(default_factory=dict)
@@ -245,6 +246,7 @@ class NetNode:
     powered_when: str = "always"
     tied_to_ground: bool = False  # joined to ground by a net tie, or declared in 'grounds'
     rides: tuple[str, float, float] | None = None  # (net, lo, hi): always sits lo to hi volts above that net
+    reset_given: bool = False  # its level during reset is declared, so C8 calculates it
     parasitics: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -292,6 +294,7 @@ class BoardGraph:
         self.logic_families: dict[str, dict[str, Any]] = dict(BUILTIN_LOGIC_FAMILIES)
         self.ambient_c: tuple[float, float] | None = None
         self.copper_oz: tuple[float, float] = (0.0, 0.0)
+        self.raw_r_mohm: dict[str, Any] = {}  # as written in the file, before rds_hot_mohm replaced it
         self.assumed: dict[str, str] = {}  # stable id -> what was assumed
         self._load_netlist(netlist_path)
         if spec is not None:
@@ -463,6 +466,7 @@ class BoardGraph:
                     nn.powered_when = str(ndata["powered_when"])
                 if isinstance(ndata.get("parasitics"), dict):
                     nn.parasitics.update(ndata["parasitics"])
+                nn.reset_given = ndata.get("reset") is not None
                 if (ride := ndata.get("rides")) is not None:
                     if not isinstance(ride, dict) or not ride.get("on") or ride.get("v") is None:
                         raise Uncheckable(f"nets[{nname!r}].rides must be {{\"on\": net, \"v\": [lo, hi]}}")
@@ -489,6 +493,7 @@ class BoardGraph:
             cn.source = str(ndata.get("source") or "").strip()
             cn.limits = dict(ndata.get("limits") or {})
             cn.pin_specs = dict(ndata.get("pin_specs") or {})
+            cn.i2c_addr = ndata.get("i2c_addr")
             for key, val in cn.limits.items():  # a negative time or charge, or 90 for 90 %, would erase a loss without a trace
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 0:
                     wrong.append(f"nodes.{ref}.limits.{key} cannot be negative (got {val!r})")
@@ -498,6 +503,14 @@ class BoardGraph:
             for key in ("current_a", "peak_a", "bus_current_a", "fsw_khz", "t_dead_ns", "overshoot_v", "damping_ohm", "damping_c_uf") if isinstance(b, dict) else ():
                 if b.get(key) is not None and float(b[key]) < 0:
                     wrong.append(f"block {b.get('name')!r}: {key} cannot be negative (got {b[key]!r})")
+        for ref in {r for b in self.blocks if isinstance(b, dict) and b.get("type") == "series" for r in self.twins(b) if r in self.nodes}:
+            lim = self.nodes[ref].limits  # a FET in a series block may name its resistance either way
+            if any(isinstance(lim.get(k), (str, list, dict, bool)) for k in ("r_mohm", "rds_hot_mohm")):
+                wrong.append(f"nodes.{ref}.limits: r_mohm and rds_hot_mohm must be numbers")
+            elif lim.get("rds_hot_mohm"):
+                self.raw_r_mohm[ref] = lim.get("r_mohm")
+                if float(lim["rds_hot_mohm"]) > 1.6 * float(lim.get("r_mohm") or 0.0):  # more than heat explains: one of them is from another part
+                    lim["r_mohm"] = float(lim["rds_hot_mohm"])
         if wrong:  # all of them at once, so one pass over the file fixes them
             raise Uncheckable("; ".join(wrong))
 
@@ -1385,6 +1398,13 @@ def cmd_draft(args: argparse.Namespace) -> int:
         if h := _candidate_hint(g.nodes[r]):
             hints.append(f"{r} (looks like {h})")
 
+    more_nodes, lines, formulas = draft_design(g)
+    for ref, blank in more_nodes.items():
+        have = nodes_spec.setdefault(ref, blank)
+        if "i2c_addr" in blank:
+            have.setdefault("i2c_addr", None)
+    for net in lines:
+        nets_spec.setdefault(draft_net(net), {})["reset"] = None
     spec = {
         "schema_version": SCHEMA_VERSION,
         "board": net_path.stem,
@@ -1395,6 +1415,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
         "nets": nets_spec,
         "nodes": nodes_spec,
         "blocks": blocks,
+        "formulas": formulas,
         "fmea_targets": [],
         "accepted_assumptions": [],
         "evidence": {},
@@ -1409,7 +1430,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
         print(f"  sample: {', '.join(remaining[:18])}{' ...' if len(remaining) > 18 else ''}")
         if hints:
             print(f"  candidates (unplaced, not guessed): {', '.join(hints[:12])}{' ...' if len(hints) > 12 else ''}")
-    print("Fill ambient_c, supplies, net v_range, node datasheet limits + source, and add blocks for unplaced parts before running check.")
+    print("Fill ambient_c, supplies, net v_range, reset levels, node datasheet limits + source, and your hand calculations under formulas, and add blocks for unplaced parts before running check.")
     return 0
 
 
@@ -1510,6 +1531,7 @@ def cmd_import_blocks(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 from bg_checks import check_c2_interface, check_c3_kcl_solver, check_c4_stress, solve_power_network  # noqa: F401 (also used by the tests)
+from bg_design import check_c8_design, draft_design
 from bg_physics import check_c5_dynamics_spice, check_c6_electro_thermal
 from bg_postlayout import check_c7_pcb_and_fmea
 
@@ -1521,6 +1543,7 @@ AVAILABLE_CHECKS = {
     "c5": "c5_dynamics_spice",
     "c6": "c6_electro_thermal",
     "c7": "c7_pcb_and_fmea",
+    "c8": "c8_design",
     "open": "open_questions",
 }
 
@@ -1575,6 +1598,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     if "c6" in requested and not args.block:  # after C7, so the copper it measured heats the board too; printed in order
         c6 = check_c6_electro_thermal(g, include_copper=bool(args.board))
         summaries.insert(next((i for i, s in enumerate(summaries) if s.check == "c7_pcb_and_fmea"), len(summaries)), c6)
+    if "c8" in requested:
+        if "c3" not in requested and "c3" not in {s.check[:2] for s in summaries}:
+            check_c3_kcl_solver(g, target_block=args.block)  # its divider voltages are needed
+        summaries.append(check_c8_design(g, target_block=args.block))
     if "open" in requested:
         summaries.append(check_open_questions(g, target_block=args.block))
 

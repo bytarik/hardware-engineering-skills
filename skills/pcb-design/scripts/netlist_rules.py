@@ -243,7 +243,7 @@ def check_transistor_pins(d: Netlist):
 HOLD_PIN = re.compile(r"[~/]?\{?/?(DE|N?RE|RE[_/]?N|RE#|OE\d?|N?OE|TXEN|EN\d?|ENABLE|STBY?|SLEEP|N?SLP|INH|SHDN|SHUTDOWN)\}?N?", re.I)
 
 
-def check_reset_levels(d: Netlist):
+def check_reset_levels(d: Netlist, settled: set[str] = frozenset()):
     """Control pins that only a controller pin holds: while it is in reset or being programmed, nothing defines their level."""
     def onward(ref: str, net: str) -> str | None:
         ends = {n for n, _, _ in d.pins[ref].values()}
@@ -251,7 +251,7 @@ def check_reset_levels(d: Netlist):
 
     for net, rows in d.net.items():
         held = [(r, f) for r, _, f, t in rows if d.is_a(r, "U") and HOLD_PIN.fullmatch(f) and not t.startswith(("output", "power"))]
-        if not held or d.is_gnd(net) or d.is_supply(net):
+        if not held or d.is_gnd(net) or d.is_supply(net) or net in settled:
             continue
         ref, seen, todo, drive, fixed = held[0][0], {net}, [net], [], False
         while todo:  # through series resistors to whatever drives or pulls
@@ -269,7 +269,7 @@ def check_reset_levels(d: Netlist):
                     drive.append(r)
                 else:
                     fixed = True  # an output, a connector, a switch, a transistor: not for this rule to judge
-        if fixed or len(set(drive)) != 1:
+        if fixed or len(set(drive)) != 1 or seen & settled:
             continue
         names = {re.sub(r"[~{}/#_]", "", f).upper() for _, f in held}
         if "DE" in names and names & {"RE", "NRE", "REN"}:
@@ -282,23 +282,29 @@ SWITCH_PIN = re.compile(r"IN_?\d?[AB]?|[HL]IN_?\d?|IN[HL]_?[A-C\d]?|PWM_?\d?|N(E
 PORT_PIN = re.compile(r"P[A-K]\d{1,2}|(GP)?IO_?\d{1,2}|GP\d{1,2}|P\d[._]\d{1,2}", re.I)
 
 
-def check_boot_pins(d: Netlist):
-    """Pins of a controller that switch something on. Its boot ROM may drive some of them, and only the datasheet tells which."""
+def switching_pins(d: Netlist, settled: set[str] = frozenset()) -> dict[str, list[tuple[str, str, list[str]]]]:
+    """{controller: [(port pin, net, [parts it switches])]}, through one series resistor."""
+    out: dict[str, list[tuple[str, str, list[str]]]] = {}
     for ref in sorted(d.value):
         ports = {p: (n, re.split(r"[/ ]", f)[0]) for p, (n, f, _) in d.pins[ref].items() if PORT_PIN.fullmatch(re.split(r"[/ ]", f)[0])}
         if not d.is_a(ref, "U") or len(ports) < 3:
             continue
-        found = []
         for net, name in sorted(ports.values(), key=lambda x: x[1]):
             if d.is_gnd(net) or d.is_supply(net):
                 continue
             reach = {net} | {x for r, *_ in d.net[net] if d.is_a(r, "R") for x in d.others(r, net) if not d.is_gnd(x) and not d.is_supply(x)}
             to = sorted({r for n in reach for r, _, f, t in d.net[n] if r != ref and ((d.is_a(r, "Q") and re.fullmatch(r"(G|GATE|B|BASE)_?\d?", f, re.I))
                          or (d.is_a(r, "U") and not t.startswith(("output", "power")) and any(HOLD_PIN.fullmatch(x) or SWITCH_PIN.fullmatch(x) for x in (f, *re.split(r"[/ ]", f)))))})
-            if to:
-                found.append(f"{name} ({d.sheet_short(net)} to {', '.join(to)})")
-        if found:
-            yield "REVIEW", "boot-pins", ref, f"{len(found)} pin(s) switch something: {', '.join(found[:12])}" + (f" and {len(found) - 12} more" if len(found) > 12 else "") + ". Look up in its boot chapter and reset table that none of them is driven or pulled to the ON level before your firmware runs"
+            if to and not reach & settled:
+                out.setdefault(ref, []).append((name, net, to))
+    return out
+
+
+def check_boot_pins(d: Netlist, settled: set[str] = frozenset()):
+    """Pins of a controller that switch something on. Its boot ROM may drive some of them, and only the datasheet tells which."""
+    for ref, rows in switching_pins(d, settled).items():
+        found = [f"{name} ({d.sheet_short(net)} to {', '.join(to)})" for name, net, to in rows]
+        yield "REVIEW", "boot-pins", ref, f"{len(found)} pin(s) switch something: {', '.join(found[:12])}" + (f" and {len(found) - 12} more" if len(found) > 12 else "") + ". Look up in its boot chapter and reset table that none of them is driven or pulled to the ON level before your firmware runs"
 
 
 def check_packs(d: Netlist):

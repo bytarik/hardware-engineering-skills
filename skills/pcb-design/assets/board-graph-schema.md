@@ -45,7 +45,7 @@ python3 -B <S>/scripts/board_graph.py check design/board-graph.json netlist.xml 
 |---|---|---|
 | `buck`, `boost` | `ic`, `in`, `out` (inductor is found on the switch pin) | IC: `vin_min vin_max iout_max ilim_min fsw_khz rds_ls_mohm tj_max rth_ja` + `rds_hs_mohm` (buck) or `vsw_max` (boost); inductor: `isat_a irms_a dcr_mohm` |
 | `linear` | `ic`, `in`, `out` | `vin_max vdo_v iout_max tj_max rth_ja` |
-| `series` (fuse, diode, eFuse, shunt) | `part`, `in`, `out` | `i_max_a`, plus `p_max_w` or `tj_max` + `rth_ja`, and `r_mohm` / `vf_v` |
+| `series` (fuse, diode, eFuse, shunt, FET against reverse polarity) | `part`, `in`, `out` | `i_max_a`, `vgs_max` of a FET, plus `p_max_w` or `tj_max` + `rth_ja`, and `r_mohm` / `vf_v` |
 | `switch` | `part`, `in`, optional `out` or `low_side: true` | `vds_max rds_hot_mohm tj_max rth_ja` |
 | `half_bridge`, `three_phase_bridge` | `high`/`low` or `high_fets`/`low_fets`, `in`, `current_a` (phase), `bus_current_a`, `fsw_khz` | switch limits + `t_on_ns t_off_ns qg_nc` |
 | `filter` | `l`, `in`, `out` | `dcr_mohm isat_a irms_a` |
@@ -70,11 +70,28 @@ python3 -B <S>/scripts/board_graph.py check design/board-graph.json netlist.xml 
 
 **Capacitor ratings** are read from `limits.v_abs_max`, the value (`10uF 50V`), or a symbol field such as `Voltage` or `Remarks: min. 100V`.
 
-Optional fields that replace an assumption or add a check: `efficiency` (0 to 1), `t_sw_ns`, `c_sw_pf`, `iq_ma`, `rds_is_hot`, `rds_ref_c`, `rds_alpha`, `tol`, `t_ss_ms`, `ton_min_ns`, `toff_min_ns`, `f_foldback` (the datasheet says the chip lowers its frequency below `ton_min_ns` and keeps regulating), `ven_rise_v`, `diode_vf_v`, `v_ovp_max`, `t_edge_ns` (current change-over for the hot-loop spike, default 5), `io_v` (the part makes its own I/O supply), `i_peak_max_a` (pulse rating), `ilim_max`, `cmos_pass` (drop-out falls with current), `c_out_min_uf` (least output capacitance the regulator needs), `i_max_from_r` (`{"ref": "R5", "amp_ohm": 820}`: a resistor sets the current limit), `ta_max` (highest air temperature), `vcp_boost_v` (charge pump above the supply, default 10), `vgs_max`, `vgs_th`, `v_plateau_v` and `qsw_nc` (gate plateau and switching charge), `vsd_v`, `qrr_nc`, `coss_pf`, `t_dead_ns`; capacitors `c_eff_uf`, `esr_mohm`, `i_rms_max_a`, `life_hours`, `t_rated_c`, `self_heat_c`, `min_life_hours`; resistors `p_max_w`, `i_rms_a`; fuses `i2t_a2s`, protected parts `i2t_max_a2s`; crystals `freq_mhz`, `cl_pf`, `esr_ohm`, `c0_pf`, `gm_ma_v`, `c_stray_pf`, `internal_load_pf`, `vpp`, `dl_max_uw`. Blocks: `overshoot_v`, `vgs_drive_v`, `gate_supply_max_ma`, `startup_load_a`, `r_tol`, `damping_ohm` + `damping_c_uf`, `stall_worst_case`, `thermal_group_rth_c_per_w`, `ports`. Board: `enclosure_c_per_w`, `trace_rise_c`, `r_tol`, `fmea_targets`, `single_fault_required`, `not_applicable`, `accepted_assumptions`. **A field the engine does not know is reported, not ignored.**
+Optional fields that replace an assumption or add a check: `efficiency` (0 to 1), `t_sw_ns`, `c_sw_pf`, `iq_ma`, `rds_is_hot`, `rds_ref_c`, `rds_alpha`, `tol`, `t_ss_ms`, `ton_min_ns`, `toff_min_ns`, `f_foldback` (the datasheet says the chip lowers its frequency below `ton_min_ns` and keeps regulating), `ven_rise_v`, `diode_vf_v`, `v_ovp_max`, `t_edge_ns` (current change-over for the hot-loop spike, default 5), `io_v` (the part makes its own I/O supply), `i_peak_max_a` (pulse rating), `ilim_max`, `cmos_pass` (drop-out falls with current), `c_out_min_uf` (least output capacitance the regulator needs), `i_max_from_r` (`{"ref": "R5", "amp_ohm": 820}`: a resistor sets the current limit), `ta_max` (highest air temperature), `vcp_boost_v` (charge pump above the supply, default 10), `vgs_max`, `vgs_th`, `vz_v` (Zener diode), `v_plateau_v` and `qsw_nc` (gate plateau and switching charge), `vsd_v`, `qrr_nc`, `coss_pf`, `t_dead_ns`; capacitors `c_eff_uf`, `esr_mohm`, `i_rms_max_a`, `life_hours`, `t_rated_c`, `self_heat_c`, `min_life_hours`; resistors `p_max_w`, `i_rms_a`; fuses `i2t_a2s`, protected parts `i2t_max_a2s`; crystals `freq_mhz`, `cl_pf`, `esr_ohm`, `c0_pf`, `gm_ma_v`, `c_stray_pf`, `internal_load_pf`, `vpp`, `dl_max_uw`. Blocks: `overshoot_v`, `vgs_drive_v`, `gate_supply_max_ma`, `startup_load_a`, `r_tol`, `damping_ohm` + `damping_c_uf`, `stall_worst_case`, `thermal_group_rth_c_per_w`, `ports`. Board: `enclosure_c_per_w`, `trace_rise_c`, `r_tol`, `fmea_targets`, `single_fault_required`, `not_applicable`, `accepted_assumptions`. **A field the engine does not know is reported, not ignored.**
 
 ## Pins (`pin_specs`, by pin number or name)
 
 `role`: `cmos_in cmos_out cmos_io open_drain analog_in analog_out power_in power_out gate_drv en fb passive`. `logic`: `CMOS_1V8 CMOS_3V3 CMOS_5V TTL_5V I2C_3V3 I2C_5V`, one from `logic_families`, or an object with `vdd vil_max vih_min vol_max voh_min`. `domain` is the supply net of the pin's ESD diodes (`domain_plus_v` above it they conduct, default 0.3); `v_abs_max`, `v_abs_min`, `five_v_tolerant`, `clamp_max_ma` (default 2) set its limits. `internal_pull_up`, `external_pull_up`, `r_source_ohm`, `r_in_ohm`, `c_in_pf`, `max_rise_ns` describe what the schematic does not show. Three more say what a pin's voltage must achieve: `trip_v` (threshold range) with `trips` (`{"net": "VBAT", "range": [11, 13]}`) checks a UVLO, OVP, or comparator divider; `strap: "high"` or `"low"` checks a boot pin. Without `clamp_max_ma`, current through a protection diode in normal operation is a violation. Nets with `powered_when` are also tested while that supply is off; `c_bus_pf`, `clearance_min_mm`, and known copper `parasitics` (`r_mohm_total`) may be given per net. A port has `net`, `dir` (`in`/`out`), `v_range`, `i_max_a`, `ripple_max_mv`, and `ored: true` where several sources may feed one net. A critical loop takes `di_dt_a_ns`, `max_l_nh`, or both; without one, the input loop of a buck or boost is found from the nearest capacitor.
+
+## The designer's own numbers (`formulas`)
+
+Thresholds, current loops, timing, a limit set by a resistor: what you calculate once by hand goes stale when somebody changes a part. Store it, and every run repeats it with the values of the netlist and all tolerances at their ends:
+
+```json
+"formulas": [
+  {"name": "load switch limit", "expr": "25230 / (R9 / 1000) ** 1.016", "min": 300, "unit": "mA", "source": "TPS2553 datasheet, eq. 3"},
+  {"name": "input 1 threshold", "expr": "8.2 + 1.35 / R32 * R30", "max": 15, "unit": "V", "source": "ISO1212 datasheet, 8.2"},
+  {"name": "20 mA at the converter", "expr": "0.021 * R38", "max": 3.0, "unit": "V", "source": "ADC range at 3.3 V supply"},
+  {"name": "ripple at the feedback pin", "expr": "(v(\"VIN\") - v(\"+5V\")) * 2.5e-6 / (R5 * C7)", "min": 0.02, "unit": "V", "source": "LM5164 datasheet, type 3 injection"}
+]
+```
+
+Allowed: `+ - * / **`, `sqrt log exp abs min max`, `par(R1, R2)` for parallel, part names (ohm, farad, henry, Zener volts), `v("NET")` (its `v_range`), `lim("U1", "vref")`, and `part("R1@RN1")` for one resistor of a pack. Tolerance: `limits.tol`, a percentage in the value, or 1 % (R, `r_tol`), 10 % (C), 20 % (L), 5 % (Zener). The ends are combined, which is exact as long as the result only rises or only falls with each value. A part that a formula needs and that is gone is a violation, so name every part without which the circuit does not work.
+
+**Chip supplies:** `vin_min` and `vin_max` on any chip with one supply are compared with the range of its rail. **I2C:** `nodes.<ref>.i2c_addr` is `"0x48"`, `{"base": "0x48", "pins": {"A0": 1, "A1": 2}}`, or `{"pin": "ADDR", "map": {"GND": "0x48", "+3V3": "0x49"}}`; two chips with one address on a bus are a violation. **Reset:** `nets.<name>.reset` is `"low"` or `"high"`, the level a control line needs before the firmware runs, or `{"level": "low", "boot": "pull-up", "by": "..."}`: `boot` is what the boot ROM does with the pin (`low`, `high`, `pull-up`, `pull-down`), `by` names who holds the line when no resistor does.
 
 ## What is checked
 
@@ -87,6 +104,7 @@ Optional fields that replace an assumption or add a check: `efficiency` (0 to 1)
 | C5 | Ripple, filter damping, start-up current, crystal margin | formulas, each compared with `ngspice` where KiCad or a system library provides it |
 | C6 | Where do temperatures settle? | loss and `R_DS(on)(T_J)` iterated together; runaway is reported |
 | C7 | Does the real copper carry it, and what does one failed divider resistor do? | current-flow solution of tracks, vias, and pours; IPC-2221 capacity and voltage spacing; loop inductance estimate; fault injection |
+| C8 | Do the hand calculations, chip supplies, bus addresses, and reset levels still hold with these values? | stored formulas over all tolerances; `ILIM` resistors and gate limits nobody entered are `MISSING` |
 | open | What did nobody calculate? | asks for an evidence file, or `"NA: reason"`; `{"file", "reviewed_by"}` closes it |
 
 Spacing of nets that reach 30 V is measured between tracks, vias, and real pad shapes. Below 150 V, soldered pads closer than the IPC-2221 component-lead row fail; distances that are only safe under solder mask or coating are collected in one REVIEW line. Distances to **pours** are not measured: put those nets in a net class and let DRC check them.

@@ -186,6 +186,7 @@ def _trace_series_paths(g: BoardGraph, start_net: str, max_hops: int = 2) -> lis
 
 def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) -> None:
     """Charge-pump capacitors, the gate voltage a FET really gets, supply and air temperature limits of every part."""
+    from bg_design import spread, zener_volts
     from board_graph import parse_range
     rail = lambda n: (0.0, 0.0) if g.is_gnd_net(n) else g.nets[n].v_range
     two_pin = lambda net, kind: [(g.nodes[t.ref], g.nodes[t.ref].other_nets(net)[0]) for t in g.nets[net].terminals if g.nodes[t.ref].is_a(kind) and g.nodes[t.ref].ends and g.nodes[t.ref].other_nets(net)]
@@ -216,12 +217,21 @@ def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) ->
                     add("REVIEW" if rated is None else "VIOLATION", scope, "charge-pump-cap", text + (", rating unknown" if rated is None else f", rated {float(rated):g} V; it belongs between {short(vcp)} and {short(motor)}"))
 
         gate, src = cn.pin_net(r"G|GATE"), cn.pin_net(r"S\d?|SOURCE")
-        if not (cn.is_a("Q") and gate and src and gate != src and (vr := rail(src)) and not g.nets[gate].is_gnd):
+        if not (cn.is_a("Q") and gate and src and gate != src and (vr := rail(src))):
             continue
         p_type = vr[0] > 0.0  # a source on a supply rail is a P-channel high side; on ground an N-channel low side
         if p_type and (cn.kind == "mosfet_n" or re.search(r"(?<![A-Za-z])N-?CH(?!IP)|NMOS", f"{cn.about} {cn.sym}", re.I)):
             continue  # an N-channel high side needs a charge pump or driver, not a pull-down
-        zener = any(src in g.nodes[t.ref].other_nets(gate) for t in g.nets[gate].terminals if g.nodes[t.ref].is_a("D"))
+        if g.nets[gate].is_gnd:
+            if p_type and lim.get("vgs_max") is not None and vr[1] > float(lim["vgs_max"]):
+                add("VIOLATION", scope, "gate-drive", f"{ref} has its gate on ground and its source at {vr[1]:g} V, limit {float(lim['vgs_max']):g} V")
+            continue
+        zener = [g.nodes[t.ref] for t in g.nets[gate].terminals if g.nodes[t.ref].is_a("D") and src in g.nodes[t.ref].other_nets(gate)]
+        known = [(z, v) for z in zener if (v := zener_volts(z))]
+        clamp, clamp_top = min(((v, v * (1.0 + spread(z, g))) for z, v in known), default=(None, None))
+        for z, v in known:  # the cathode belongs to the more positive side
+            if (k := z.pin_net(r"K|CATHODE")) is not None and k != (src if p_type else gate):
+                add("VIOLATION", scope, "gate-clamp-reversed", f"{z.ref} ({z.value}) conducts forward between gate and source of {ref} and holds it at about 0.7 V, so it never turns on")
         pulls = [v for r, far in two_pin(gate, "R") if far == src and (v := ohms(r.value))]
         for r, far in two_pin(gate, "R"):
             if far == src or (r_ser := ohms(r.value)) is None:
@@ -231,6 +241,8 @@ def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) ->
                 other, ps = g.nodes[t.ref], _pin_spec_for(g.nodes[t.ref], t)
                 if p_type and ((other.is_a("Q") and re.fullmatch(r"D\d?|DRAIN|C", t.fn, re.I) and (es := other.pin_net(r"S\d?|SOURCE|E")) and g.is_gnd_net(es)) or ps.get("role") == "open_drain" or t.kicad_type == "open_collector"):
                     high = vr
+                elif p_type and g.is_gnd_net(far):
+                    high = vr  # always on, as in reverse-polarity protection
                 elif not p_type and ps.get("role") in ("cmos_out", "cmos_io"):
                     try:
                         dv = rail(g.resolve_net(str(ps.get("domain"))))
@@ -242,10 +254,12 @@ def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) ->
                 continue
             part = 1.0 / (1.0 + r_ser * sum(1.0 / v for v in pulls))
             low, top = high[0] * part, high[1] * part
+            if clamp:
+                low, top = min(low, clamp), min(top, clamp_top)
             th = parse_range(lim["vgs_th"], f"{ref}.vgs_th")[1] if lim.get("vgs_th") is not None else None
             text = f"{ref} gets {low:.2f} to {top:.2f} V between gate and source through {r.ref}"
             if lim.get("vgs_max") is not None and top > float(lim["vgs_max"]):
-                add("REVIEW" if zener else "VIOLATION", scope, "gate-drive", f"{text}, limit {float(lim['vgs_max']):g} V" + ("; the diode between gate and source must clamp it" if zener else ""))
+                add("REVIEW" if zener and not clamp else "VIOLATION", scope, "gate-drive", f"{text}, limit {float(lim['vgs_max']):g} V" + ("; the diode between gate and source must clamp it" if zener and not clamp else ""))
             if low < (th or 1.0):
                 add("VIOLATION", scope, "gate-drive", f"{text}, " + (f"below its {th:g} V threshold" if th else "which turns on no power FET") + "; it stays off")
             elif th is None and low < 2.5:
@@ -337,14 +351,15 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
     try:
         nl = Netlist(str(g.netlist_path))
         rails_map = {re.escape(nn.short_name): list(nn.v_range) for nn in g.nets.values() if nn.v_range is not None}
+        settled = {n.name for n in g.nets.values() if n.reset_given}  # C8 calculates these
         raw_hits = [
             *check_supply_pins(nl),
             *check_single_pins(nl),
             *check_fets(nl),
             *check_transistor_pins(nl),
-            *check_reset_levels(nl),
+            *check_reset_levels(nl, settled),
             *check_packs(nl),
-            *check_boot_pins(nl),
+            *check_boot_pins(nl, settled),
             *check_i2c(nl, []),
             *check_usb(nl),
             *check_power_parts(nl, rails_map),

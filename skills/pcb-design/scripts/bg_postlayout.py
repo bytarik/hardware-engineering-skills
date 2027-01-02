@@ -662,6 +662,8 @@ def _run_pcb_back_annotation(g: BoardGraph, board_path: str, target_block: str |
             if lp.get("max_l_nh") is not None and l_nh > float(lp["max_l_nh"]):
                 add("VIOLATION", b["name"], "loop-inductance",
                     f"loop '{lp.get('name', '?')}': perimeter {perim_mm:.1f} mm -> ~{l_nh:.1f} nH > max {float(lp['max_l_nh']):g} nH")
+            if perim_mm > 30.0:
+                add("REVIEW", b["name"], "loop-long", f"critical loop '{lp.get('name', '?')}' is {perim_mm:.0f} mm around: move its capacitor to the pins, it radiates with its area whatever the voltage rating allows")
             if lp.get("di_dt_a_ns") is not None and b.get("in"):
                 v_spike = l_nh * float(lp["di_dt_a_ns"])  # nH * A/ns = V!
                 v_in_hi = _block_v_range(g, str(b["out"] if b["type"] == "boost" and b.get("out") else b["in"]))[1]  # a boost switch blocks V_out
