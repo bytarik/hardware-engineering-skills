@@ -634,8 +634,8 @@ class BoardGraph:
         def drives(t: Any) -> bool:
             cn = self.nodes[t.ref]
             kind = t.kicad_type.split("+")[0]
-            return cn.is_a("U") and (kind in ("output", "bidirectional", "tri_state", "open_collector", "open_emitter") or kind in ("passive", "unspecified", "") and not re.search(r"\b(ESD|TVS)\b|USBLC", f"{cn.value} {cn.about}", re.I)
-                                       and not re.search(r"(?:^|_)(?:[ADP]?V(?:DD|CC)|P?VIN|VBUS|VBAT)(?:$|\d|_)", t.fn, re.I))
+            return cn.is_a("U") and (kind in ("output", "bidirectional", "tri_state", "open_collector", "open_emitter") or kind in ("passive", "unspecified", "") and not re.search(r"\bTVS\b|USBLC|\bESD[- ]?(diode|array|suppress|protection)", f"{cn.value} {cn.about}", re.I)
+                                       and not re.search(r"(?:^|_)(?:[ADP]?V(?:DD|CC)(?:A|IO|Q)?|P?VIN|VBUS|VBAT)(?:$|\d|_)", t.fn, re.I))
 
         nets = find([str(b["in"]) for b in self.blocks if b.get("type") == "led" and b.get("in")]) - find([str(n) for n in [*self.supplies, *(b["out"] for b in self.blocks if b.get("out"))]])
         others = find([str(b["in"]) for b in self.blocks if b.get("type") != "led" and b.get("in")])

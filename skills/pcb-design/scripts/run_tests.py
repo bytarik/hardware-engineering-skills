@@ -1686,7 +1686,7 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         ("draft on an unknown board: a reverse-polarity transistor is a series part, a driven one a switch, VIN goes before VCC, and no two blocks share a name",
          sketch["blocks"]["Q1 AO3401A"]["type"] == "series" and sketch["blocks"]["U1 LM62440"]["in"] == "VSYS" and len(sketch["blocks"]) == sketch["count"] and "body-diode-bypass" not in sketch["check"]),
         ("graph: a crystal, a plug, a coupling capacitor, and a symbol that calls everything an input are no undriven inputs, a capacitor to ground at EN is",
-         "[undriven-input] (board) net EN " in sketch["check"] and all(f"net {n} " not in sketch["check"] for n in ("XIN", "PLUG", "AUD", "DUMB")) and "0 crystal(s)" in sketch["check"]),
+         "[undriven-input] (board) net EN " in sketch["check"] and all(f"net {n} " not in sketch["check"] for n in ("XIN", "PLUG", "AUD", "DUMB")) and ("0 crystal(s)" in sketch["check"] or "SPICE unavailable" in sketch["check"]) and "crystal-data" not in sketch["check"]),
         ("netlist from a board without pin names: the symbols of the schematic lend them, by identity, by reference, from a sub-sheet, and from a KiCad 5 library",
          all(f(Netlist(x).pins["U1"]) for x, f in ((lent("new"), lambda p: p["1"] == ("+3V3", "VDD", "power_in") and p["2"][1:] == ("", "passive")), (lent("old"), lambda p: p["1"][1:] == ("VDD", "power_in") and p["2"][1:] == ("PA0", "bidirectional"))))
          and "neither name nor type" in go("pcb_audit.py", "netlist", board("alone", *nameless), "--out", str(d / "alone.xml"))[1]),

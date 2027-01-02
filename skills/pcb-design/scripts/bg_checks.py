@@ -1834,6 +1834,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
 
     def turn_off_path(ref: str, ends: list[str]) -> bool:
         """A resistor in series with a diode, side by side with the gate resistor: it carries the turn-off pulse and nothing else."""
+        if len(ends) != 2:
+            return False
         linked = lambda a, b: any(g.nodes[t.ref].is_a("R") and t.ref != ref and b in g.nodes[t.ref].other_nets(a) for t in g.nets[a].terminals)
         for mid, other in (ends, ends[::-1]):
             if only_diodes(mid, ref):
@@ -1889,8 +1891,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 dv = max(abs(v_hi_map[ends[0]] - v_lo_map[ends[1]]), abs(v_hi_map[ends[1]] - v_lo_map[ends[0]]))
                 if not any(g.is_gnd_net(x) for x in ends) and (ridden := g.ride_dv(*ends)) is not None:
                     dv = ridden  # gate and source of an upper transistor move together
-            if behind is not None:
-                dv *= rv / (rv + behind)
+                if behind is not None:
+                    dv *= rv / (rv + behind)
             size = size_m[1] if size_m else "no chip size"
             p_max, v_max = CHIP_RESISTOR[size] if size_m else (0.0, math.inf)
             if "@" in ref:  # one element of a pack: a 4 x 0603 pack is rated 62.5 mW each, its neighbours heat it

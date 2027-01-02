@@ -28,7 +28,7 @@ SMALL_FET = re.compile(r"SOT-?(?:23|323|363|523|723)|SC-?70", re.I)
 SUPPLY_PIN = re.compile(r"V\+|\+VS|VCC\w?|VDD\w*|VIN|VBAT|AVDD|AVCC")
 GROUND_PIN = re.compile(r"[ADP]?GND|VSS\w?|V-|-VS")
 MINUS = r"(?:^|[_/ ])-\d+(?:\.\d+)?V"  # -12V and AMP_-5V, but not LOAD-1 or CH_-1
-LIVE_NAME = re.compile(r"^(?!.*(?:SENS|DET|MON|GOOD|(?<!VDD_)(?<!VCC_)(?<!VDDA_)(?<!VCCA_)(?<!\dV\d_)(?<!\dV_)ADC|(?:^|[/_ -])(?:OK|EN|PG|FB|INT|ALERT|[ADPS]?GND[ADPS\d]*|[ADPS]?VSS[ADPS\d]*|RTN|COM|FLT|FAULT|SHDN)(?:$|[/_ -])))"
+LIVE_NAME = re.compile(r"^(?!.*(?:SENS|DET|MON|GOOD|(?<!VDD_)(?<!VCC_)(?<!VDDA_)(?<!VCCA_)(?<!\dV\d_)(?<!\+\dV_)ADC|(?:^|[/_ -])(?:OK|EN|PG|FB|INT|ALERT|[ADPS]?GND[ADPS\d]*|[ADPS]?VSS[ADPS\d]*|RTN|COM|FLT|FAULT|SHDN)(?:$|[/_ -])))"
                        r"(?:\+|-(?!B)|V(?:BUS|MOT|IN|BAT|CC|DD|M|SYS|PP|S)(?![A-Z])|V(?:DD|CC)A|\d+V|.*(?:NEG|VEE|" + MINUS + r"|\d+V\d*$|BAT\+))", re.I)  # a supply, positive or negative, by its name
 BOOT_PIN = re.compile(r"V?B(?:OO)?ST\d?|BOOST\d?|V?BST_(?:BK|[A-D1-4])|BOOT_?[A-D0-4]?|CB(?:OOT)?|BS")
 SWITCH_NODE = re.compile(r"(?:SW|LX|PH|PHASE|VSW)(?:_?[A-D1-4])?|SH_?[A-D1-4]")
@@ -904,7 +904,7 @@ def read_bom(path: str) -> dict[str, str]:
     return out
 
 
-def all_rules(d: Netlist, mates: list, rails: dict, settled: set[str] = frozenset()) -> list[tuple[str, str, str, str]]:
+def all_rules(d: Netlist, mates: list, rails: dict, settled: "set[str] | frozenset[str]" = frozenset()) -> list[tuple[str, str, str, str]]:
     """Every rule that needs the wiring only. This command and the board graph both run this list, so that no rule exists in one of them alone."""
     return [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_fet_sides(d), *check_fet_pairs(d), *check_transistor_pins(d), *check_reset_levels(d, settled), *check_packs(d), *check_boot_pins(d, settled), *check_i2c(d, mates),
             *check_mates(d, mates), *check_pin_types(d), *check_unfed(d), *check_usb(d), *check_usb_path(d), *check_power_parts(d, rails), *check_channels(d)]
