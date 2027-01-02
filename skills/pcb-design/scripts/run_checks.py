@@ -124,7 +124,9 @@ def auto_config(folder: Path, board: str | None, work: Path) -> dict:
                 checks.append({"name": kind, "run": ["drc_audit.py", kind, str(work / f"{kind}.json"), *(["--project", str(pcb.with_suffix(".kicad_pro"))] if pcb.with_suffix(".kicad_pro").is_file() else [])]})
             else:
                 open_points.append(f"{kind.upper()}: kicad-cli wrote no report")
-        if strict and (work / "strict.json").is_file():
+        if strict and not (work / "strict.json").is_file():
+            open_points.append("DRC with the switched-off rules on: kicad-cli wrote no report")
+        elif strict:
             before = json.loads((work / "drc.json").read_text(encoding="utf-8")) if (work / "drc.json").is_file() else {}
             after = json.loads((work / "strict.json").read_text(encoding="utf-8"))
             key = lambda v: (v.get("type"), tuple(sorted(str(i.get("uuid")) for i in v.get("items") or [])))

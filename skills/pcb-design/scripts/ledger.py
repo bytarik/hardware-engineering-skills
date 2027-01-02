@@ -148,6 +148,7 @@ def check(data: dict[str, Any], nets: Nets, texts: Texts, graph: dict[str, Any] 
     opened: dict[str, list[str]] = defaultdict(list)
     moved: dict[str, list[str]] = defaultdict(list)
     bare: dict[str, list[str]] = defaultdict(list)
+    unproved: dict[str, list[str]] = defaultdict(list)
     unread = quotes = 0
     for ref, now in want.items():
         e = entries.get(ref)
@@ -194,10 +195,14 @@ def check(data: dict[str, Any], nets: Nets, texts: Texts, graph: dict[str, Any] 
                     out.append(("VIOLATION", "false-quote", f"{ref}.{at}: '{str(p['quote'])[:80]}' is not in the datasheet text"))
                 else:
                     quotes += 1
+            elif state == "ok" and re.match(r"(U|IC|PS)\d", ref):
+                unproved[ref].append(at)
     cut = lambda items: ", ".join(items[:8]) + (f" and {len(items) - 8} more" if len(items) > 8 else "")
     out += [("MISSING", "pins-open", f"{r} ({want[r]['value']}): {len(v)} of {len(want[r]['pins'])} pin(s) not read: {cut(v)}") for r, v in opened.items()]
     out += [("MISSING", "pins-changed", f"{r}: read again, the circuit beside it changed: {'; '.join(v[:4])}" + (f" and {len(v) - 4} more" if len(v) > 4 else "")) for r, v in moved.items()]
     out += [("MISSING", "no-reason", f"{r}: marked as done without saying what the pin needs: {cut(v)}") for r, v in bare.items()]
+    if unproved:
+        out.append(("REVIEW", "no-quote", f"{sum(map(len, unproved.values()))} chip pin(s) have a reason but no datasheet quote: {'; '.join(f'{r} {cut(v)}' for r, v in list(unproved.items())[:4])}"))
     if unread:
         out.append(("REVIEW", "quotes-not-checked", f"{unread} quote(s) could not be looked up: put the datasheet as <name>.txt or .pdf into --texts"))
     if quotes:

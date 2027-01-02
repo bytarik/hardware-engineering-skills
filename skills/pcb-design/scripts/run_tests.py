@@ -1428,12 +1428,13 @@ def test_ledger(d: Path) -> list[tuple[str, bool]]:
     return [
         ("ledger: a new ledger holds every pin of every chip and transistor and is open, and it is never overwritten", has(start, 0, "3 part(s), 8 pin(s)") and has(untouched, 2, "U1 (REG): 4 of 4 pin(s) not read") and second[0] == 2),
         ("ledger: read pins with reasons and quotes that are in the text are complete", has(chk(), 0, "2 quote(s) found", "8 of 8 pin(s) read")),
+        ("ledger: a chip pin with a reason and no quote is named, a diode or transistor pin is not", has(chk(), 0, "[no-quote] 3 chip pin(s)", "U1 1 (VIN), 3 (GND), 4 (OUT)")),
         ("ledger: one unread pin, one without a reason, one wrong pin", has(chk(lambda p: p["U1"]["pins"]["4"].update(status="open")), 2, "1 of 4 pin(s) not read: 4 (OUT)") and has(chk(lambda p: p["U1"]["pins"]["4"].update(rule=" ")), 2, "[no-reason]")
          and has(chk(lambda p: p["U1"]["pins"]["4"].update(status="wrong", rule="needs 10 uF")), 1, "[wrong-pin] U1.4 (OUT) on OUT: needs 10 uF")),
         ("ledger: an invented quote and a number that is not in its quote are violations", has(chk(lambda p: p["U1"]["pins"]["2"].update(quote="EN threshold 2.0 V")), 1, "[false-quote]") and has(chk(lambda p: p["U1"]["facts"][0].update(value=65)), 1, "[fact-not-in-quote]")
          and has(chk(lambda p: p["U1"]["facts"][0].update(quote="VIN up to 42 V")), 1, "[false-quote]") and has(go("check", filled(), base), 0, "[quotes-not-checked] 2 quote(s)")),
         ("ledger: a quote may skip words with '...' but not change their order", has(chk(lambda p: p["U1"]["pins"]["2"].update(quote="EN rising ... 1.25 V")), 0) and has(chk(lambda p: p["U1"]["pins"]["2"].update(quote="1.25 V ... EN rising")), 1, "[false-quote]")),
-        ("ledger: a resistor that changed beside a pin opens that pin again, and only the pins it touches", has(chk(xml=other_r), 2, "[pins-changed] U1", "R1.2=100k") and "4 (OUT)" not in chk(xml=other_r)[1]),
+        ("ledger: a resistor that changed beside a pin opens that pin again, and only the pins it touches", has(chk(xml=other_r), 2, "[pins-changed] U1", "R1.2=100k") and "4 (OUT)" not in next(x for x in chk(xml=other_r)[1].splitlines() if "[pins-changed] U1" in x)),
         ("ledger: same_as holds for two FETs with equal parts around them, and breaks with another gate resistor",
          has(chk(lambda p: p["Q2"].update(same_as="Q1")), 0) and has(chk(lambda p: p["Q2"].update(same_as="Q1"), net("r4", {**parts, "R4": "100"}, nets)), 1, "[same-as] Q2 is not wired like Q1", "R=100") and has(chk(lambda p: p["Q2"].update(same_as="U1")), 1, "different parts")),
         ("ledger: a limit in the board graph that differs from its quoted fact is a violation, one without a fact is counted", has(chk(lambda p: None, base, "--graph", graph(60)), 1, "calculates with 60, the quoted fact is 42") and has(chk(lambda p: None, base, "--graph", graph(42)), 0, "1 of 2 limits", "U1.iout_max")),
