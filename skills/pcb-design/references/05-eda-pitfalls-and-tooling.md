@@ -47,6 +47,8 @@ Each row cost somebody a board or a wrong review. The right column is the method
 | **A side effect of a revision** | The review looks at what was meant to change | `ledger.py diff` with a plan: pins that moved without one |
 | **The unread remainder** ("the other pins are standard") | Nobody writes down what was not looked at | pins stay open in the ledger, parts stay uncalculated in the graph, `NOT CHECKED` lines |
 | **Text on the drawing that contradicts the data** (copper 70 um in the note, 35 um in the stackup) | The fabricator reads the note, the tool reads the file | `copper-note` in the scan; read every note |
+| **Two correct pins that are wrong together.** `DE` and `RE` of an RS-485 chip joined to one controller pin: each has an internal 2 MOhm pull, one down and one up. Every quote was right, and the level during reset was still undefined | A pin is checked against its own row in the table | `reset-level` in `netlist_rules.py`; in the ledger, read the other pins under `beside` too |
+| **A tolerance somebody typed in** (`five_v_tolerant`) | The calculation believes it, so everything is green | the graph lists it as an assumption; the ledger compares it with the quoted pin table |
 | **Equal parts that are wired unequally** | The first channel is checked, the others are "the same" | `same_as` in the ledger, `check_channels` in `netlist_rules.py` |
 | **Voltages that move together** (gate and source, cell taps) | Highest minus lowest gives absurd numbers, so the check is ignored | `rides` in the board graph |
 | **The current limit at its guaranteed end, not its typical one** | The curve in the datasheet shows typical | `i_max_from_r` with the datasheet minimum |
@@ -62,7 +64,21 @@ Each row cost somebody a board or a wrong review. The right column is the method
 - A PDF that a tool cannot read returns an empty or garbled text, not an error. Look for a number you can see before trusting a search.
 - Assigning a pad's whole current to each layer, or to one via, invents hot spots. IPC-2221 treats a via as a long wire; between two pours the copper at both ends cools it.
 
-### 1C. Hardware-as-Code Principles
+### 1C. A new board from nothing, with scripts
+
+An agent without a graphical editor can write a complete KiCad project. One file holds parts, nets, and places; small scripts turn it into schematic and board, so every change is repeatable. This order worked on a 143-part, four-layer board:
+
+1. **Parts first.** Get the datasheet of every chip and its text (`ledger.py text part.pdf --out design/datasheets/PART.txt`). Fix pin numbers, exposed pad, support parts, and fault pins from the table, not from memory.
+2. **Schematic.** Write one sheet per function with real library symbols and footprints, export the netlist, and compare it pin by pin with your source file. Draw wires inside a block where you can: a sheet that joins everything by labels is correct and hard to review.
+3. **Check before placing:** `run_checks.py <folder>`, then ledger, board graph, and `intent.json`. Changes are cheap here. Move them into the change plan once the baseline is frozen, and do not overwrite the baseline to make a check quiet.
+4. **Lock the rules** (stackup, classes, `.kicad_dru`) before the first track. If one footprint breaks a rule, write an exception for that footprint; never lower the rule for the board.
+5. **Place** connectors, then power loops, then the controller, then the rest. Render the edges and look: no rule notices a terminal block that opens towards the inside.
+6. **Route.** Without a router installed, a two-layer grid router with rip-up and a price of 3 to 5 mm per via is enough for a board like this; keep vias out of SMD pads and lay power copper by hand. Never install a tool without asking.
+7. **Fill and check.** `pcbnew` 9.0.0 crashes when zones are filled on a board that was only built in memory: save it, load it in a new process, fill, save. Keep a copy of `.kicad_pro`, saving the board may rewrite it.
+8. **Audit the copper** with the board graph on the routed board, `esd-ground`, `open-vias`, and `gerber-match`. DRC was at 0 while surge clamps hung on a single via.
+9. **Regenerating the ledger by script defeats it.** Only the entries whose surroundings did not change may be carried over.
+
+### 1D. Hardware-as-Code Principles
 - **Single source of truth & determinism:** Generate schematic, intent assertions, BOM, and placement from one authoritative definition; sort pad lists deterministically before passing them to routers so schematic reordering never perturbs routing.
 - **Single-command parallel verification:** Run independent checks concurrently (`& ... wait`) targeting 15–60 s turnaround; optimize slow tools with caching or compiled helpers instead of reducing test coverage.
 - **Multi-board families:** Drive core + daughterboard variants from one script suite via an environment selector (e.g., `BOARD=daughter`).

@@ -1050,7 +1050,7 @@ def test_empty_input(d: Path) -> list[tuple[str, bool]]:
         "netlist_rules.py": {"": [net]}, "intent_check.py": {"": [w("intent.json", '{"must_connect": [], "must_not_connect": [], "must_be_open": []}'), net]},
         "copper_solver.py": {"": [pcb, rules, "--outer-oz", "1", "--inner-oz", "1"]}, "run_checks.py": {"": [w("checks.json", '{"checks": []}')]},
         "project_scan.py": {"": [str(project)]},
-        "ledger.py": {"draft": [w("e0l.xml", "<export/>"), "--out", str(d / "l.json")], "check": [w("l0.json", '{"parts": {}}'), net], "diff": [w("e1l.xml", "<export/>"), net]},
+        "ledger.py": {"draft": [w("e0l.xml", "<export/>"), "--out", str(d / "l.json")], "check": [w("l0.json", '{"parts": {}}'), net], "diff": [w("e1l.xml", "<export/>"), net], "text": [w("none.pdf", "%PDF-1.4 nothing")]},
     }
     not_checks = {"pcb_calc.py", "datasheet_lookup.py", "validate_skill.py", "run_tests.py", "bg_checks.py", "bg_physics.py", "bg_postlayout.py"}
     out = [("empty input: every script is either listed here or declared not to be a check", {p.name for p in S.glob("*.py")} == set(cases) | not_checks)]
@@ -1119,6 +1119,17 @@ def test_project_scan(d: Path) -> list[tuple[str, bool]]:
     v6 = sch(sub("A", "sub/ch.kicad_sch", "s1"), '(symbol_instances (path "/s1/u1" (reference "R7") (unit 1) (value "10k") (footprint "")))')
     flat = re.sub(r"\(instances .*?\)\)\)\)", "", leaf)
     has = lambda got, rc, *needles: got[0] == rc and all(n in got[1] for n in needles)
+
+    def partly_read() -> bool:
+        data = json.loads((d / "pd.json").read_text(encoding="utf-8"))
+        for e in data["reading_list"]:
+            e["read"] = "pages 3-17 of 37" if e["path"] == "ds/a.pdf" else True
+        (d / "pd.json").write_text(json.dumps(data), encoding="utf-8")
+        ok = has(scan("pdf", {}, "--out", str(d / "pd.json"), "--require-read"), 0, "PARTLY READ 1: ds/a.pdf (pages 3-17 of 37)")
+        data["reading_list"][0]["read"] = "looked at it"  # words without pages, or on a sheet, do not count
+        (d / "pd.json").write_text(json.dumps(data), encoding="utf-8")
+        return ok and scan("pdf", {}, "--out", str(d / "pd.json"), "--require-read")[0] == 2
+
     return [
         ("project scan: one sheet used twice gives two parts with their own numbers, and a folder that fits together is clean", has(clean, 0, "2 layers, 3 parts", "/A  sub/ch.kicad_sch  1 parts", "/B  sub/ch.kicad_sch", "0 contradiction(s), 0 gap(s), 0 to review")),
         ("project scan: every sheet, board, and note is on the reading list; read marks survive until the file changes", all_read[0] == 0 and again[0] == 2 and "changed since it was read" in again[1]
@@ -1148,11 +1159,14 @@ def test_project_scan(d: Path) -> list[tuple[str, bool]]:
          and has(scan("only", {"x.kicad_sch": good["m.kicad_sch"]}), 2, "[no-board]") and "archived" in scan("arch", {f"old/{k}": v for k, v in good.items()})[1] and scan("nofolder/none", {})[0] == 2),
         ("project scan: two files of one name are told apart by content; a parts list of another board is left alone", "identical" in scan("two", {}, "--all-boards")[1] and "different content" in scan("diffn", {**good, "lib/m.kicad_sch": leaf})[1]
          and "table-differs" not in scan("bom2", {**good, "bom.csv": "Designator,Comment\nC1,1u\nC2,1u\nR101,10k\n"})[1] and "table-differs" not in scan("bom3", {**good, "log.csv": "Designator,Comment\nR101,10k\nU1,CHIP\n"})[1]),
+        ("project scan: the frozen start of a revision is no stale export; a PDF and its text are one document; a partly read one is neither read nor open",
+         "value-differs" not in scan("base1", {**good, "design/baseline.xml": xml.replace("VAL", "22k"), "design/history/old.xml": xml.replace("VAL", "33k")})[1] and "TO READ 4 of 4" in scan("pdf", {**good, "ds/a.pdf": "x", "ds/a.txt": "x"}, "--out", str(d / "pd.json"))[1] and partly_read()),
         ("project scan: 1 oz of copper in a note is 35 um: it contradicts a 70 um stackup, 2 oz does not", "says 1 oz" in scan("oz1", swap(pcb=good["m.kicad_pcb"][:-1] + '(gr_text "copper 1 oz" (at 1 1)))'))[1] and "copper-note" not in scan("oz2", swap(pcb=good["m.kicad_pcb"][:-1] + '(gr_text "copper 2 oz" (at 1 1)))'))[1]),
         ("project scan: numbers of a KiCad 6 project come from its root sheet", "R7" in json.dumps(json.loads((scan("v6", {"m.kicad_sch": v6, "sub/ch.kicad_sch": flat, "m.kicad_pro": pro(), "m.kicad_pcb": pcb(part("R7", "10k"))}, "--out", str(d / "v6.json")), (d / "v6.json").read_text(encoding="utf-8"))[1])["boards"][0]["part_list"])),
         ("one command: the strict copy turns lowered, ignored, and hidden rules back on and leaves the project alone; an untouched project needs none", strict("s1", pro(0.0, ("shorting_items", "silk_overlap"), 2)) == (0.2, "error", "ignore", 0, True) and strict("s2", pro()) is None),
         ("one command: a folder is checked without a config, and what nobody checked is named", (lambda got: got[0] in (0, 1, 2) and "files" in got[1] and "NOT CHECKED voltages, currents" in got[1] and "NOT CHECKED pins against" in got[1] and "Traceback" not in got[2])(run("run_checks.py", folder("one", good)))
          and "2 boards could be meant" in run("run_checks.py", str(d / "two"))[1]),
+        ("one command: a schematic without a board is checked as far as it goes", (lambda got: "NOT CHECKED layout: there is no board yet" in got[1] and "outline" not in got[1] and "Traceback" not in got[2])(run("run_checks.py", folder("nob", {k: v for k, v in good.items() if not k.endswith("_pcb")})))),
     ]
 
 
@@ -1191,6 +1205,7 @@ def test_ledger(d: Path) -> list[tuple[str, bool]]:
 
     chk = lambda change=lambda p: None, xml=base, *a: go("check", filled(change), xml, "--texts", str(texts), *a)
     graph = lambda v: (d / "g.json").write_text(json.dumps({"nodes": {"U1": {"limits": {"vin_max": v, "iout_max": 1}}}}), encoding="utf-8") and str(d / "g.json")
+    tolerant = str((d / "gt.json").write_text(json.dumps({"nodes": {"U1": {"pin_specs": {"EN": {"five_v_tolerant": True}}}}}), encoding="utf-8") and d / "gt.json")
     other_r = net("r1", {**parts, "R1": "100k"}, nets)
     moved = net("moved", parts, {**nets, "VIN": "U1.1:VIN C1.1", "EN": "U1.2:EN", "OUT": "U1.4:OUT R2.1 R1.1", "X": "R1.2"})
     renamed = net("ren", {**{k: v for k, v in parts.items() if k != "R1"}, "R9": "10k@R1"}, {**{k: v.replace("R1.", "R9.") for k, v in nets.items() if k != "OUT"}, "VOUT": nets["OUT"]})
@@ -1213,6 +1228,9 @@ def test_ledger(d: Path) -> list[tuple[str, bool]]:
          go("draft", net("nopins", {"U1": "X"}, {}), "--out", str(d / "n.json"))[0] == 2 and go("check", str((d / "bad.json").write_text('{"parts": []}', encoding="utf-8") and d / "bad.json"), base)[0] == 2
          and has(chk(lambda p: (p["Q2"].update(same_as="Q1"), p["Q1"].update(same_as="Q2"))), 2, "[same-as]") and has(chk(lambda p: p["Q2"].update(same_as="Q9")), 2, "[same-as]")),
         ("ledger: a fact in millivolts may be quoted in volts, other numbers may not", (lambda m: m.has_number(1250, "1.25 V") and m.has_number([0.985, 1.015], "0.985 1 1.015") and not m.has_number(125, "1.25 V") and not m.has_number([1.0, 9.0], "1.0") and not m.has_number("x", "x"))(__import__("ledger"))),
+        ("ledger: a pin called 5 V tolerant without a quote is named, one whose quote says TT is wrong, FT is fine",
+         has(chk(lambda p: p["U1"]["pins"]["2"].update(quote=""), base, "--graph", tolerant), 0, "[tolerance-without-quote] 1 pin(s)", "U1.EN") and has(chk(lambda p: p["U1"]["pins"]["2"].update(quote="18 EN I/O TT_a"), base, "--graph", tolerant), 1, "[not-tolerant] U1.EN")
+         and "toleran" not in chk(lambda p: p["U1"]["pins"]["2"].update(quote="18 EN I/O FT_a"), base, "--graph", tolerant)[1]),
         ("ledger diff: nothing changed, and a new net name or part number is no change", has(go("diff", base, base), 0, "0 change(s)") and has(go("diff", base, renamed), 0, "R1 is now R9", "net OUT is now VOUT, same pins", "0 change(s)")),
         ("ledger diff: another value and a moved resistor are found pin by pin", has(go("diff", base, other_r), 2, "R1 value: 10k -> 100k") and has(go("diff", base, moved), 2, "R1.1 (-) moved from VIN to OUT", "R1.2 (-) moved from EN to X")),
         ("ledger diff: every change needs a plan and every plan its change", has(go("diff", base, other_r, "--plan", plan({"parts": ["R1"]})), 0, "[planned]") and has(go("diff", base, other_r, "--plan", plan({"parts": ["R2"]})), 1, "[unplanned] R1 value", "[not-done] planned change 1")
@@ -1243,6 +1261,9 @@ def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
     def chk(rc_exp: int, needle: str, *a: str) -> bool:
         c, o, e = run("netlist_rules.py", *a)
         return c == rc_exp and needle in o + e and "Traceback" not in e
+
+    held = lambda pins: run("netlist_rules.py", net(f"held{abs(hash(pins))}", {"U1": "MCU", "U2": "XCVR", "R1": "10k"}, {"CTL": f"U1.1/PA1/bidirectional {pins}", "GND": "R1.2 U2.5/GND/power_in"}))[1]
+    surge = lambda rng: run("netlist_rules.py", net("surge", {"D1": "SMAJ33CA", "C1": "1uF 50V", "J1": "x"}, {"V24": "J1.1 D1.1 C1.1", "GND": "J1.2 D1.2 C1.2"}), "--rails", str((d / "sg.json").write_text('{"V24": %s}' % rng, encoding="utf-8") and d / "sg.json"))[1]
 
     def pinout(order: str, package: str) -> tuple[int, str]:
         f = Path(net(f"pin{order}{package}", {"Q1": "X", "J1": "x"}, {f"N{k}": f"Q1.{k}/{fn} J1.{k}" for k, fn in enumerate(order, 1)}))
@@ -1278,6 +1299,13 @@ def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
         ("rules: coverage is stated without rails", chk(0, "voltage limits NOT checked", ok)),
         ("rules: reversed flyback diode", chk(1, "[flyback-reversed] D1", net("fly", *low_side("2/A", "1/K")))),
         ("rules: the reference implied by a divider uses the middle of the rail (3.3 V over 23k and 10k is 1.00 V)", "V_ref about 1.00 V" in run("netlist_rules.py", net("vref", {"U1": "REG", "R1": "23k", "R2": "10k", "J1": "x"}, {"V33": "U1.1/OUT R1.1 J1.1", "FB": "U1.2/FB/input R1.2 R2.1", "GND": "U1.3/GND/power_in R2.2 J1.2"}), "--rails", str((d / "vr.json").write_text('{"V33": [3.2, 3.4]}', encoding="utf-8") and d / "vr.json"))[1]),
+        ("rules: DE and RE joined and held by nothing but the controller float in between during reset; a resistor settles it, a lone STB is a question to the datasheet",
+         "DE and RE are joined" in held("U2.2/~{RE}/input U2.3/DE/input") and "reset-level" not in held("U2.2/~{RE}/input U2.3/DE/input R1.1") and "only U1 drives STB" in held("U2.2/STB/input") and "reset-level" not in held("U2.2/RXD/input")),
+        ("rules: the resistors of a pack count one by one: an enable pin behind R2 of RN1 is not floating, behind nothing it is",
+         "floating-control" not in run("netlist_rules.py", net("pack", {"U1": "MCU", "U2": "REG", "RN1": "4x10k"}, {"G1": "U1.1/PA0/bidirectional RN1.2/R2.1", "E1": "U2.1/EN/input RN1.7/R2.2", "N1": "RN1.1/R1.1 U1.2", "N2": "RN1.8/R1.2 U1.3"}))[1]
+         and "floating-control" in run("netlist_rules.py", net("nopack", {"U1": "MCU", "U2": "REG", "C1": "1n"}, {"E1": "U2.1/EN/input C1.1", "N1": "C1.2 U1.2"}))[1]),
+        ("rules: a third number in rails.json is the surge: the capacitor must stand it, the stand-off of the TVS looks at the working voltage",
+         (lambda o: "cap-voltage] C1: 53.0 V across a 50 V part" in o and "tvs-standoff" not in o)(surge("[0, 30, 53]")) and "tvs-standoff" in surge("[0, 53]")),
         ("rules: the tab of a SOT-223 transistor is its drain, pad 3 of a SOT-23 nearly always too", pinout("GSD", "SOT-223-3_TabPin2") == (1, "pad 2 is the tab") and pinout("GDS", "SOT-223-3_TabPin2") == (0, "") and pinout("GDS", "SOT-23") == (0, "pad 3 of a three-pin SOT-23")
          and pinout("GSD", "SOT-23") == (0, "") and pinout("BEC", "TO-252-3_TabPin2") == (1, "pad 2 is the tab") and pinout("GSD", "TO-263-7_TabPin4") == (0, "")),
         ("rules: gate divider halves the drive", chk(1, "to 50%", net("div", *low_side("1/K", "2/A", "330")))),
@@ -2841,7 +2869,7 @@ def test_graph_power_path(d: Path) -> list[tuple[str, bool]]:
             text += f'<net name="{n}">' + "".join(f'<node ref="{a.split(".")[0]}" pin="{a.split(".")[1]}" pinfunction="{fn}" pintype="{ty}"/>' for a, fn, ty in rows) + "</net>"
         x = d / f"p{abs(hash((text, str(blocks), str(volts), str(limits), str(top))))}.xml"
         x.write_text(text + "</nets></export>", encoding="utf-8")
-        return bg.BoardGraph(x, spec={"schema_version": 1, "ambient_c": [0, 45], "copper_oz": [1, 1], "supplies": {"VB": {"connector": "J1", "i_max_a": 200}},
+        return bg.BoardGraph(x, spec={"schema_version": 1, "ambient_c": [0, 45], "copper_oz": [1, 1], "supplies": {next(iter(nets)) if "VB" not in nets else "VB": {"connector": "J1", "i_max_a": 200}},
                                       "nets": {n: v if isinstance(v, dict) else {"v_range": v} for n, v in volts.items()}, "nodes": {r: {"source": "DS", "limits": v} for r, v in (limits or {}).items()}, "blocks": blocks, **top})
 
     def lines(g, *which) -> list[str]:
@@ -2910,13 +2938,23 @@ def test_graph_power_path(d: Path) -> list[tuple[str, bool]]:
         post._check_hv_clearance(g, b, lambda lv, sc, rule, text: got.append(f"{lv} {rule} {text}"))
         return got
 
-    def parity(sch: dict, pads: list[tuple]) -> list[str]:
-        g = graph({"U1": "x", "J1": "y"}, sch, [{"name": "o", "type": "other"}], {})
-        b = pa.Board(["F.Cu", "B.Cu"], {}, {r: fp(r, [(n, 3 * k, 0, net) for k, (ref, n, net) in enumerate(pads) if ref == r]) for r in ("U1", "J1")}, [], [], [], [], [])
+    def parity(sch: dict, pads: list[tuple], other: str = "J1") -> list[str]:
+        g = graph({"U1": "x", other: "y"}, sch, [{"name": "o", "type": "other"}], {})
+        b = pa.Board(["F.Cu", "B.Cu"], {}, {r: fp(r, [(n, 3 * k, 0, net) for k, (ref, n, net) in enumerate(pads) if ref == r]) for r in ("U1", other)}, [], [], [], [], [])
         got: list[str] = []
         post._check_board_matches_netlist(g, b, lambda lv, sc, rule, text: got.append(f"{lv} {rule} {text}"))
-        return [t for t in got if "mismatch" in t or "renamed" in t]
+        return [t for t in got if any(k in t for k in ("mismatch", "renamed", "missing", "extra"))]
 
+    def hss(supply: str, supply_type: str, in_type: str) -> list[str]:
+        g = graph({"J1": "x", "U7": "SWITCH", "J2": "y"}, {"VB": f"J1.1 U7.1:{supply}:{supply_type}", "CTL": f"U7.2:IN:{in_type}", "O1": "U7.3:OUT:output J2.1", "GND": "J1.2 J2.2"}, [sw("s", "U7", "VB", "O1"), load("O1", 1)], {"VB": [24, 24]}, {"U7": fet})
+        return lines(g, bg.check_c1_integrity)
+
+    pack = graph({"J1": "x", "RN1": "10k"}, {"V5": "J1.1 RN1.1:R1.1", "MID": "RN1.8:R1.2 RN1.2:R2.1", "GND": "RN1.7:R2.2"}, [{"name": "o", "type": "other"}], {"V5": [5, 5]})
+    power_in = ":power_in"
+    tree = graph({"J1": "x", "J3": "u", "F1": "2A", "F2": "1A", "U1": "BUCK", "L1": "10uH", "D1": "SS34", "D2": "SS34", "U2": "LDO", "J2": "y"},
+                 {"VIN": "J1.1 F1.1", "VF": f"F1.2 U1.1:VIN{power_in} F2.2", "AUX": "F2.1 J2.1", "SW": "U1.2:SW L1.1", "V5": "L1.2 D1.2:A U1.3:FB", "VBUS": "J3.1 D2.2:A", "VSYS": f"D1.1:K D2.1:K U2.1:VDD{power_in}", "GND": "J1.2 J2.2 J3.2"}, [{"name": "o", "type": "other"}], {})
+    run("board_graph.py", "draft", str(tree.netlist_path), "--out", str(d / "tree.json"))
+    drafted = json.loads((d / "tree.json").read_text(encoding="utf-8"))["blocks"]
     sch = {"VB": "J1.1", "unconnected-(U1-A)": "U1.1 U1.2", "N1": "U1.3 J1.2"}
     rated = lambda value, **fields: bg.ComponentNode(ref="C1", value=value, footprint="", sheet="", about="", fields=fields).rated_v()
     any_of = lambda got, *needles: any(all(n in t for n in needles) for t in got)
@@ -2953,6 +2991,12 @@ def test_graph_power_path(d: Path) -> list[tuple[str, bool]]:
          and any_of(parity(sch, [("J1", "1", "N1"), ("J1", "2", "VB"), ("U1", "1", "Net-(U1-A)"), ("U1", "2", "Net-(U1-A)"), ("U1", "3", "VB")]), "VIOLATION board-netlist-mismatch", "3 pad")),
         ("graph path: a via of 0.4 mm with 2.7 A between two pours warms by about 2 C (8 mW x 190 C/W + 0.3 C), one of 0.2 mm with 10 A by more than 40 C",
          near(post.via_rise_between_pours(2.7, 0.4), 2.1, 0.1) and post.via_rise_between_pours(10, 0.2) > 40 and near(post.via_rise_between_pours(5.4, 0.4) / post.via_rise_between_pours(2.7, 0.4), 4.0)),
+        ("graph path: on a high-side switch VCC is the supply and IN a logic pin; on a regulator IN stays the supply", not any_of(hss("VCC", "power_in", "input"), "wiring-pin-role") and any_of(hss("EN", "input", "power_in"), "wiring-pin-role")),
+        ("graph path: a resistor pack divides and pulls like single resistors (10k over 10k of 5 V is 2.5 V), and the board still knows the whole part",
+         near(checks.solve_linear_mna(pack, {"V5": 5.0})[0]["MID"], 2.5) and "RN1" in pack.arrays and "R1@RN1" in pack.nodes and parity({"V5": "U1.1 RN1.1:R1.1", "MID": "RN1.8:R1.2 RN1.2:R2.1", "GND": "RN1.7:R2.2"}, [("U1", "1", "V5"), ("RN1", "1", "V5"), ("RN1", "8", "MID"), ("RN1", "2", "MID"), ("RN1", "7", "GND")], "RN1") == []
+         and any_of(parity({"V5": "U1.1 RN1.1:R1.1", "MID": "RN1.8:R1.2 RN1.2:R2.1", "GND": "RN1.7:R2.2"}, [("U1", "1", "V5"), ("RN1", "1", "V5"), ("RN1", "8", "GND"), ("RN1", "2", "MID"), ("RN1", "7", "GND")], "RN1"), "mismatch", "RN1.8")),
+        ("graph path: a draft runs away from the input through fuse, diode, and regulator, and finds both diodes of an OR",
+         {(b.get("part"), b["in"], b.get("out")) for b in drafted if b["type"] == "series"} == {("F1", "VIN", "VF"), ("F2", "VF", "AUX"), ("D1", "V5", "VSYS"), ("D2", "VBUS", "VSYS")}),
         ("graph path: a capacitor rating is found in the value or in a symbol field, a plain number only in a field named for it",
          rated("10uF 50V") == 50 and rated("10uF", Remarks="min. 100V") == 100 and rated("10uF", Voltage="25") == 25 and rated("10uF", Height="25") is None and rated("10uF") is None),
     ]

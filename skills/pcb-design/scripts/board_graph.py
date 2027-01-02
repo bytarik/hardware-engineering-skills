@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from netlist_rules import GROUND, Uncheckable, _xml_flag, is_ground, ohms, short
+from netlist_rules import GROUND, Uncheckable, _xml_flag, array_parts, is_ground, ohms, short
 
 SCHEMA_VERSION = 1
 
@@ -280,6 +280,7 @@ class BoardGraph:
         self.root = root or netlist_path.parent
         self.nodes: dict[str, ComponentNode] = {}
         self.unfitted: dict[str, ComponentNode] = {}
+        self.arrays: dict[str, ComponentNode] = {}  # resistor packs as the board sees them; in nodes each resistor stands alone
         self.nets: dict[str, NetNode] = {}
         self.sheet_prefixes: list[str] = []
         self._short_index: dict[str, list[str]] = defaultdict(list)
@@ -363,6 +364,14 @@ class BoardGraph:
                 self.nodes[ref].pins[pin] = pd
             self.nets[name] = net_node
             self._short_index[net_node.short_name].append(name)
+        for ref, cn in list(self.nodes.items()):
+            if own := array_parts({pad: p.fn for pad, p in cn.pins.items()}):
+                self.arrays[ref] = self.nodes.pop(ref)
+                for pad, name in own.items():
+                    one = self.nodes.setdefault(f"{name}@{ref}", replace(cn, ref=f"{name}@{ref}", pins={}, limits={}))
+                    one.pins[pad] = replace(cn.pins[pad], ref=one.ref)
+                    row = self.nets[cn.pins[pad].net].terminals
+                    row[row.index(cn.pins[pad])] = one.pins[pad]
         # A net tie makes one conductor of two names (battery minus and GND): both are 0 V
         ties = [{p.net for p in c.pins.values()} for c in self.nodes.values() if c.is_a("NT") or re.search(r"net.?tie", f"{c.footprint} {c.sym}", re.I)]
         for _ in ties:
@@ -852,6 +861,8 @@ def check_c1_integrity(
                 # Named supply pin cannot be hidden by an enable pin on the same net
                 pat = r"P?V?IN\d?|PVIN" if side == "in" else r"V?OUT\d?"
                 named = {p.net for p in cn.pins.values() if re.fullmatch(pat, p.fn, re.I)}
+                if side == "in" and any(p.net == rnet and p.kicad_type.startswith("power_in") for p in cn.pins.values()):
+                    named = set()  # high-side switch: VCC carries the power, IN is its logic input
                 if named and rnet not in named and rnet in pin_nets:
                     add("VIOLATION", name, "wiring-pin-role",
                         f"{prim} {side}put pin is on {', '.join(sorted(g.sheet_short(x) for x in named))}, not {g.sheet_short(rnet)}")
@@ -1104,7 +1115,7 @@ def check_open_questions(g: BoardGraph, target_block: str | None = None) -> Chec
         text = str(given or "").strip()
         if text.startswith("NA:") and reasoned(text):
             add("INFO", scope, topic, f"not applicable: {reasoned(text)}")
-        elif text and (g.root / text).is_file() and (g.root / text).stat().st_size > 0:
+        elif text and any((d / text).is_file() and (d / text).stat().st_size > 0 for d in (g.root, g.root.parent)):  # beside the graph file, or from the project root
             add("INFO" if reader else "REVIEW", scope, topic, f"{text} read by {reader}" if reader else f"not calculated here, a person must read {text} (then: {{\"file\": ..., \"reviewed_by\": ...}})")
         elif text.startswith("NA:"):
             add("MISSING", scope, topic, f"{text!r} is too short to be a reason; say why this question does not apply")
@@ -1177,10 +1188,27 @@ def _draft_inputs(g: BoardGraph) -> dict[str, str]:
     return out
 
 
-def _draft_power_path(g: BoardGraph, draft_net: Any, taken: set[str], returns: set[str]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+def _steps_from_input(g: BoardGraph) -> dict[str, int]:
+    """How many fuses, diodes, transistors, chokes, and shunts lie between a net and the nearest input connector."""
+    steps = dict.fromkeys(_draft_inputs(g), 0)
+    todo = list(steps)
+    while todo:
+        net = todo.pop(0)
+        for t in g.nets[net].terminals:
+            cn = g.nodes[t.ref]
+            legs = {p.net for p in cn.pins.values() if not re.fullmatch(r"G\d?|GATE", p.fn, re.I)}
+            if len(legs) == 2 and (cn.is_a("(F|Q|D|L|FB)") or (cn.is_a("R") and (ohms(cn.value) or 1.0) <= 0.1)):
+                for far in legs - set(steps):
+                    if not g.is_gnd_net(far):
+                        steps[far] = steps[net] + 1
+                        todo.append(far)
+    return steps
+
+
+def _draft_power_path(g: BoardGraph, draft_net: Any, taken: set[str], returns: set[str], fed: list[str]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Blocks for the parts that carry the supply onward: (block, limits to fill). Direction is away from the input connectors."""
     found: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    todo = list(_draft_inputs(g))
+    todo = list(dict.fromkeys([*_draft_inputs(g), *fed]))
     seen = set(todo)
     power_pin = lambda net: any(t.kicad_type.startswith("power") for t in g.nets[net].terminals) or any(g.nodes[t.ref].is_a("(J|P|CN|CON|X|TB)") for t in g.nets[net].terminals)
     while todo:
@@ -1228,7 +1256,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
         cn = g.nodes[ref]
         if not cn.is_a("U"):
             continue
-        vin = cn.pin_net(r"P?V?IN\d?|PVIN|VCC") or ""
+        vin = cn.pin_net(r"P?V?IN\d?|PVIN|VCC|VI") or ""
         hit = g.coil_of({"type": "buck", "ic": ref})
         vout = cn.pin_net(r"V?OUT\d?|VO")
         if hit and vin and not g.is_gnd_net(hit[2]):
@@ -1256,11 +1284,14 @@ def cmd_draft(args: argparse.Namespace) -> int:
             nets_spec.setdefault(out_s, {"class": "power_rail", "v_range": None})
 
     # 2. Detect fuses (series)
+    steps = _steps_from_input(g)
     for ref in sorted(g.nodes):
         cn = g.nodes[ref]
         if cn.is_a("F") and cn.ends:
             a, b = (p.net for p in cn.pins.values())
-            if draft_net(a) in {blk["in"] for blk in blocks if blk.get("type") != "series"}:
+            if a in steps and b in steps and steps[a] != steps[b]:
+                a, b = sorted((a, b), key=steps.get)
+            elif draft_net(a) in {blk["in"] for blk in blocks if blk.get("type") != "series"}:
                 a, b = b, a
             in_s, out_s = draft_net(a), draft_net(b)
             blocks.append({"name": f"{ref} fuse", "type": "series", "stage": "schematic", "part": ref, "in": in_s, "out": out_s})
@@ -1273,7 +1304,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
     grounds = sorted({draft_net(far) for n, nn in g.nets.items() if nn.is_gnd for t in nn.terminals
                       if g.nodes[t.ref].is_a("R") and (rv := ohms(g.nodes[t.ref].value)) is not None and 0 < rv <= 0.02
                       for far in g.nodes[t.ref].other_nets(n) if not g.nets[far].is_gnd and any(g.nodes[q.ref].is_a("(J|P|CN|CON|X|TB)") for q in g.nets[far].terminals)})
-    for blk, limits in _draft_power_path(g, draft_net, taken, {g.resolve_net(x) for x in grounds}):
+    for blk, limits in _draft_power_path(g, draft_net, taken, {g.resolve_net(x) for x in grounds}, [g.resolve_net(x["out"]) for x in blocks if x.get("out")]):
         blocks.append(blk)
         for r in g.twins(blk) or [blk["l"]]:
             nodes_spec[r] = {"kind": {"Q": "mosfet_p" if re.search(r"P-?(MOS|CH)", g.nodes[r].about, re.I) else "mosfet_n", "D": "diode", "L": "inductor"}.get(r[0], "other"), "source": "", "limits": dict(limits), "pin_specs": {}}

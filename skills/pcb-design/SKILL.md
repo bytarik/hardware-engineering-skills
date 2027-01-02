@@ -36,7 +36,7 @@ python3 -B <S>/scripts/run_checks.py <folder>                                   
 **Then work in this loop. Do not skip a step because the board looks simple.**
 
 1. **Read everything on the reading list** in `intake.json`, tick each entry, and write one line of what it says. Several boards, missing sheets, or `rc=2`: ask or repair first. Notes on a sheet are requirements.
-2. **Freeze the start:** keep the first netlist as `design/baseline.xml`. For a new board this is the first netlist after the block plan.
+2. **Freeze the start:** keep the first netlist as `design/baseline.xml`. For a new board this is the first netlist after the block plan; how to get there without a graphical editor is in [05, section 1C](references/05-eda-pitfalls-and-tooling.md#1c-a-new-board-from-nothing-with-scripts). `run_checks.py <folder>` works from the schematic on, before there is a layout.
 3. **Fill the two files that make a review complete.** `ledger.py draft` lists every pin of every chip, transistor, diode, and connector: give each a reason and a datasheet quote. `board_graph.py draft` lists the power blocks: give each its limits, from the same quotes. An open line means nobody looked.
 4. **Plan, then change one thing.** Write each intended change with its reason into `design/change-plan.json`. Change, export, run `run_checks.py <folder>` again. It reports what changed without a plan and what was planned and forgotten, and reopens every pin whose surroundings changed.
 5. **Done means:** scan with `--require-read` returns 0, the ledger returns 0, and every remaining line of the graph and the checks is fixed or answered in writing. Then tell the user what no tool and nobody judged.

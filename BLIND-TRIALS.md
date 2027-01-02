@@ -54,6 +54,16 @@ The [LibreSolar BMS C1](https://github.com/LibreSolar/bms-c1) is a tested 16-cel
 
 The tool also reported two push-pull outputs on one CAN receive line. The schematic notes that only one of the two transceivers is fitted, but neither is marked so. Its first run on this board raised 17 violations; 7 were left after the false ones were corrected, and five of those are the spacing in the second row.
 
+## A new board designed with the skill
+
+An agent that knew nothing of this project got a one-page wish list (24 V field controller: four 1 A outputs, digital and 4-20 mA inputs, CAN, RS-485, USB-C) and a frozen copy of the skill, and was asked for a blunt log. Result after about 40 minutes: 143 parts, four layers, ERC 0, DRC 0, nothing unrouted. The board has not been built.
+
+- **Mistakes it caught:** 3.9 V fault signals on pins that stand 3.6 V, a clamp that protected nothing, too little headroom for 3.3 V on USB power, an output capacitor that was too small, surge clamps on one via or none, open vias in soldered pads, a 24 V track too close, and four wrong assumptions about parts.
+- **False alarms:** four, all one cause. The logic input of a high-side switch was taken for its supply pin.
+- **Missed, found by a second reader:** `DE` and `RE` of the RS-485 chip joined without a resistor, so the bus driver is undefined during reset. The pin ledger had a correct quote for each pin and the wrong conclusion for the pair.
+
+The false alarm and the miss are corrected and have tests. One board by one agent is an example, not a measurement.
+
 ## Limits of this test
 
 - Two boards, 96 counted faults, and pickers that are AI models rather than engineers with field returns. The same model families were used while developing the checks, so they may share blind spots.

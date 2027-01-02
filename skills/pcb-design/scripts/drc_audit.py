@@ -369,6 +369,13 @@ def _detect_pcb_layers(pcb_path: Path) -> list[str]:
     return cu_layers
 
 
+def _gerber_role(path: Path) -> str:
+    """Layer a Gerber X2 file says it is ('Copper,L1,Top'), whatever its name; '' when it does not say."""
+    with path.open("rb") as f:
+        m = re.search(rb"TF\.FileFunction,([^*]+)\*", f.read(4000))
+    return m[1].decode("ascii", "replace") if m else ""
+
+
 def _normalize_gerber(raw_bytes: bytes) -> list[str]:
     text = raw_bytes.decode("utf-8", errors="replace")
     out: list[str] = []
@@ -439,9 +446,13 @@ def cmd_gerber_match(args: argparse.Namespace) -> int:
         mismatches = 0
         matched = 0
         matched_paths: set[Path] = set()
+        by_role: dict[str, list[Path]] = {}
+        for tp in target_files:
+            if role := _gerber_role(tp):
+                by_role.setdefault(role, []).append(tp)
         for fp in fresh_files:
             ext = fp.suffix.lower()
-            candidates = by_ext.get(ext, [])
+            candidates = by_role.get(_gerber_role(fp) or "", []) or by_ext.get(ext, [])
             if not candidates:
                 print(f"  [MISSING]  {ext} (source: {fp.name})")
                 mismatches += 1

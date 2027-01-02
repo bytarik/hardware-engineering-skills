@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from drc_audit import find_kicad_cli
-from project_scan import HARD_RULES, RULE_FLOOR
+from project_scan import HARD_RULES, OLD_PATH, RULE_FLOOR
 
 HERE = Path(__file__).resolve().parent
 ALLOWED = {"pcb_audit.py", "drc_audit.py", "intent_check.py", "gerber_audit.py", "netlist_rules.py", "copper_solver.py", "assembly_prep.py", "gate_state.py", "board_graph.py", "project_scan.py", "ledger.py"}
@@ -104,22 +104,27 @@ def auto_config(folder: Path, board: str | None, work: Path) -> dict:
     found = [b["board"] for b in json.loads((work / "intake.json").read_text(encoding="utf-8"))["boards"]]
     checks = [{"name": "files", "run": scan_cmd}]
     open_points: list[str] = []
-    if len(found) != 1:
-        raise ValueError(f"{len(found)} boards could be meant ({', '.join(found) or 'none'}); name one with --board")
-    pcb = Path(board).resolve() if board and Path(board).is_file() else folder / found[0]
+    if not found:  # a new design: the schematic alone can be checked too
+        tops = [p.with_suffix(".kicad_sch") for p in sorted(folder.glob("**/*.kicad_pro")) if p.with_suffix(".kicad_sch").is_file() and not OLD_PATH.search(str(p.relative_to(folder)))]
+        if len(tops) != 1:
+            raise ValueError(f"no board, and {len(tops)} projects with a schematic; name the folder of one")
+        open_points.append("layout: there is no board yet")
+    elif len(found) != 1:
+        raise ValueError(f"{len(found)} boards could be meant ({', '.join(found)}); name one with --board")
+    pcb = tops[0].with_suffix(".kicad_pcb") if not found else Path(board).resolve() if board and Path(board).is_file() else folder / found[0]
     sch, net = pcb.with_suffix(".kicad_sch"), work / "netlist.xml"
     cli = find_kicad_cli()
     if cli is None:
         open_points.append("ERC, DRC, and the netlist: kicad-cli is not installed")
     else:
-        jobs = [[cli, "pcb", "drc", "--format", "json", "--severity-all", "--schematic-parity", "-o", str(work / "drc.json"), str(pcb)]]
+        jobs = [] if not found else [[cli, "pcb", "drc", "--format", "json", "--severity-all", "--schematic-parity", "-o", str(work / "drc.json"), str(pcb)]]
         if sch.is_file():
             jobs += [[cli, "sch", "export", "netlist", "--format", "kicadxml", "-o", str(net), str(sch)], [cli, "sch", "erc", "--format", "json", "--severity-all", "-o", str(work / "erc.json"), str(sch)]]
-        if strict := strict_copy(pcb, work / "strict"):
+        if strict := strict_copy(pcb, work / "strict") if found else None:
             jobs.append([cli, "pcb", "drc", "--format", "json", "--severity-all", "-o", str(work / "strict.json"), str(strict)])
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(lambda c: subprocess.run(c, capture_output=True, timeout=300), jobs))
-        for kind in ("drc", "erc"):
+        for kind in ("drc", "erc") if found else ("erc",):
             if (work / f"{kind}.json").is_file():
                 checks.append({"name": kind, "run": ["drc_audit.py", kind, str(work / f"{kind}.json"), *(["--project", str(pcb.with_suffix(".kicad_pro"))] if pcb.with_suffix(".kicad_pro").is_file() else [])]})
             else:
@@ -134,13 +139,13 @@ def auto_config(folder: Path, board: str | None, work: Path) -> dict:
             after["violations"] = [{**v, "severity": "error"} for v in after.get("violations") or [] if key(v) not in known and v.get("type") in HARD_RULES]
             (work / "strict.json").write_text(json.dumps(after), encoding="utf-8")
             checks.append({"name": "drc with the switched-off rules on", "run": ["drc_audit.py", "drc", str(work / "strict.json")]})
-    checks += [{"name": "outline", "run": ["pcb_audit.py", "density", str(pcb), "--max-cell-pct", "1e9"]}, {"name": "decoupling", "run": ["pcb_audit.py", "decoupling", str(pcb), *(["--netlist", str(net)] if net.is_file() else [])]}, {"name": "screws", "run": ["pcb_audit.py", "mounting-holes", str(pcb), "--allow-no-holes"]}]
+    checks += [] if not found else [{"name": "outline", "run": ["pcb_audit.py", "density", str(pcb), "--max-cell-pct", "1e9"]}, {"name": "decoupling", "run": ["pcb_audit.py", "decoupling", str(pcb), *(["--netlist", str(net)] if net.is_file() else [])]}, {"name": "screws", "run": ["pcb_audit.py", "mounting-holes", str(pcb), "--allow-no-holes"]}]
     have = {n: next((p for p in (folder / "design" / n, pcb.parent / "design" / n, pcb.parent / n) if p.is_file()), None) for n in ("board-graph.json", "ledger.json", "intent.json", "change-plan.json", "baseline.xml")}
     if net.is_file():
         checks.append({"name": "wiring", "run": ["netlist_rules.py", str(net)]})
         graph, led = have["board-graph.json"], have["ledger.json"]
         if graph:
-            checks.append({"name": "calculation", "run": ["board_graph.py", "check", str(graph), str(net), "--board", str(pcb)]})
+            checks.append({"name": "calculation", "run": ["board_graph.py", "check", str(graph), str(net), *(["--board", str(pcb)] if found else [])]})
         if led:
             checks.append({"name": "pins", "run": ["ledger.py", "check", str(led), str(net), *(["--graph", str(graph)] if graph else []), *(["--texts", str(led.parent / "datasheets")] if (led.parent / "datasheets").is_dir() else [])]})
         if have["intent.json"]:
@@ -152,6 +157,7 @@ def auto_config(folder: Path, board: str | None, work: Path) -> dict:
     open_points += [text for name, text in (("board-graph.json", "voltages, currents, heat, and ratings: no design/board-graph.json (board_graph.py draft)"),
                                             ("ledger.json", "pins against the datasheets: no design/ledger.json (ledger.py draft)")) if not have[name]]
     open_points += ["loop stability, EMC, mechanics, firmware, and the datasheets themselves: no script judges them", "fabrication files: run drc_audit.py gerber-match and bom-cpl-match on the package that is sent"]
+    checks = checks if found else checks[1:]  # the scan would only repeat that the board is missing
     return {"board": str(pcb), "checks": checks, "not_checked": open_points}
 
 

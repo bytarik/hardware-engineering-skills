@@ -7,6 +7,7 @@ Finds: reversed IC supply pins, reversed or missing flyback diodes, gate divider
 swapped or badly pulled-up I2C, USB-C CC resistors, swapped USB data, missing bootstrap capacitors, floating enable/reset,
 reversed clamps, one-of-N channel differences, and capacitor/TVS/feedback voltages (with --rails).
 rails.json: {"VBUS|VBAT": [0, 60], "\\\\+3V3": [0, 3.6]} = regex on the net name without sheet path -> [min, max] volts.
+A third number is the highest voltage during a surge, [0, 30, 53.3]: capacitors are judged with it, the stand-off of a TVS with the second.
 
 A clean run is NOT proof: rules depend on pin names and values. Coverage is printed; keep intent_check.py as the gate.
 Exit codes: 0 no violation | 1 violation | 2 uncheckable (bad input, or --min-coverage not reached).
@@ -76,6 +77,12 @@ def ohms(value: str) -> float | None:
     return None
 
 
+def array_parts(pins: dict[str, str]) -> dict[str, str]:
+    """{pad: 'R1'} when every pad of a part is one end of a resistor in a pack (pin names R1.1, R1.2, R2.1 ...), else {}."""
+    got = {pad: m[1] for pad, fn in pins.items() if (m := re.fullmatch(r"(R\d+)\.[12]", fn))}
+    return got if len(got) == len(pins) >= 4 and set(Counter(got.values()).values()) == {2} else {}
+
+
 class Netlist:
     def __init__(self, path: str) -> None:
         root = ET.parse(path).getroot()
@@ -120,6 +127,14 @@ class Netlist:
                     self.pins[ref][pin] = (name, fn, typ)
             self.raw_net[name] = raw_nodes
             self.net[name] = fitted_nodes
+        for ref in list(self.pins):  # each resistor of a pack is a resistor of its own: R2@RN1
+            if own := array_parts({pad: fn for pad, (_, fn, _) in self.pins[ref].items()}):
+                for pad, name in own.items():
+                    new = f"{name}@{ref}"
+                    self.value[new], self.footprint[new], self.about[new] = self.value[ref], self.footprint[ref], self.about[ref]
+                    self.pins[new][pad] = self.pins[ref][pad]
+                self.net = {n: [(f"{own[p]}@{ref}", p, fn, t) if r == ref else (r, p, fn, t) for r, p, fn, t in rows] for n, rows in self.net.items()}
+                del self.pins[ref], self.value[ref]
         if not self.raw_net or not self.all_value:
             raise Uncheckable(f"no components/pins in {path} (is this a KiCad XML netlist?)")
 
@@ -217,6 +232,24 @@ def check_transistor_pins(d: Netlist):
             yield "VIOLATION", "package-pinout", ref, f"pad {tab} is the tab of {fp.split(':')[-1]} and the symbol calls it {fn[tab]}; the tab of a transistor is its {'drain' if back == 'D' else 'collector'}, so the symbol has the wrong pin order"
         elif re.search(r"SOT-?23(-3)?(_|$)", fp) and fn.get("3") in kind - {back}:
             yield "REVIEW", "package-pinout", ref, f"pad 3 of a three-pin SOT-23 is nearly always the {'drain' if back == 'D' else 'collector'}, the symbol calls it {fn['3']}; compare with the datasheet"
+
+
+HOLD_PIN = re.compile(r"~?\{?(DE|RE|N?RE|OE\d?|N?OE|TXEN|EN\d?|ENABLE|STBY?|SLEEP|N?SLP|INH|SHDN|SHUTDOWN|RTS)\}?N?", re.I)
+
+
+def check_reset_levels(d: Netlist):
+    """Control pins that only a controller pin holds: while it is in reset or being programmed, nothing defines their level."""
+    for net, rows in d.net.items():
+        held = [(r, f) for r, _, f, t in rows if d.is_a(r, "U") and HOLD_PIN.fullmatch(f) and not t.startswith(("output", "power"))]
+        drive = [r for r, _, f, t in rows if d.is_a(r, "U") and t in ("bidirectional", "tri_state") and not HOLD_PIN.fullmatch(f)]
+        if not held or not drive or len(held) + len(drive) != len(rows) or d.is_gnd(net):
+            continue  # anything else on the net (resistor, connector, second chip) may hold it
+        names = {re.sub(r"[~{}]", "", f).upper() for _, f in held}
+        ref = held[0][0]
+        if "DE" in names and names & {"RE", "NRE", "REN"}:
+            yield "REVIEW", "reset-level", ref, f"{short(net)}: DE and RE are joined and only {drive[0]} drives them. Inside the chip DE is usually pulled down and RE up, so during reset the level lies in between and the driver may hold the bus: add 1k to 10k to ground"
+        else:
+            yield "REVIEW", "reset-level", ref, f"{short(net)}: only {drive[0]} drives {', '.join(sorted(names))}; during its reset the level comes from a pull inside {ref}, if the datasheet names one"
 
 
 def _i2c_role(text: str) -> str | None:
@@ -377,7 +410,9 @@ def check_voltage(d: Netlist, rails: dict, bom: dict[str, str], stat: Counter):
     def known(net: str):
         if d.is_gnd(net):
             return 0.0, 0.0
-        return next(((float(v[0]), float(v[1])) for rx, v in table if rx.match(d.sheet_short(net))), None)
+        return next(((float(v[0]), float(v[-1])) for rx, v in table if rx.match(d.sheet_short(net))), None)
+
+    working = lambda net: next((float(v[1]) for rx, v in table if rx.match(d.sheet_short(net))), 0.0)
 
     def divider(net: str):
         """Voltage of an unloaded resistor divider between known rails."""
@@ -393,9 +428,9 @@ def check_voltage(d: Netlist, rails: dict, bom: dict[str, str], stat: Counter):
     for ref in d.value:
         if m := TVS.match(d.value[ref]):
             for net in {n for n, _, _ in d.pins[ref].values()}:
-                v = known(net)
-                if v and v[1] > 0 and float(m[1]) < 0.9 * v[1]:
-                    yield "VIOLATION", "tvs-standoff", ref, f"{d.value[ref]} stands off {m[1]} V but {short(net)} reaches {v[1]:g} V"
+                v = working(net)
+                if v > 0 and float(m[1]) < 0.9 * v:
+                    yield "VIOLATION", "tvs-standoff", ref, f"{d.value[ref]} stands off {m[1]} V but {short(net)} reaches {v:g} V in normal use"
         if not d.is_a(ref, "C") or len(d.pins[ref]) != 2:
             continue
         stat["total"] += 1
@@ -456,10 +491,10 @@ def main() -> int:
                 raise Uncheckable("--mate needs: other.xml THIS_REF:OTHER_REF [...]")
             mates.append((Netlist(m[0]), dict(p.split(":", 1) for p in m[1:])))
         rails = json.loads(Path(args.rails).read_text(encoding="utf-8")) if args.rails else {}
-        if args.rails and (not isinstance(rails, dict) or not rails or any(not isinstance(v, list) or len(v) != 2 for v in rails.values())):
-            raise Uncheckable("rails.json must map a regex to [min, max]")
+        if args.rails and (not isinstance(rails, dict) or not rails or any(not isinstance(v, list) or len(v) not in (2, 3) for v in rails.values())):
+            raise Uncheckable("rails.json must map a regex to [min, max] or [min, max, surge]")
         stat: Counter = Counter()
-        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_transistor_pins(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
+        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_transistor_pins(d), *check_reset_levels(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
         if rails:
             found += check_voltage(d, rails, read_bom(args.bom) if args.bom else {}, stat)
     except (Uncheckable, OSError, ValueError, re.error, ET.ParseError) as exc:

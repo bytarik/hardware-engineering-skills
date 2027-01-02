@@ -15,6 +15,7 @@ from netlist_rules import (
     Uncheckable,
     check_channels,
     check_fets,
+    check_reset_levels,
     check_transistor_pins,
     check_i2c,
     check_power_parts,
@@ -339,6 +340,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
             *check_single_pins(nl),
             *check_fets(nl),
             *check_transistor_pins(nl),
+            *check_reset_levels(nl),
             *check_i2c(nl, []),
             *check_usb(nl),
             *check_power_parts(nl, rails_map),
@@ -424,6 +426,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
     logic_pairs_checked = 0
     lonely_receivers: list[str] = []
     backfeed_pins_checked = 0
+    trusted: set[str] = set()  # pins whose 5 V tolerance only the file claims
     seen_pin_issues: set[tuple[str, str, str]] = set()
 
     for nname, nn in sorted(g.nets.items()):
@@ -578,6 +581,8 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
             v_abs_max = ps_rx.get("v_abs_max")
             v_abs_min = ps_rx.get("v_abs_min")
             five_v_tol = bool(ps_rx.get("five_v_tolerant", False))
+            if five_v_tol:
+                trusted.add(f"{t_rx.ref}.{t_rx.pin}")
             clamp_plus = float(ps_rx.get("domain_plus_v", 0.3))
             clamp_max_ma = float(ps_rx.get("clamp_max_ma", 2.0))
             if dom_name is None and v_abs_max is None and v_abs_min is None:
@@ -735,6 +740,8 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
         add("REVIEW", scope, "clamped-current-limited", f"{pins_s} on {net_s} [{scen}]: {v_hi:g} V > {clamp:g} V limited by {r_tot:g} ohm to {i_ma:.2f} mA (<= {allow:g} mA); verify ESD clamp rating & back-powering")
     _check_set_points(g, allowed_refs, scope, add)
     _check_part_wiring(g, allowed_refs, scope, add)
+    if trusted:
+        g.assume("five-v-tolerant", f"{', '.join(sorted(trusted)[:12])} take more than their supply because 'five_v_tolerant' says so; quote the pin table for each in the ledger (STM32: FT, not TT)")
     if lonely_receivers:
         add("REVIEW", scope, "logic-no-driver", f"{len(lonely_receivers)} logic input(s) have a family but no driver with one, so no margin was calculated: {', '.join(lonely_receivers[:6])}")
     if checked_pins == 0 and port_links_checked == 0:

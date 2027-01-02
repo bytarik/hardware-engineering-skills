@@ -6,7 +6,7 @@ Usage: project_scan.py <folder> [--board PATH ... | --all-boards] [--netlist XML
 Scattered projects fail quietly: a second board in the folder, a sheet nobody opens, a rule that was switched off to get a clean
 DRC, a parts list from last month. This lists every file, board, sheet, rule, and note, and says what does not fit together.
 The reading list in --out is a work list: set "read": true and write "notes" for each entry. A later scan keeps the marks of files
-that did not change and clears the others. --require-read turns unread entries into exit code 2.
+that did not change and clears the others. A long document may say "read": "pages 3-17 of 37"; it is then listed as partly read. --require-read turns unread entries into exit code 2.
 Exit codes: 0 the folder is consistent (this says nothing about the circuit) | 1 the files contradict each other | 2 something is
 missing or must be decided first (several boards, unreadable file, unread entries). Written and tested with KiCad 9.0 files.
 """
@@ -365,8 +365,11 @@ def reading_list(pj: Project, files: list[Path], boards: list[dict[str, Any]], o
     used = Counter(i["file"] for b in boards for i in b.get("sheets") or [])
     marks = {e.get("path"): e for e in old.get("reading_list") or [] if isinstance(e, dict)}
     out = []
+    pdfs = {f.with_suffix("") for f in files if f.suffix.lower() == ".pdf"}
     for f in files:
         rel, kind = pj.rel(f), kind_of(f)
+        if f.suffix.lower() == ".txt" and f.with_suffix("") in pdfs:  # the text of a datasheet that is listed already
+            continue
         if OLD_PATH.search(rel) or kind not in ("schematic", "board", "design rules", "text", "document") or re.search(r"(^|/)(licen[cs]e|copying)", rel, re.I):
             continue
         if kind == "schematic":
@@ -377,7 +380,7 @@ def reading_list(pj: Project, files: list[Path], boards: list[dict[str, Any]], o
         digest = sha(f)
         before = marks.get(rel) or {}
         same = before.get("sha256") == digest
-        out.append({"path": rel, "what": what, "sha256": digest, "read": bool(before.get("read")) and same, "notes": before.get("notes", "")} | ({"changed_since_read": True} if before.get("read") and not same else {}))
+        out.append({"path": rel, "what": what, "sha256": digest, "read": (before.get("read") or False) if same else False, "notes": before.get("notes", "")} | ({"changed_since_read": True} if before.get("read") and not same else {}))
     return out
 
 
@@ -445,7 +448,7 @@ def main() -> int:
             pj.add("MISSING", "which-board", ".", f"{len(wanted)} boards could be meant: {', '.join(pj.rel(p) for p in wanted)}; ask, then pass --board or --all-boards")
     if not wanted:
         pj.add("MISSING", "no-board", ".", "no .kicad_pcb that could be reviewed" + ("" if not pcbs else " (only archived or derived ones)"))
-    netlists = [f for f in files if f.suffix == ".xml" and "<export" in f.read_text(encoding="utf-8", errors="replace")[:400]] + [Path(x).resolve() for x in args.netlist]
+    netlists = [f for f in files if f.suffix == ".xml" and not f.stem.startswith("baseline") and not OLD_PATH.search(pj.rel(f)) and "<export" in f.read_text(encoding="utf-8", errors="replace")[:400]] + [Path(x).resolve() for x in args.netlist]
     boards = [scan_board(pj, p, files, netlists) for p in wanted]
     reached = {i["file"] for b in boards for i in b.get("sheets") or []}
     if boards:
@@ -465,7 +468,8 @@ def main() -> int:
             equal = len({sha(f) for f in same}) == 1
             pj.add("INFO" if equal else "REVIEW", "same-name", name, f"{len(same)} files of this name, {'identical' if equal else 'with different content'}: {', '.join(pj.rel(f) for f in same[:5])}")
     todo = reading_list(pj, files, boards, old)
-    unread = [e for e in todo if not e["read"]]
+    partly = [e for e in todo if isinstance(e["read"], str) and e["what"].startswith("document") and re.search(r"\d", e["read"])]  # "pages 3-17 of 37"
+    unread = [e for e in todo if e["read"] is not True and e not in partly]
     hints = mates(boards)
     order = {"VIOLATION": 0, "UNCHECKABLE": 1, "MISSING": 2, "REVIEW": 3, "INFO": 4}
     pj.findings.sort(key=lambda f: order[f["level"]])
@@ -488,6 +492,8 @@ def main() -> int:
     if skipped:
         print(f"SKIPPED {len(skipped)}: {', '.join(skipped[:10])}")
     print(f"TO READ {len(unread)} of {len(todo)}: {', '.join(e['path'] + (' (changed since it was read)' if e.get('changed_since_read') else '') for e in unread[:15])}" + (f" and {len(unread) - 15} more" if len(unread) > 15 else ""))
+    if partly:
+        print(f"PARTLY READ {len(partly)}: {', '.join(e['path'] + ' (' + e['read'] + ')' for e in partly[:10])}")
     count = Counter(f["level"] for f in pj.findings)
     print(f"SCAN VERDICT (rc={rc}): {count['VIOLATION']} contradiction(s), {count['UNCHECKABLE'] + count['MISSING']} gap(s), {count['REVIEW']} to review. This is about the files, not about the circuit.")
 
@@ -501,7 +507,7 @@ def main() -> int:
         for b in boards:
             lines += ["", f"### {b['board']}", "", "| Sheet | File | Parts | Notes |", "|---|---|---|---|"] + [f"| {i['name']} | {i['file']} | {i['parts']} | {i['notes']} |" for i in b.get("sheets") or []]
         lines += ["", "## Findings", ""] + [f"- **{f['level']}** {f['rule']} `{f['where']}`: {f['text']}" for f in pj.findings]
-        lines += ["", "## To read", ""] + [f"- [{'x' if e['read'] else ' '}] `{e['path']}` {e['what']}" + (f": {e['notes']}" if e["notes"] else "") for e in todo]
+        lines += ["", "## To read", ""] + [f"- [{'x' if e['read'] is True else '~' if e in partly else ' '}] `{e['path']}` {e['what']}" + (f": {e['notes']}" if e["notes"] else "") for e in todo]
         Path(args.md).parent.mkdir(parents=True, exist_ok=True)
         Path(args.md).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return rc

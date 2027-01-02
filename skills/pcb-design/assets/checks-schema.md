@@ -27,7 +27,7 @@ Start without this file: `run_checks.py <project folder>` runs everything that n
 
 ## `rails.json` (used by `netlist_rules.py`)
 
-Regex on the net name without its sheet path, mapped to `[min, max]` volts including clamp and transient limits:
+Regex on the net name without its sheet path, mapped to `[min, max]` volts in normal use, or `[min, max, surge]` where a clamp lets more through for a moment. Capacitors are judged with the highest number, the stand-off of a TVS with `max`:
 
 ```json
 { "VBAT|VBUS": [0, 60], "\\+3V3A?": [0, 3.6], "\\+5V": [0, 5.5] }

@@ -3,13 +3,14 @@
 
   ledger.py draft netlist.xml --out design/ledger.json                       one entry per pin of every chip, transistor, diode, and connector
   ledger.py check design/ledger.json netlist.xml [--texts design/datasheets] [--graph design/board-graph.json]
+  ledger.py text datasheet.pdf [--out design/datasheets/PART.txt]            the text of a PDF, to search and to quote from
   ledger.py diff old.xml new.xml [--plan design/change-plan.json]            what a revision really changed, pin by pin
 
 Ledger entry of a pin: "status" ok, wrong, na, or open; "rule" says what the datasheet asks; "quote" and "page" prove it. When the
 net of a pin or a part beside it changes, the entry is open again by itself. A part wired like another one may say "same_as": "Q2";
 that claim is checked. "facts" of a part hold datasheet numbers: {"name": "vin_max", "value": 80, "page": 5, "quote": "VIN ... 80 V"}.
-Quotes are looked up in <texts>/<datasheet or value>.txt (a PDF beside it is read with pdftotext when that is installed), and a fact
-must contain its number. With --graph every limit of the board graph is compared with its fact.
+Quotes are looked up in <texts>/<datasheet or value>.txt, or in the .pdf of that name (pdftotext, or PDFKit on a Mac), and a fact
+must contain its number. In a table quote the whole row with its label: a number from the row below is in the text too. With --graph every limit of the board graph is compared with its fact.
 Plan: {"changes": [{"id": "1", "why": "...", "pins": ["U4.12"], "parts": ["R7"], "nets": ["VBAT"]}]}; * is allowed.
 Exit codes: 0 complete and consistent | 1 a wrong pin, a false quote, or an unplanned or forgotten change | 2 entries are open or missing.
 """
@@ -90,6 +91,23 @@ def plain(text: str) -> str:
     return QUIET.sub("", text).lower()
 
 
+MAC_PDF = 'ObjC.import("PDFKit"); function run(a) { const d = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(a[0])); return d.isNil() ? "" : ObjC.unwrap(d.string) }'
+
+
+def pdf_text(pdf: Path) -> str:
+    """Text of a PDF through pdftotext, or through PDFKit on a Mac; '' when neither is there."""
+    if tool := shutil.which("pdftotext"):
+        cmd = [tool, "-layout", str(pdf), "-"]
+    elif tool := shutil.which("osascript"):
+        cmd = [tool, "-l", "JavaScript", "-e", MAC_PDF, str(pdf.resolve())]
+    else:
+        return ""
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=60).stdout.decode("utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
 class Texts:
     def __init__(self, folder: str | None) -> None:
         self.folder = Path(folder) if folder else None
@@ -112,10 +130,7 @@ class Texts:
         txt, pdf = self.folder / f"{safe}.txt", self.folder / f"{safe}.pdf"
         if txt.is_file():
             return plain(txt.read_text(encoding="utf-8", errors="replace"))
-        if pdf.is_file() and (tool := shutil.which("pdftotext")):
-            got = subprocess.run([tool, "-layout", str(pdf), "-"], capture_output=True, timeout=60)
-            return plain(got.stdout.decode("utf-8", errors="replace")) or None
-        return None
+        return plain(pdf_text(pdf)) or None if pdf.is_file() else None
 
 
 def has_quote(quote: str, text: str) -> bool:
@@ -235,6 +250,17 @@ def compare_graph(entries: dict[str, Any], graph: dict[str, Any]) -> list[tuple[
                 out.append(("VIOLATION", "limit-differs", f"{ref}.{name}: the board graph calculates with {val}, the quoted fact is {facts[name]}"))
             else:
                 seen += 1
+    loose = []
+    for ref, node in (graph.get("nodes") or {}).items():
+        for key, spec in ((node.get("pin_specs") or {}) if isinstance(node, dict) else {}).items():
+            if isinstance(spec, dict) and spec.get("five_v_tolerant"):
+                row = next((p for pad, p in ((entries.get(ref) or {}).get("pins") or {}).items() if key in (pad, p.get("name"))), {})
+                if re.search(r"(?<![A-Z])TT_?[a-z]*\b", str(row.get("quote") or "")):
+                    out.append(("VIOLATION", "not-tolerant", f"{ref}.{key}: the graph calls it 5 V tolerant, its quote says TT ('{str(row['quote'])[:60]}')"))
+                elif not row.get("quote"):
+                    loose.append(f"{ref}.{key}")
+    if loose:
+        out.append(("REVIEW", "tolerance-without-quote", f"{len(loose)} pin(s) count as 5 V tolerant without a datasheet quote: {', '.join(loose[:10])}"))
     if blank:
         out.append(("REVIEW", "limits-without-quote", f"{len(blank)} of {len(blank) + seen} limits in the board graph have no quoted fact: {', '.join(blank[:10])}"))
     return out
@@ -314,6 +340,9 @@ def main() -> int:
     p.add_argument("netlist")
     p.add_argument("--texts", help="Folder with datasheets as .txt or .pdf")
     p.add_argument("--graph", help="board-graph.json whose limits must match the facts")
+    p = sub.add_parser("text", help="Text of a PDF")
+    p.add_argument("pdf")
+    p.add_argument("--out")
     p = sub.add_parser("diff", help="Changes between two netlists")
     p.add_argument("old")
     p.add_argument("new")
@@ -328,6 +357,12 @@ def main() -> int:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
             print(f"LEDGER {args.out}: {len(data['parts'])} part(s), {sum(len(p['pins']) for p in data['parts'].values())} pin(s) to read")
+            return 0
+        if args.cmd == "text":
+            text = pdf_text(Path(args.pdf)) if Path(args.pdf).is_file() else ""
+            if len(re.findall(r"[A-Za-z]{3,}", text)) < 20:
+                raise Uncheckable(f"no readable text in {args.pdf}: a scan, a wrong path, or no pdftotext (on a Mac PDFKit is used)")
+            Path(args.out).write_text(text, encoding="utf-8") if args.out else print(text)
             return 0
         if args.cmd == "check":
             if args.texts and not Path(args.texts).is_dir():

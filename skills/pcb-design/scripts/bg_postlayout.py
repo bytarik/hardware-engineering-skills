@@ -387,7 +387,7 @@ def _copper_jobs(g: BoardGraph, selected: list[dict[str, Any]], add) -> list[tup
 def _check_board_matches_netlist(g: BoardGraph, board: Any, add) -> None:
     """All copper results are about the wrong circuit when the board was not updated from this netlist."""
     from pcb_audit import SKIP_BBOX_RE
-    all_parts = {**g.nodes, **getattr(g, "unfitted", {})}
+    all_parts = {**{r: c for r, c in g.nodes.items() if "@" not in r}, **getattr(g, "arrays", {}), **getattr(g, "unfitted", {})}
     wrong = []
     missing_pads = []
     wrong_on: list[tuple[str, str]] = []
@@ -423,7 +423,7 @@ def _check_board_matches_netlist(g: BoardGraph, board: Any, add) -> None:
             wrong.append(text)
     if renamed:  # the same pins are joined, only the name differs
         add("REVIEW", "board", "net-renamed", f"{len(renamed)} net(s) join the same pins under another name than in the schematic (run Update PCB from Schematic): {', '.join(sorted(g.sheet_short(n) for n in renamed)[:5])}")
-    absent = sorted(r for r, cn in g.nodes.items() if cn.pins and cn.footprint and not getattr(cn, "exclude_from_board", False) and r not in board.footprints)
+    absent = sorted(r for r, cn in {**g.nodes, **getattr(g, "arrays", {})}.items() if "@" not in r and cn.pins and cn.footprint and not getattr(cn, "exclude_from_board", False) and r not in board.footprints)
     extras = []
     for ref, fp in sorted(board.footprints.items()):
         if ref in all_parts or not fp.pads:

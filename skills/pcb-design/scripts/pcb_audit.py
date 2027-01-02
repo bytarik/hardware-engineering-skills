@@ -1488,6 +1488,10 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
                 print(f"VIOLATION {fp.ref} {_short(net, board)}: no capacitor to ground on this net")
                 continue
             far = []
+            by_pin = defaultdict(list)
+            for p in pads:
+                by_pin[p.num].append(p)
+            pads = [max(same, key=lambda p: p.sx * p.sy) for same in by_pin.values()]  # thermal vias in a pad are one pin
             for p in pads:  # judge every supply pin: one served pin must not hide the others
                 gap, ref = min((max(0.0, min(_pt_rot_rect_dist(c.wx, c.wy, p) - min(c.sx, c.sy) / 2, _pt_rot_rect_dist(p.wx, p.wy, c) - min(p.sx, p.sy) / 2)), c.ref) for c in mine)
                 if gap > args.max_mm:
