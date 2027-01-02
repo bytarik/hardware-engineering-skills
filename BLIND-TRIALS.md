@@ -4,7 +4,7 @@ How well does `board_graph.py` find design faults that its author did not choose
 
 ## Method
 
-- **Boards:** two real designs. *Vehicle*: 18-56 V battery, two 25 A motor bridges, three regulators, CAN, brake chopper, several hundred parts. *Sensor*: USB 5 V, one buck regulator, radio module, radar, infrared transmitter. They are private, so parts are described here instead of named.
+- **Boards:** two real designs in rounds 1 to 3, two more [later](#results). *Vehicle*: 18-56 V battery, two 25 A motor bridges, three regulators, CAN, brake chopper, several hundred parts. *Sensor*: USB 5 V, one buck regulator, radio module, radar, infrared transmitter. They are private, so parts are described here instead of named.
 - **Pickers:** two different AI models (A and B, see the table), each in a fresh session. They got a parts, net, and track list and the request to pick ten realistic design faults per board. They were not told that a tool exists or what it looks at.
 - **Order:** the code was frozen (SHA-256) and the scoring rule written before any fault was seen. Each fault was applied alone and the run compared with the untouched board.
 - **Found** means a new `VIOLATION` on the right part for the right physical reason. A `REVIEW` line or a `MISSING` does not count.
@@ -20,10 +20,13 @@ How well does `board_graph.py` find design faults that its author did not choose
 | 3 | B | 14 (74 %) | 0 | 1 | 4 | 19 |
 | 4, **another board** | B | 8 (40 %) | 1 | 0 | 11 | 20 |
 | 5, same board as 4 | B | 17 (85 %) | 1 | 0 | 2 | 20 |
+| 6, **another new board, public** | B | 15 (75 %) | 1 | 0 | 4 | 20 |
 
 **Rounds 4 and 5** use the 24 V field controller described [below](#a-new-board-designed-with-the-skill) (144 parts, four layers). Its description was written by the agent that designed it, not by the authors of the tool. Round 4 is the most honest number on this page: on a new board with somebody else's description, fewer than half of the faults were found. Most misses had one cause. What the designer had calculated by hand (input thresholds, measuring ranges, a current limit set by a resistor, ripple injection) was in a text file, so no check repeated it when a part changed. Since then such calculations are stored as [`formulas`](skills/pcb-design/assets/board-graph-schema.md#the-designers-own-numbers-formulas), next to supply ranges, bus addresses, and reset levels.
 
 For round 5 the description was completed from the datasheets (24 formulas, 10 supply ranges) by someone who had seen the faults of round 4, and the picker, a fresh session, chose mostly the same kinds again: 14 of its 20 were of kinds round 4 had contained, and one more had come up in a review. Of the 5 kinds that round 4 had not contained, it found **3**; with five faults, one more or less is 20 %. So the step from 40 % to 85 % has three causes that cannot be told apart: new rules, a more complete description, and a picker who likes the same faults. In round 5 the placement check of capacitors ran too, in round 4 it did not; no fault of round 5 depended on it.
+
+**Round 6** uses a public motor driver for field-oriented control: 90 fitted parts, four layers, KiCad 10, never used before. Its description (limits, 20 formulas, 7 reset levels) was written from the datasheets **by the developer of the tool**, before any fault was picked; then description and code were frozen and the one run was scored. So 75 % is what the tool finds when somebody who knows it well describes the board with care. In round 4 somebody else did that, and it was 40 %. Two of the 15 (a missing gain resistor, a wrong current-sense filter) were found only because the description had a formula for them. Seven faults were of kinds that no earlier round on any board had contained, and **3 of the 7** were found, fewer than the half that had been set as the goal. One catch is thinner than it looks: gate resistors that were far too large were found by the heat of the slow edges, not by the dead time they also exceed.
 
 The untouched boards produced no false violation in any round. One violation on the vehicle board is real: the current-limit resistor of a power switch was chosen from the typical curve (1.16 A planned, 1.09 A guaranteed).
 
@@ -33,8 +36,12 @@ Between the rounds the gaps were closed and limits from the datasheets were adde
 
 | Fault | Round | Why |
 |---|---|---|
+| Electrolytic input capacitor the wrong way round | 6 | No rule looked at the poles of a capacitor. `cap-reversed` added after the round |
+| Current shunts of 0.125 W that turn 0.26 W into heat | 6 | The current and the rating had been entered, and the tool skipped resistors with four connections without saying so. An error of the tool, corrected after the round |
+| MISO and MOSI of the position sensor crossed | 6 | USB and I2C had such a rule, SPI did not. `spi-crossed` added after the round |
+| Crystal moved 25 mm away from the controller | 6 | The run reported only spacing errors that the move had caused, not the reason, so it counts as missed. `decoupling` measures the distance now |
 | Freewheel diode of an output the wrong way round; 5 V protection diode on an RS-485 line that goes to 12 V | 5 | Both parts stood in a block "not calculated, because ...". Rules added after the round |
-| One via left for a 4.5 A rail | 4, 5 | `MISSING`: the copper solver finds no connection and says so; DRC reports the open net |
+| One via left for a rail of several amperes | 4, 5, 6 | `MISSING`: the copper solver finds no connection and says so; DRC reports the open net |
 | Gate Zener diode removed; input FET with 315 mOhm in a `series` block; typed current limit beside its resistor; ADC input above its supply; 5 V chip on 3.3 V; address clash on I2C; digital-input threshold; measuring shunt; ripple capacitor; pull-up instead of pull-down on a driver enable | 4 | Silent in round 4. Each has a rule or a formula now |
 | Input capacitor of the regulator moved 25 mm away | 4 | Silent in the board graph. A loop of more than 30 mm is a `REVIEW` now, and `pcb_audit.py decoupling` measures the distance |
 | Comparator inputs swapped; brake threshold moved below the battery voltage | 2; 3 | No rule knows the intended polarity. A threshold is checked only when `trip_v` and `trips` are given for the pin, and they were not |
@@ -78,10 +85,37 @@ The false alarm and the miss are corrected and have tests. The same agent then r
 
 One board by one agent is an example, not a measurement.
 
+## Public boards: false alarms and planted faults
+
+Blind rounds need a described board, so there are few of them. The rules that need nothing but the wiring can be tried on many boards. The boards of 26 public repositories, chosen for variety (an 800 V inverter, battery packs, chargers, isolated links, audio, radio, motor drivers, laboratory supplies; most of them drawn in KiCad 10), were run for the first time and every violation was traced to its cause. This is development, not a blind test: the rules were corrected on these boards, so the numbers below are the best case.
+
+- **Silence that looked like a pass.** The command-line tool of KiCad 9 cannot open a KiCad 10 schematic, and many board files do not carry pin names. On such boards the wiring rules had nothing to compare and reported 0 violations. The names are now taken from the symbols in the schematic file.
+- **False alarms.** The wiring rules of version 1.3.0 print 125 violation lines on 84 netlists of public boards (these and the ones used before), the rules of 1.3.1 print 24. In the 27 netlists of the new boards 56 lines became 10, and those 10 come from six places: a USB pair that arrives crossed (four lines), two I2C buses joined (two lines), a transistor symbol whose pin order does not exist in that package, a ground pad left open, and two pins that are alone on a named net. The first four look like real faults of the boards; the last two may be intended, and only the designer can say. The other 14 are in the 57 older netlists: another crossed USB pair (four lines), a battery that is charged through the body diode of a transistor, a CC pin without a resistor, three enable or reset pins that nothing holds (right only if the datasheet names a pull inside the chip), and five pins that are alone on a named net. Nothing was reported to the designers, and nobody has confirmed any of it.
+- **Planted faults.** One fault at a time, by a script, in these and the older public boards, 84 netlists, each board counted once. The author of the rules chose the kinds, so this says how often a rule fails on foreign names and symbols, not how many faults are found in general:
+
+| Planted | Violation | Question | Silent |
+|---|---|---|---|
+| A wire cut off one pin | 201 of 201 | 0 | 0 |
+| Supply and ground exchanged | 122 of 124 | 0 | 2 |
+| Bootstrap capacitor removed, or tied to ground | 52 of 52 | 0 | 0 |
+| CC resistor removed, or 51 kOhm | 74 of 74 | 0 | 0 |
+| SDA and SCL exchanged | 38 of 40 | 0 | 2 |
+| Enable or reset left open | 77 of 83 | 3 | 3 |
+| USB D+ and D- exchanged | 44 of 50 | 0 | 6 |
+| I2C pull-ups removed | 28 of 62 | 32 | 2 |
+| Source and drain exchanged | 53 of 80 | 14 | 13 |
+| Electrolytic capacitor reversed (new rule) | 38 of 109 | 57 | 14 |
+| SPI data lines exchanged (new rule) | 19 of 24 | 0 | 5 |
+| Gate resistor to ground or supply removed | 18 of 39 | 10 | 11 |
+
+Silent cases are mostly nets without a telling name, and gates that something else may hold. A reversed capacitor is often only a question, because a rail called `VOUT` may be negative and footprints outside the KiCad library may count their pins the other way; with the rail in `--rails` or in the board graph, and a `CP_` footprint of the KiCad library or poles named in the symbol, it is a violation.
+
+- **Broken projects.** Twelve ways to hand over a wrong project (an old netlist, a parts list of another revision, a deleted sheet, switched-off design rules, and so on) were tried on KiCad 10 projects with KiCad 9 installed. Eleven were named, and none returned exit code 0. The twelfth, Gerber files of another board, could not be checked with this KiCad version, and the output says so.
+
 ## Limits of this test
 
-- Three boards, 136 counted faults, and pickers that are AI models rather than engineers with field returns. The same model families were used while developing the checks, so they may share blind spots.
-- The board descriptions were filled in carefully. With empty limits the tool answers `MISSING`, not a verdict.
+- Four boards, 156 counted faults, and pickers that are AI models rather than engineers with field returns. The same model families were used while developing the checks, so they may share blind spots.
+- The board descriptions were filled in carefully, three of the four by the developer of the tool. The fourth came from the agent that designed the board and was completed for round 5 by someone who had seen the faults of round 4. With empty limits the tool answers `MISSING`, not a verdict.
 - A later version is not automatically better: repeat the test after changing rules, with new faults.
 
 ## Run it on your own board

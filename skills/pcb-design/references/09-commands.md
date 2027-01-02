@@ -98,7 +98,7 @@ python3 -B <S>/scripts/pcb_audit.py mounting-holes board.kicad_pcb  # washer fro
 python3 -B <S>/scripts/pcb_audit.py density board.kicad_pcb --grid-mm 10
 python3 -B <S>/scripts/pcb_audit.py trace-drop board.kicad_pcb design/trace-drop.json --oz 1.0 --temp-c 60
 python3 -B <S>/scripts/pcb_audit.py board-mate main.kicad_pcb daughter.kicad_pcb --dx 112 --dy 90 --pairs J1:J2,J3:J4
-python3 -B <S>/scripts/pcb_audit.py decoupling board.kicad_pcb --netlist netlist.xml --max-mm 5
+python3 -B <S>/scripts/pcb_audit.py decoupling board.kicad_pcb --netlist netlist.xml --max-mm 5  # also each crystal: a question above 10 mm, a violation above 20 (--crystal-mm)
 python3 -B <S>/scripts/pcb_audit.py progress board.kicad_pcb --netlist netlist.xml     # placed, partly routed, or routed, and what comes next
 python3 -B <S>/scripts/pcb_audit.py parity board.kicad_pcb netlist.xml                 # the same pads joined as in the schematic, whatever the nets are called
 python3 -B <S>/scripts/pcb_audit.py netlist board.kicad_pcb --out from-board.xml       # netlist without kicad-cli

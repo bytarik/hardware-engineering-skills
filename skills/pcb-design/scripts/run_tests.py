@@ -1321,6 +1321,14 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
     def decoupled(name: str, *pins: tuple) -> str:
         return go("pcb_audit.py", "decoupling", board(name, fp("U1", "X", 10, 10, *(pad(str(i), n, i, f, t) for i, (n, f, t) in enumerate(pins, 1))), cap, version=20260206 if name == "ten" else 20241229))[1]
 
+    def crystal(mm: float, value: str = "12MHz", through: bool = False, ref: str = "Y1", far: str = "", bias: bool = False) -> str:
+        pins = [pad("1", "+3V3", 0, "VDD", "power_in"), pad("2", "GND", 1, "VSS", "power_in"), pad("3", "XI", 2, "OSC_IN"), pad("4", "XO", 3, "OSC_OUT")]
+        far = far or ("XOR" if through else "XO")
+        items = [fp("U1", "MCU", 10, 10, *pins), cap, fp(ref, value, 13 + mm, 10, pad("1", "XI"), pad("2", far, 1))] + ([fp("R9", "330", 13, 12, pad("1", "XO"), pad("2", "XOR", 1))] if through else [])
+        items += [fp("R8", "1M", 15 + mm, 14, pad("1", "XI"), pad("2", "+3V3", 1)), fp("U2", "LDO", 16 + mm, 12, pad("1", "+3V3", 0, "VIN", "power_in"), pad("2", "GND", 1, "GND", "power_in"))] if bias else []
+        said = go("pcb_audit.py", "decoupling", board(f"xt{mm}{through}{value}{ref}{far}{bias}", *items))[1]
+        return next((ln.split()[0] for ln in said.splitlines() if "the crystal is" in ln), "")
+
     def drc(name: str, *items: str) -> str:
         rows = [{"type": "clearance", "severity": "error", "description": "Clearance violation", "items": [{"description": a}, {"description": b}]} for a, b in (x.split(" ~ ") for x in items)]
         (d / f"{name}.json").write_text(json.dumps({"violations": rows, "unconnected_items": [], "schematic_parity": []}), encoding="utf-8")
@@ -1333,6 +1341,28 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         return str(d / f"{name}.xml")
 
     rules = lambda *a: go("netlist_rules.py", *a)[1]
+    count = iter(range(999))
+
+    def polar(high: str, low: str, body: str = "CP_Elec", value: str = "100u", pins: tuple[str, str] = ("", "")) -> str:
+        f = xml(f"pol{next(count)}", {"U1": "X", "C1": value}, {high: f"C1.1/{pins[0]}/passive", low: f"C1.2/{pins[1]}/passive"})
+        text = Path(f).read_text(encoding="utf-8").replace(f"<value>{value}</value>", f"<value>{value}</value><footprint>Capacitor_SMD:{body}</footprint>" if ":" not in body else f"<value>{value}</value><footprint>{body}</footprint>")
+        Path(f).write_text(text, encoding="utf-8")
+        return next((ln.split()[0] for ln in rules(f).splitlines() if "cap-reversed" in ln), "")
+
+    def spi(on_miso: str, on_mosi: str, a: str = "SPI_MISO", b: str = "SPI_MOSI", more: str = "") -> str:
+        other = "" if a.startswith("SPI") else "MISO", "" if a.startswith("SPI") else "MOSI"
+        said = rules(xml(f"spi{next(count)}", {"U1": "RADIO", "U2": "ADC"}, {a: f"U1.1/{other[0]} U2.1/{on_miso}", b: f"U1.2/{other[1]} U2.2/{on_mosi}", "CS": "U1.3/X U2.3/CS", "CK": "U1.9/Z U2.9/SCLK", "M": f"U1.4/Y {more}"}))
+        return next((ln.split()[0] for ln in said.splitlines() if "spi-crossed" in ln), "")
+
+    def polar_rails(high: str, low: str) -> bool:
+        (d / "pr.json").write_text(json.dumps({"[+]5V": [4.9, 5.1], "[+]12V": [11, 13], "ZERO": [0, 0], "-5V": [-5.2, -4.8], "VDD_CORE": [0.75, 0.85], "[+]3V3": [0, 3.6]}), encoding="utf-8")
+        f = xml(f"pol{next(count)}", {"U1": "X", "C1": "100u electrolytic"}, {high: "C1.1/+/passive", low: "C1.2/-/passive"})
+        return "VIOLATION [cap-reversed]" in rules(f, "--rails", str(d / "pr.json"))
+
+    clocked = lambda nets: {**nets, "CK": " ".join(f"{r}.99/SCK" for r in sorted({t.split(".")[0] for row in nets.values() for t in row.split() if re.search(r"/(nS)?CS", t)})) + " U1.98/X"}
+    spi_of = lambda parts, nets: rules(xml(f"spo{next(count)}", parts, clocked(nets)))
+    spi_ports = lambda chip, miso, mosi: rules(xml(f"spp{next(count)}", {"U1": chip, "J1": "H"}, {"SPI_MISO": f"U1.1/{miso} J1.1", "SPI_MOSI": f"U1.2/{mosi} J1.2"}))
+    flash = lambda p0, p1: rules(xml(f"fl{next(count)}", {"U1": "MCU", "U2": "W25Q"}, {**{f"QSPI_IO{p}": f"U1.{k}/Q{k} U2.{k}/{fn}" for k, (p, fn) in enumerate(((p0, "DI(IO0)"), (p1, "DO(IO1)"), ("2", "IO2"), ("3", "IO3")), 1)}, "CS": "U1.9/X U2.9/CS", "CK": "U1.8/Y U2.8/CLK"}))
     boot = lambda name, other: rules(xml(name, {"U1": "DRV", "C1": "1u"}, {"B": "U1.1/BOOT0/passive C1.1", "G": "C1.2 U1.3/GND/power_in", "W": f"U1.2/SW/output U1.4/{other}/passive"}))
     passive = {f"N{k}": f"U1.{k}/P{k}/passive U2.{k}/Q{k}/{'passive' if k > 1 else 'power_in'}" for k in range(1, 9)}
     strap = rules(xml("strap", {"U1": "SENSOR", "U2": "REG"}, {"GND": "U1.1/SDA/bidirectional U1.2/GND/power_in U2.1/GND/power_in", "+3V3": "U1.3/SCL/input U1.4/VDD/power_in U2.2/OUT/power_out"}))
@@ -1726,6 +1756,37 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         ("outline: the radius of an arc does not depend on where its middle point lies", all(abs(__import__("pcb_audit")._arc_radius((10 * math.cos(a), 10 * math.sin(a)), (10 * math.cos(b), 10 * math.sin(b)), (10 * math.cos(c), 10 * math.sin(c))) - 10) < 1e-9 for a, b, c in ((0, 0.3, 3), (0, 1.5, 3), (0, 4, 5)))),
         ("rules: crossed USB is found behind an ESD array and at a controller pin that is named after its port", "usb-crossed" in rules(xml("esdx", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/IO2", "IN-": "U2.1/IO1", "GND": "U2.2/GND/passive", "VBUS": "U2.5/VBUS/passive", "OUT": "U2.4/IO2 U1.33/PA11/bidirectional"}))
          and "usb-crossed" not in rules(xml("esdy", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/IO2", "IN-": "U2.1/IO1", "GND": "U2.2/GND/passive", "VBUS": "U2.5/VBUS/passive", "OUT": "U2.4/IO2 U1.34/PA12/bidirectional"}))),
+        ("rules: an electrolytic capacitor with + on ground is a violation, on a negative supply, in front of a battery or without poles it is none", polar("GND", "+12V") == "VIOLATION" and polar("-15V", "GND") == "VIOLATION" and polar("GND", "AVN1") == "REVIEW" and polar("BAT-", "BAT+") == polar("V-", "GND") == "VIOLATION"
+         and polar("+12V", "GND") == polar("GND", "-15V") == polar("GND", "V_N5") == polar("GND", "V-") == polar("+3V3_VNA", "GND") == polar("+12V", "+5V") == polar("GND", "+12V", "C_0805") == polar("GND", "+12V", "CP_Elec", "100u NP") == "" and polar("GND", "+12V", "tantal:CASE_B") == polar("GND", "Net-(U1-X)") == "REVIEW"),
+        ("rules: a rail that may be negative, one end of a balanced output, and a footprint of another library make a question at most", all(polar(*a) != "VIOLATION" for a in (("AMP_OUT-", "EXT_SPK+"), ("ISENSE-", "+5V"), ("GND", "VOFF"), ("GND", "V-12V"), ("GND", "VBIAS"), ("GND", "VAUX_N"), ("GND", "M15V"), ("-5V", "V15_MINUS"), ("GND", "+12V", "x:CP_Elec")))
+         and polar("GND", "+12V", value="100uF BP") == "" and polar("GND", "+12V", value="100uF_NP") == polar("M1_24V", "GND") == "" and polar("V15_MINUS", "GND") == polar("VEE", "GND") == polar("GND", "VIN") == "VIOLATION"),
+        ("rules: a capacitor between two rails with declared voltages is compared by them", polar_rails("+5V", "+12V") and not polar_rails("+12V", "+5V") and not polar_rails("ZERO", "GND")
+         and not polar_rails("+24V", "+5V") and not polar_rails("-5V", "-15V") and not polar_rails("VDD_CORE", "+0V5") and polar_rails("GND", "+3V3") and polar_rails("-15V", "+5V")),
+        ("rules: the name of the pin tells + and -, not its number", polar("GND", "+12V", pins=("Cathode", "Anode")) == "" and polar("GND", "+12V", pins=("-", "+")) == "" and polar("+12V", "GND", pins=("-", "+")) == "VIOLATION"),
+        ("rules: crossed SPI is found by the name of the net, by the other chip, and by the port of an STM32", spi("SDO", "SDI") == "" and spi("SDI", "SDO") == "VIOLATION" and spi("MOSI", "MISO", a="N1", b="N2") == "VIOLATION" and spi("MISO", "MOSI", a="N1", b="N2") == ""
+         and "VIOLATION [spi-crossed] U1" in spi_ports("STM32G431", "PA7", "PA6") and "spi-crossed" not in spi_ports("STM32G431", "PA6", "PA7") and "REVIEW [spi-crossed] U1" in spi_ports("STM32H743", "PA7", "PA6")),
+        ("rules: one line alone, a master whose SDO drives MOSI, and three-wire SPI are no violation", spi("SDO", "SDO") == "REVIEW" and spi("SDI", "SDO", more="U2.9/RC5/bidirectional") == "" and "spi-crossed" not in rules(xml("sp3w", {"U1": "STM32G431", "U2": "ADC"}, {"SPI_MOSI": "U1.1/PA7 U2.1/SDI U2.2/SDO", "CS": "U1.3/PA4 U2.3/CS", "CK": "U1.5/PA5 U2.5/SCK"}))),
+        ("rules: chips in a chain, audio data, a USB bridge, and amplifier outputs on analog pins are no crossed SPI", not any("VIOLATION [spi-crossed]" in spi_of(*a) for a in (
+            ({"U1": "MCU", "U2": "DRV", "U3": "DRV", "U4": "DRV"}, {"A": "U2.1/SDO U3.2/SDI", "B": "U3.1/SDO U4.2/SDI", "C": "U2.3/CS U3.3/CS U4.3/CS U1.1/X"}),
+            ({"U2": "TLV320", "U3": "ADAU1701"}, {"I2S_A": "U2.1/DOUT U3.2/DIN", "I2S_B": "U2.2/DIN U3.1/DOUT", "C": "U2.3/CS U3.3/CS"}),
+            ({"U1": "CP2130", "J1": "H"}, {"SPI_MOSI": "U1.1/SDO J1.1", "SPI_MISO": "U1.2/SDI J1.2", "C": "U1.3/CS J1.3"}),
+            ({"U1": "STM32G431", "U2": "DRV83"}, {"A": "U1.1/PA7 U2.1/CSA_SO", "B": "U1.2/PA6 U2.2/CSA_SI", "C": "U1.3/PA4 U2.3/nSCS"}),
+            ({"U1": "STM32H743", "U2": "ADC"}, {"A": "U1.1/PA7 U2.1/SDO", "B": "U1.2/PA6 U2.2/SDI", "C": "U1.3/PA4 U2.3/CS"}),
+            ({"U1": "ATMEGA", "U2": "MCP3008"}, {"SPI_MOSI": "U1.1/PB4(MISO) U2.1/DOUT", "SPI_MISO": "U1.2/PB3(MOSI) U2.2/DIN", "C": "U1.3/PB2 U2.3/CS"}),
+            ({"U1": "STM32G431", "U2": "L6470", "U3": "L6470", "U4": "L6470"}, {"SPI_MOSI": "U1.1/PA7 U3.1/SDI,MOSI", "D1": "U2.1/SDI,MOSI U3.2/SDO,MISO", "D2": "U2.2/SDO,MISO U4.1/SDI,MOSI", "SPI_MISO": "U1.2/PA6 U4.2/SDO,MISO", "C": "U2.3/CS U3.3/CS U4.3/CS"}),
+            ({"U1": "STM32H743", "U2": "ADC", "R1": "33", "R2": "33"}, {"N1": "U1.1/PA7 R1.1", "SPI_MOSI": "R1.2 U2.1/SDO", "N2": "U1.2/PA6 R2.1", "SPI_MISO": "R2.2 U2.2/SDI", "C": "U1.3/PA4 U2.3/CS"}),
+            ({"U1": "STM32G431", "U2": "ADC", "R1": "33", "R2": "33"}, {"SPI_MISO": "U1.1/PA7 R1.1", "N1": "R1.2 U2.1/SDI", "SPI_MOSI": "U1.2/PA6 R2.1", "N2": "R2.2 U2.2/SDO", "C": "U1.3/PA4 U2.3/CS"}),
+            ({"U1": "STM32G431", "J1": "H", "J2": "H"}, {"SPI1_MISO": "U1.1/PA7 J1.1", "SPI2_MOSI": "U1.2/PB14 J2.1"}),
+            ({"U1": "MCU", "U2": "ADS1256"}, {"PICO_RX": "U1.1/X U2.1/SDO", "HOST_MISO": "U1.2/Y U2.2/SDI", "C": "U1.3/Z U2.3/CS"})))),
+        ("rules: crossed SPI is found behind a resistor, on a Pico, and at a chip whose select pin is called CS_N", "VIOLATION [spi-crossed] U2" in spi_of({"U1": "MCU", "U2": "ADC", "R1": "33"}, {"SPI_MISO": "U1.1/X R1.1", "N": "R1.2 U2.1/SDI", "SPI_MOSI": "U1.2/Y U2.2/SDO", "C": "U1.3/Z U2.3/CS_N"})
+         and "VIOLATION [spi-crossed] U2" in spi_of({"U1": "MCU", "U2": "ADC"}, {"PICO_MISO": "U1.1/X U2.1/SDI", "PICO_MOSI": "U1.2/Y U2.2/SDO", "C": "U1.3/Z U2.3/CS"}) and "VIOLATION [spi-crossed] U2" in spi_of({"U1": "STM32G431", "U2": "ADC"}, {"A": "U1.1/PA7 U2.1/SDO", "B": "U1.2/TIM3_CH1,PA6 U2.2/SDI", "C": "U1.3/PA4 U2.3/CS"})
+         and "VIOLATION [spi-crossed] U2" in spi_of({"U1": "STM32G431", "U2": "ADC", "R1": "33", "R2": "33"}, {"N1": "U1.1/PA7 R1.1", "A": "R1.2 U2.1/SDO", "N2": "U1.2/PA6 R2.1", "B": "R2.2 U2.2/SDI", "C": "U1.3/PA4 U2.3/CS"})),
+        ("rules: port numbers on a flash chip, and a port expander or clamp with IO0 to IO3, are no crossed data lines", "spi-crossed" not in spi_of({"U1": "MCU", "U2": "W25Q"}, {"SPI_MOSI": "U1.1/A U2.5/DI(IO0)", "SPI_MISO": "U1.2/B U2.2/DO(IO1)", "MCU_PD0": "U1.3/C U2.3/WP(IO2)", "MCU_PD1": "U1.4/D U2.7/HOLD(IO3)", "C": "U1.5/E U2.1/CS"})
+         + spi_of({"U1": "MCU", "U5": "PCA9536"}, {f"Q_D{3 - k}": f"U5.{k + 1}/IO{k} U1.{k + 1}/X{k}" for k in range(4)})),
+        ("rules: data lines of a flash chip that changed places are found by their numbers", "VIOLATION [spi-crossed] U2" in flash("1", "0") and "spi-crossed" not in flash("0", "1") + flash("7", "1")),
+        ("rules: when the port and the chip agree and only the net is misnamed, that is a question", (lambda o: "REVIEW [spi-names]" in o and "spi-crossed" not in o)(rules(xml("spnm", {"U1": "STM32G431", "U2": "ADC"}, {"SPI_MISO": "U1.1/PA7 U2.1/SDI", "SPI_MOSI": "U1.2/PA6 U2.2/SDO", "CS": "U1.3/PA4 U2.3/CS", "CK": "U1.5/PA5 U2.5/SCK"})))),
+        ("decoupling: a crystal beside its chip passes, 15 mm away is a question, 30 mm a violation, also behind a resistor; an oscillator may be anywhere", crystal(4) == "" and crystal(15) == "REVIEW" and crystal(30) == crystal(30, through=True) == "VIOLATION" and crystal(30, value="25MHz oscillator") == ""
+         and crystal(30, value="ECS_2520MV", far="+3V3") == crystal(30, value="ECS_2520MV", far="AVDD") == crystal(30, value="CAN_HDR", ref="X1") == "" and crystal(30, value="12MHz", ref="X1") == crystal(30, bias=True) == "VIOLATION"),
         ("rules: NRST of an STM32 with its capacitor is complete, on another chip it is a question, without anything a violation", "floating-control" not in rules(xml("rs1", {"U1": "STM32F030", "C1": "100n"}, {"R": "U1.1/NRST/input C1.1"}))
          and "REVIEW [floating-control]" in rules(xml("rs2", {"U1": "XYZ", "C1": "100n"}, {"R": "U1.1/RST/input C1.1"})) and "VIOLATION [floating-control]" in rules(xml("rs3", {"U1": "XYZ"}, {"R": "U1.1/RST/input"}))),
         ("rules: a regulator buffered against the negative bus rides on it, its ground on a live rail stays a fault", "supply-pin" not in rules(xml("rd1", {"U1": "LDO", "C1": "1u", "U2": "X"}, {"HV_DCN": "U1.3/GND/power_in C1.2 U2.1/Z/power_in", "VISO": "U1.1/IN/power_in C1.1"}))
@@ -3228,6 +3289,7 @@ def test_graph_gaps(d: Path) -> list[tuple[str, bool]]:
         g.nets["VIN"].parasitics["r_mohm_total"] = 1500.0 if kind == "linear" else 50.0
         return bg.solve_power_network(g, include_copper_parasitics=True)["corners"][0]
 
+    kelvin = {"parts": {"R3": "50m"}, "wires": {"PH": "R3.1 J2.1", "GND": "R3.2", "SNP": "R3.3 U2.8", "SNN": "R3.4 J2.2"}, "sizes": {"R3": "SHUNT"}}
     rail_behind_copper = copper_case("linear")["volts"]["VX"]  # 5 V - 1 A * 1.5 ohm - 0.5 V drop-out
     fet_heat = copper_case("switch")["ic_loss_by_ref"]["U3"]  # 10 A through 5 mOhm, not through 50 mOhm of copper
 
@@ -3380,8 +3442,12 @@ def test_graph_gaps(d: Path) -> list[tuple[str, bool]]:
          near(rail_behind_copper, 3.0) and near(fet_heat, 0.5)),
         ("graph gaps: a shunt or power resistor without a rating is asked for, a stated current is turned into heat",
          hit("shunt-not-judged", "MISSING", "R3", parts={"R3": "0.01"}, wires={"SHUNT": "R3.1 J2.1", "GND": "R3.2"})
-         and hit("resistor-heat", "VIOLATION", "R3", node("R3", i_rms_a=5), parts={"R3": "0.01"}, wires={"SHUNT": "R3.1 J2.1", "GND": "R3.2"})
+         and hit("resistor-heat", "VIOLATION", "R3", node("R3", i_rms_a=5, p_max_w=0.1), parts={"R3": "0.01"}, wires={"SHUNT": "R3.1 J2.1", "GND": "R3.2"}) and hit("shunt-not-judged", "MISSING", "R3", node("R3", i_rms_a=5), parts={"R3": "0.01"}, wires={"SHUNT": "R3.1 J2.1", "GND": "R3.2"})
          and "shunt-not-judged" not in found(parts={"R3": "0.5"}, wires={"DRV": "R3.1 U2.8", "GATE": "R3.2 J2.1"})
+         and hit("resistor-heat", "VIOLATION", "R3", node("R3", i_rms_a=2.3, p_max_w=0.125), **kelvin) and "resistor-heat" not in found(node("R3", i_rms_a=2.3, p_max_w=1), **kelvin)
+         and hit("shunt-not-judged", "MISSING", "R3", node("R3", i_rms_a=2.3), **kelvin) and hit("shunt-not-judged", "MISSING", "R3", **kelvin)
+         and hit("resistor-heat", "VIOLATION", "R3", node("R3", i_rms_a=2.3, p_max_w=0.125), **{**kelvin, "wires": {"PH": "R3.1 J2.1", "GND": "R3.2 R3.4", "SNP": "R3.3 U2.8"}}) and hit("resistor-heat", "VIOLATION", "R3", node("R3", i_rms_a=1.5, p_max_w=0.25), **{**kelvin, "parts": {"R3": "1R"}})
+         and hit("shunt-not-judged", "MISSING", "R3", node("R3", i_rms_a=12), **{**kelvin, "parts": {"R3": "10m"}, "sizes": {"R3": "WSL2512_4Pin"}})
          and hit("resistor-unrated", "MISSING", "R3", parts={"R3": "470"}, wires={"VIN": "R3.1", "GND": "R3.2"}, sizes={"R3": "AXIAL"})),
         ("graph gaps: a capacitor between two independent sources sees opposite corners, one across a filter does not",
          hit("cap-overvoltage", "VIOLATION", "C3", lambda s: (s["supplies"].update(VB={"v_range": [5, 9]}), s["nets"].update(VB={"v_range": [5, 9]})), parts={"C3": "1uF 16V"}, wires={"VIN": "C3.1", "VB": "C3.2 J2.1"})

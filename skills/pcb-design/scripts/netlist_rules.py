@@ -904,10 +904,143 @@ def read_bom(path: str) -> dict[str, str]:
     return out
 
 
+NOT_POLAR = re.compile(r"un-?polari[sz]ed|non-?_? ?polar|bi-?polar|(?<![A-Z])[NB]P(?![A-Z])", re.I)
+POLAR = re.compile(r"(?:^|[:_-])CP\d?_|C_?Pol_|[-_]POLAR\b|polari[sz]ed|electrolytic|tantal|c_tant|_tant_", re.I)
+
+
+def check_polarised(d: Netlist, rails: dict):
+    """Electrolytic and tantalum capacitors: + must be the higher side. Only names that leave no doubt make a violation, the rest is a question."""
+    table = [(re.compile(f"(?:{k})$"), v) for k, v in rails.items()]
+
+    volts = lambda net: (0.0, 0.0) if d.true_gnd(net) else next(((float(v[0]), float(v[1])) for rx, v in table if rx.match(short(net))), None)
+
+    def sign(net: str) -> tuple[int, bool] | None:
+        """Above, at, or below ground, and whether that is certain."""
+        if v := volts(net):
+            return None if v[0] < 0 < v[1] else (1 if v[1] > 0 else -1 if v[0] < 0 else 0, True)
+        name = d.sheet_short(net)
+        if re.fullmatch(r"V_?N_?\d\w*|[NM]\d+V\d*(?:_\w+)?", name, re.I):
+            return -1, False  # V_N5, N12V, M15V
+        if re.search(r"^-|V-$|(?:^|[^A-Z])(?:V?NEG|VEE)(?![A-Z])|\dV?\d*_?MINUS$|" + MINUS, name, re.I):
+            return -1, True
+        if re.search(r"[A-Z]-\d|[+-]$|PLUS$|MINUS$|_N$|OFF|BIAS|INV|COM|V[GS]L|VSN|CAP", name, re.I) and not re.match(r"(?:V?BATT?|VIN|\+?\d+V\d*)\+$", name, re.I):
+            return None  # the end of a pair, or a rail that may be negative
+        if LIVE_NAME.match(name) or any(re.fullmatch(r"[AD]?V(?:CC|DD)\w?", fn) for r, _, fn, _ in d.net[net] if d.is_a(r, "U")):
+            return 1, True
+        return (1, False) if re.match(r"(?:\w*_)?[ADP]?V(?:[A-Z]{2,}|_?P?\d)", name, re.I) else None
+
+    stem = lambda net: (m := re.fullmatch(r"(.+?)_?(\+|-|PLUS|MINUS)", d.sheet_short(net), re.I)) and (m[1].upper(), m[2].upper() in ("+", "PLUS"))
+    for ref in d.value:
+        pins = d.pins[ref]
+        text = f"{d.footprint[ref]} {d.about[ref]} {d.value[ref]}"
+        if not d.is_a(ref, "C") or len(pins) != 2 or NOT_POLAR.search(text) or not POLAR.search(text):
+            continue
+        mark = lambda p, words: p in words or pins[p][1].upper() in words
+        plus = [p for p in pins if mark(p, ("+", "P", "POS", "POSITIVE", "A", "ANODE"))]
+        minus = [p for p in pins if mark(p, ("-", "N", "NEG", "NEGATIVE", "K", "CATHODE"))]
+        named = len(plus) == 1 or len(minus) == 1
+        if not named and set(pins) != {"1", "2"}:
+            continue
+        up = plus[0] if len(plus) == 1 else next(p for p in pins if p != minus[0]) if named else "1"
+        high, low = pins[up][0], next(net for p, (net, _, _) in pins.items() if p != up)
+        a, b, pair, va, vb = sign(high), sign(low), (stem(high), stem(low)), volts(high), volts(low)
+        under = va[1] <= vb[0] and va[1] < vb[1] if va and vb else bool(a and b and a[0] < b[0])
+        where = f"{d.value[ref]}: + (pin {up}) is on {d.sheet_short(high)}, - on {d.sheet_short(low)}"
+        crossed = bool(pair[0] and pair[1] and pair[0][0] == pair[1][0] and pair[1][1] and not pair[0][1])  # + on BAT-, - on BAT+
+        if crossed or under:
+            poles = named or re.search(r"(?:^|:)Capacitor_\w+:CP\d?_", d.footprint[ref])
+            sure = poles and (crossed or a[1] and b[1])
+            yield "VIOLATION" if sure else "REVIEW", "cap-reversed", ref, where + ("" if sure else "; right only if that net is below ground" if poles else "; right only if pin 1 of this footprint is the minus end")
+        elif b is None and d.true_gnd(high) and high != low:
+            yield "REVIEW", "cap-reversed", ref, where + ": right only if that net stays below ground"
+
+
+SPI_PORTS = {**dict.fromkeys(("PA6", "PB4", "PB14", "PC11"), "MISO"), **dict.fromkeys(("PA7", "PB5", "PB15", "PC12"), "MOSI")}  # the usual ones, the same on all STM32
+CHIP_SELECT = re.compile(r"(?:^|[^A-Z])(?:N?S?CS[NB]?|N?SS|N?SCS|SEN)(?![A-Z])", re.I)
+SPI_CLOCK = re.compile(r"(?:^|[^A-Z])S?P?I?_?(?:S?CLK|SCK)(?![A-Z])", re.I)
+SPI_MASTER = re.compile(r"bridge|\bUSB\b|FPGA|CPLD|\bhost\b|^(FT\d|CP21|CH34|MCP22|ICE40|ECP5|XC\d)", re.I)
+
+
+def check_spi(d: Netlist):
+    """Data lines of SPI between a chip and the name of the net, or between two chips: MISO and MOSI must not change places."""
+    def spoken(text: str) -> str | None:
+        has = lambda words: bool(re.search(rf"(?:^|[^A-Z])(?:{words})(?![A-Z])", text, re.I))
+        a, b = has("MISO|CIPO|POCI"), has("MOSI|COPI")
+        if not a and not b and re.search(r"(?:^|[^A-Z])PICO\d?$", text, re.I):  # PICO_MISO is a line of a Raspberry Pi Pico
+            return "MOSI"
+        return None if a == b else "MISO" if a else "MOSI"
+
+    stm = lambda r: bool(re.match(r"STM32|GD32F|AT32F", d.value[r], re.I))
+    turns = lambda r: bool(re.match(r"STM32(H|U|WBA|N|C|MP)", d.value[r], re.I))  # SPI units that can exchange the two pins by a register
+    names = {r: [f for _, f, _ in d.pins[r].values()] for r in d.value if d.is_a(r, "(U|J)")}
+    control = {r for r in names if stm(r) or any(PORT_PIN.match(n) and not re.match(r"IO_?[0-3]\b", n) or re.match(r"R[A-G]\d", n) for n in names[r])}
+    slave = {r for r in names if d.is_a(r, "U") and r not in control and any(CHIP_SELECT.search(n) for n in names[r]) and any(SPI_CLOCK.search(n) for n in names[r]) and not SPI_MASTER.search(d.value[r]) and not SPI_MASTER.search(d.about[r])}
+
+    def role(ref: str, fn: str) -> tuple[str, int] | None:
+        """(line, how plainly it is said): 2 the pin says it, 1 a data input or output of a chip with a select pin, 0 DIN or DOUT, which may be audio."""
+        if re.search(r"SDA|SCL", fn, re.I):
+            return None
+        if said := spoken(fn):
+            return said, 2
+        if d.is_a(ref, "J"):  # a memory card socket
+            words = {"DAT0": "MISO", "CMD": "MOSI"}
+            return next(((w, 2) for k, w in words.items() if re.search(rf"(?:^|[^A-Z]){k}\b", fn, re.I)), None) if any(re.search(r"DAT0\b", n, re.I) for n in names[ref]) else None
+        if stm(ref):
+            return (w, 2) if (m := re.search(r"(?<![A-Z0-9])P[A-K]\d{1,2}(?!\d)", fn)) and (w := SPI_PORTS.get(m[0])) else None
+        if ref not in slave:
+            return None
+        parts = set(re.split(r"[/(), ]+", fn.upper()))
+        for out, into, rank in (({"SDO", "DO", "SO"}, {"SDI", "DI", "SI"}, 1), ({"DOUT"}, {"DIN"}, 0)):
+            if bool(parts & out) != bool(parts & into):
+                return "MISO" if parts & out else "MOSI", rank
+        return None
+
+    for ref in slave:
+        lanes = {int(m[1]): (fn, net) for net, fn, _ in d.pins[ref].values() if (m := re.search(r"\b(?:S?IO|DQ)_?([0-3])\b", fn))}
+        at = {k: int(m[1]) for k, (_, net) in lanes.items() if (m := re.search(r"(?:^|[^A-Z0-9])(?:S?IO|D|DQ|SD|QD|DATA)_?([0-3])(?:_R)?$", short(net), re.I))}
+        off = [lanes[k] for k in at if at[k] != k]
+        if off and set(at) == set(at.values()) == {0, 1, 2, 3}:  # the same four numbers in another order, not the port numbers of a controller
+            yield "VIOLATION", "spi-crossed", ref, ", ".join(f"pin {fn} is on net {short(net)}" for fn, net in off) + ": the data lines have changed places"
+    known: dict[tuple[str, ...], list[tuple[str, str, str, int]]] = {}  # a line with the nets behind its small series resistors
+    for net in d.net:
+        if net.startswith("unconnected") or d.is_gnd(net):
+            continue
+        line = [net]
+        for n in line:
+            line += [x for r, *_ in d.net[n] if d.is_a(r, "R") and len(d.pins[r]) == 2 and (v := ohms(d.value[r])) is not None and v <= 100 for x in d.others(r, n) if x not in line and not d.is_gnd(x)]
+        said = [(r, fn, *w) for n in sorted(line) for r, _, fn, _ in d.net[n] if r in names and (w := role(r, fn))]
+        both = {x[0] for x in said if any(x[0] == y[0] and x[2] != y[2] for y in said)}  # input and output of one chip joined: three wires, on purpose
+        if said := [x for x in said if x[0] not in both]:
+            known[tuple(sorted(line))] = said
+    wrong: dict[tuple[str, str], list[tuple[str, str, str, bool]]] = defaultdict(list)
+    for line, said in known.items():
+        called = lambda n: None if short(n).startswith("Net-(") else spoken(short(n))
+        at = next((n for n in line if called(n)), None)
+        label, kinds, free = at and called(at), {x[2] for x in said}, any(turns(x[0]) for x in said)
+        if label and kinds == {"MISO", "MOSI"} - {label} and len({x[0] for x in said}) > 1 and any(x[0] in control for x in said):
+            yield "REVIEW", "spi-names", said[0][0], f"net {short(at)} joins the {kinds.pop()} pins of {', '.join(sorted({x[0] for x in said}))}: the wiring is right, the name says the opposite"
+        elif label:
+            bus = re.sub(r"MISO|MOSI|CIPO|COPI|POCI|PICO", "", short(at), flags=re.I)
+            for r, fn, w, _ in said:
+                if w != label:
+                    wrong[r, bus].append((fn, w, f"net {short(at)}", free))
+        elif len(kinds) == 2 and any(x[3] == 2 for x in said) and any(x[0] not in slave for x in said) and (plain := [x for x in said if x[3]]) and len({x[2] for x in plain}) == 2:  # without a plain MISO or MOSI it may be a chain
+            r, fn, w, _ = next((x for x in plain if x[0] not in control), plain[0])
+            other = next(x for x in plain if x[2] != w)
+            wrong[r, ""].append((fn, w, f"{other[0]} pin {other[1]}", free))
+    for (ref, _), rows in sorted(wrong.items()):
+        where = ", ".join(f"pin {fn} is on {at}" for fn, _, at, _ in rows)
+        free = any(x[3] for x in rows)
+        if len({x[1] for x in rows}) == 2 and not free:
+            yield "VIOLATION", "spi-crossed", ref, f"{where}: MISO and MOSI have changed places"
+        else:
+            yield "REVIEW", "spi-crossed", ref, f"{where}: right only if {'the firmware exchanges the two pins' if free else 'this chip is the master, or sits in a chain'}"
+
+
 def all_rules(d: Netlist, mates: list, rails: dict, settled: "set[str] | frozenset[str]" = frozenset()) -> list[tuple[str, str, str, str]]:
     """Every rule that needs the wiring only. This command and the board graph both run this list, so that no rule exists in one of them alone."""
     return [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_fet_sides(d), *check_fet_pairs(d), *check_transistor_pins(d), *check_reset_levels(d, settled), *check_packs(d), *check_boot_pins(d, settled), *check_i2c(d, mates),
-            *check_mates(d, mates), *check_pin_types(d), *check_unfed(d), *check_usb(d), *check_usb_path(d), *check_power_parts(d, rails), *check_channels(d)]
+            *check_mates(d, mates), *check_pin_types(d), *check_unfed(d), *check_usb(d), *check_usb_path(d), *check_power_parts(d, rails), *check_channels(d), *check_polarised(d, rails), *check_spi(d)]
 
 
 def main() -> int:

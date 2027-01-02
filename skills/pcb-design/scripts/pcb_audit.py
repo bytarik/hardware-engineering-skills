@@ -1495,6 +1495,43 @@ def cmd_esd_ground(args: argparse.Namespace) -> int:
     return 1 if bad else (2 if missing else 0)
 
 
+def _crystal_gaps(board: Board) -> list[tuple[float, str, str, str]]:
+    """(distance, crystal, net, chip) for the two pins of a crystal and the chip that both of them reach, also through one series resistor."""
+    at: dict[str, list[Pad]] = defaultdict(list)
+    for f in board.footprints.values():
+        for p in f.pads:
+            if p.net and "dnp" not in f.attrs:
+                at[p.net].append(p)
+
+    def signal(n: str) -> bool:
+        """No ground and no supply: not by its name, by a supply pin on it, or by a capacitor far too large for a crystal."""
+        if not n or _is_ground(n, board) or LIVE_NAME.match(_short(n, board)) or re.match(r"(?:\w*_)?[ADP]?V(?:DD|CC|OSC|IO|REF|OUT)", _short(n, board), re.I):
+            return False
+        return not any(SUPPLY_NAME_RE.fullmatch(p.pinfunction) or p.pintype.startswith("power") or board.footprints[p.ref].letter == "C" and re.search(r"\d\s*[nuµμ]|^0?\.\d+$", board.footprints[p.ref].value) for p in at[n])
+
+    rows = []
+    for f in board.footprints.values():
+        text = f"{f.value} {f.lib_id}"
+        named = re.search(r"crystal|xtal|quartz|\d\s*[kM]Hz|HC-?49", text, re.I)
+        ends = {p.net: p for p in f.pads if p.net and not _is_ground(p.net, board)}
+        if "dnp" in f.attrs or not (f.letter == "Y" or re.match(r"(X|XTAL)\d", f.ref) and named) or len(ends) != 2 or not all(signal(n) for n in ends):
+            continue  # an oscillator with a supply pin drives its line: it may be anywhere
+        if re.search(r"oscillator|\bosc\d*|[TV]C?XO|MEMS", text, re.I) or any(re.fullmatch(r"V\+|VDD|VCC|(CLK_?)?OUT(PUT)?|OE|EN|E/D|ST", p.pinfunction, re.I) for p in f.pads):
+            continue
+        reach: list[dict[str, float]] = []
+        for net, p in ends.items():
+            ways = {net} | {q.net for r in at[net] if board.footprints[r.ref].letter == "R" for q in board.footprints[r.ref].pads if signal(q.net) and q.net not in ends}
+            near: dict[str, float] = {}
+            for q in (q for n in ways for q in at[n] if board.footprints[q.ref].letter == "U"):
+                near[q.ref] = min(near.get(q.ref, math.inf), max(0.0, math.dist((p.wx, p.wy), (q.wx, q.wy)) - min(p.sx, p.sy) / 2 - min(q.sx, q.sy) / 2))
+            reach.append(near)
+        chips = set(reach[0]) & set(reach[1])
+        if chips:
+            chip = min(chips, key=lambda c: reach[0][c] + reach[1][c])
+            rows += [(near[chip], f.ref, net, chip) for net, near in zip(ends, reach)]
+    return rows
+
+
 def cmd_decoupling(args: argparse.Namespace) -> int:
     """List-free: every IC supply pin needs a capacitor to ground on the same net nearby."""
     board = _load_checked(args.board)
@@ -1574,6 +1611,13 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
                 slow = clamp or gap <= (1.2 if fast else 1.5 if len({p.num for p in fp.pads if p.num}) >= 16 else 2) * args.max_mm  # an amplifier lives with more distance than a controller, a converter or an isolator with next to none
                 bad += not slow
                 print(f"{'REVIEW' if slow else 'VIOLATION'} {fp.ref} {_short(net, board)}: {len(far)} of {len(pads)} supply pin(s) too far, worst pin {pin}: nearest is {ref} at {gap:.1f} mm (> {args.max_mm:g} mm)")
+    worst: dict[tuple[str, str], tuple[float, str]] = {}
+    for gap, ref, net, chip in _crystal_gaps(board):
+        worst[ref, chip] = max(worst.get((ref, chip), (0.0, "")), (gap, net))
+    for (ref, chip), (gap, net) in sorted(worst.items()):
+        if gap > args.crystal_mm:
+            bad += gap > 2 * args.crystal_mm
+            print(f"{'VIOLATION' if gap > 2 * args.crystal_mm else 'REVIEW'} {ref} {_short(net, board)}: the crystal is {gap:.1f} mm away from its pin at {chip} (> {args.crystal_mm:g} mm): long lines add capacitance and pick up noise, and the oscillator may not start")
     if not checked and board.footprints and not any(f.letter == "U" for f in board.footprints.values()):
         print("DECOUPLING: there is no chip (U, IC) on this board, so nothing needs a capacitor beside it")
         return 0
@@ -2275,10 +2319,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_g.add_argument("--min-vias", type=int, default=2, help="Required ground vias (default 2)")
     p_g.set_defaults(func=cmd_esd_ground)
 
-    p_c = sub.add_parser("decoupling", help="Nearest ground-referenced capacitor to every IC supply pin (no rule list needed).")
+    p_c = sub.add_parser("decoupling", help="Nearest ground-referenced capacitor to every IC supply pin, and each crystal beside its chip (no rule list needed).")
     p_c.add_argument("board", help=".kicad_pcb")
     p_c.add_argument("--netlist", help="KiCad XML netlist, used for pin types when the PCB lacks them")
     p_c.add_argument("--max-mm", type=float, default=5.0, help="Pad-to-pad limit (default 5 mm screening; aim for <= 2 mm)")
+    p_c.add_argument("--crystal-mm", type=float, default=10.0, help="Crystal pin to chip pin: a question above this, a violation above twice this (default 10 mm)")
     p_c.set_defaults(func=cmd_decoupling)
 
     p_n = sub.add_parser("noisy-plane", help="Fast nets routed next to a switching or raw-battery pour.")

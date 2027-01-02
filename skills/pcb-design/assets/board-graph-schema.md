@@ -45,16 +45,20 @@ python3 -B <S>/scripts/board_graph.py check design/board-graph.json netlist.xml 
 |---|---|---|
 | `buck`, `boost` | `ic`, `in`, `out` (inductor is found on the switch pin) | IC: `vin_min vin_max iout_max ilim_min fsw_khz rds_ls_mohm tj_max rth_ja` + `rds_hs_mohm` (buck) or `vsw_max` (boost); inductor: `isat_a irms_a dcr_mohm` |
 | `linear` | `ic`, `in`, `out` | `vin_max vdo_v iout_max tj_max rth_ja` |
-| `series` (fuse, diode, eFuse, shunt, FET against reverse polarity) | `part`, `in`, `out` | `i_max_a`, `vgs_max` of a FET, plus `p_max_w` or `tj_max` + `rth_ja`, and `r_mohm` / `vf_v` |
+| `series` (fuse, diode, eFuse, shunt, ferrite bead, FET against reverse polarity) | `part`, `in`, `out` | `i_max_a`, `vgs_max` of a FET, plus `p_max_w` or `tj_max` + `rth_ja`, and `r_mohm` / `vf_v` |
 | `switch` | `part`, `in`, optional `out` or `low_side: true` | `vds_max rds_hot_mohm tj_max rth_ja` |
 | `half_bridge`, `three_phase_bridge` | `high`/`low` or `high_fets`/`low_fets`, `in`, `current_a` (phase), `bus_current_a`, `fsw_khz` | switch limits + `t_on_ns t_off_ns qg_nc` |
 | `filter` | `l`, `in`, `out` | `dcr_mohm isat_a irms_a` |
 | `clamp` | `part`, `in`, `protects` | `vrwm vc_max`, and `v_abs_max` of every protected part |
-| `led` | `in`, `r` (its resistor), `parts` (LEDs and resistor), optional `duty` | each LED `vf_v i_max_a` |
+| `led` | `in` (a rail, or the net of a controller pin that drives it), `r` (its resistor), `parts` (LEDs and resistor), optional `duty` | each LED `vf_v i_max_a` |
 | `load`, `mcu`, `interface`, `sensor`, `analog` | `in`, `parts`, `current_a`, `peak_a`, `source` | none |
 | `other` | `parts`, `reason` | nothing is calculated, so say why |
 
 `rth_jc` + `rth_cs` + `rth_sa` may replace `rth_ja`. Every `limits` entry needs a `source`; a node's `kind` is optional. A FET that must be able to disconnect its output is a `switch`, not a `series` part: only there is a body diode that bypasses it an error. A current may be stated on any block; otherwise it is added up from the loads below it.
+
+**A buck with a diode** instead of a lower transistor: leave `rds_ls_mohm` out. The diode between the switch node and ground is found by itself and needs `vf_v`, `i_max_a`, `v_abs_max`, and `p_max_w` or `rth_ja` + `tj_max`. It is judged for current, reverse voltage, heat, and direction.
+
+**A measuring shunt** gets `i_rms_a` and `p_max_w` from its datasheet, with two connections or four. The size alone does not tell: a metal shunt in 2512 often carries 2 to 3 W, a chip resistor 1 W.
 
 **Parallel parts** go into one `series` or `switch` block: `"part": "Q2", "parallel": ["Q3", "Q4"]`. The hardest-working one is judged with `unbalance` (default 1.2) times its even share. Parts that sit between the same two nets but are not listed are reported.
 

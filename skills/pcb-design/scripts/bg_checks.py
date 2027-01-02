@@ -769,6 +769,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
 # C3: Unified KCL/KVL Solver (Linear MNA + Whole-Board Power Flow + Energy Balance)
 # ---------------------------------------------------------------------------
 
+CHIP_SIZE = r"(?<!\d)(01005|0201|0402|0603|0805|1206|1210|2010|2512)(?!\d|Metric)"
 CHIP_RESISTOR = {
     "01005": (0.031, 15.0), "0201": (0.05, 25.0), "0402": (0.0625, 50.0),
     "0603": (0.1, 75.0), "0805": (0.125, 150.0), "1206": (0.25, 200.0),
@@ -1807,6 +1808,7 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
     unrated: list[str] = []
     loose_caps: list[str] = []
     shunts: list[str] = []
+    unrated_shunts: list[str] = []
     bare_res: list[str] = []
     in_series = {r for b in g.blocks if b.get("type") == "series" for r in g.twins(b)}
     is_gate = lambda t: g.nodes[t.ref].is_a("Q") and bool(re.fullmatch(r"G\d?|GATE\d?", t.fn, re.I))
@@ -1847,12 +1849,22 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
     for ref, cn in sorted(g.nodes.items()):
         if allowed_refs is not None and ref not in allowed_refs:
             continue
-        if cn.is_a("R") and len({p.net for p in cn.pins.values()}) == 4 and (ohms(cn.value) or 1.0) < 1.0 and cn.limits.get("i_rms_a") is None and ref not in in_series:
-            shunts.append(ref)
+        if cn.is_a("R") and not cn.ends and len(cn.pins) >= 4 and ref not in in_series:  # a shunt with two pins for the current and two for the voltage
+            rv, amps, rating = ohms(cn.value), cn.limits.get("i_rms_a"), cn.limits.get("p_max_w")
+            if amps is not None and rating and rv:
+                res_seen += 1
+                res_checked += 1
+                _limit_check(add, target_block or "board", "resistor-heat", f"{ref} ({cn.value}) at its stated current", float(amps) ** 2 * rv, float(rating), "W", tight=0.5)
+            elif amps is not None:
+                res_seen += 1
+                unrated_shunts.append(ref)
+            elif rv and rv < 1.0:
+                res_seen += 1
+                shunts.append(ref)
         if cn.is_a("R") and cn.ends:
             res_seen += 1
             rv = ohms(cn.value)
-            size_m = re.search(r"(?<!\d)(01005|0201|0402|0603|0805|1206|1210|2010|2512)(?!\d|Metric)", cn.footprint)
+            size_m = re.search(CHIP_SIZE, cn.footprint)
             ends = cn.ends
             if not rv:
                 continue
@@ -1861,8 +1873,11 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 res_checked += 1
                 continue  # in series with a gate: only charging pulses flow, two voltage ranges say nothing about them
             if cn.limits.get("i_rms_a") is not None and (size_m or cn.limits.get("p_max_w")):
-                res_checked += 1
                 rating = float(cn.limits.get("p_max_w") or CHIP_RESISTOR[size_m[1]][0])
+                if rv < 1.0 and not cn.limits.get("p_max_w") and float(cn.limits["i_rms_a"]) ** 2 * rv > rating:
+                    unrated_shunts.append(ref)
+                    continue
+                res_checked += 1
                 _limit_check(add, target_block or "board", "resistor-heat", f"{ref} ({cn.value}) at its stated current", float(cn.limits["i_rms_a"]) ** 2 * rv, rating, "W", tight=0.5)
                 continue
             if rv < 1.0:  # two declared rail ranges say nothing about the current through a shunt; its block does
@@ -1958,6 +1973,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
         add("REVIEW", target_block or "board", "cap-net-unknown", f"{len(loose_caps)} rated capacitor(s) sit on nets without a known voltage (charge pumps, bootstraps, signals): {', '.join(loose_caps[:6])}; give nets.<name>.v_range where it can matter")
     if shunts:
         add("MISSING", target_block or "board", "shunt-not-judged", f"{', '.join(shunts[:8])}: below 1 ohm, heat follows from the current; give each limits.i_rms_a, or a 'series' block with p_max_w")
+    if unrated_shunts:
+        add("MISSING", target_block or "board", "shunt-not-judged", f"{', '.join(unrated_shunts[:8])}: the current is given, but not limits.p_max_w, or the value cannot be read. Metal shunts often carry two to three times what a chip resistor of their size does, so the size does not tell")
     if bare_res:
         add("MISSING", target_block or "board", "resistor-unrated", f"{', '.join(bare_res[:8])}: more than 50 mW is possible and neither the footprint nor p_max_w tells the rating")
     if unrated:
