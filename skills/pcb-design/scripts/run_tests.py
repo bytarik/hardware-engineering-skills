@@ -1594,6 +1594,10 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         ("draft: one bead is one block, also when it is reached from both sides", sketch_bead()),
         ("graph: an input that only an optocoupler without pin types can drive is a question, NRST of an STM32 with its capacitor is none, an unused audio input on a capacitor neither", undriven_ok()),
         ("rules: a signal that meets ground in the plug is a violation, a detect pin is none", "a signal is held at ground" in plug("plsig", "GND", "+5V", "GND", "B") and "mate-ground" not in rules(xml("det1", {"J1": "H", "U1": "X"}, {"GND": "J1.1 U1.1/GND/power_in", "A": "J1.2", "PLUG_DET": "J1.3", "B": "J1.4"}), "--mate", xml("det2", {"J9": "H", "U3": "X"}, {"GND": "J9.1 J9.3 U3.1/GND/power_in", "A": "J9.2", "B": "J9.4"}), "J1:J9")),
+        ("rules: a P channel whose gate resistor or clamp goes to the drain is reversed, one with both at the source is not, and a charger must not reach the battery through the body diode",
+         all(("fet-reversed" in rules(xml(f"rev{k}", {"Q1": "AO3401A", part: value, "U1": "M"}, {"VIN": f"Q1.2/{a}/passive {part}.1", "LOAD": f"Q1.3/{b}/passive", "G": f"Q1.1/G/input {part}.2 U1.1/OUT/output"}))) == bad
+             for k, (part, value, a, b, bad) in enumerate((("R1", "10k", "S", "D", False), ("R1", "10k", "D", "S", True), ("D1", "BZT52C12", "D", "S", True), ("D1", "BZT52C12", "S", "D", False))))
+         and ["without control" in rules(xml(f"pp{k}", {"Q1": "AO3401A", "D4": "1N5819", "U1": "CHG", "R1": "47k"}, {"VBUS": "Q1.1/G/input D4.2/A U1.4/VDD/power_in R1.1", "VSYS": f"Q1.3/{a}/passive D4.1/K", "BATT": f"Q1.2/{b}/passive U1.3/VBAT/power_out", "GND": "R1.2 U1.2/VSS/power_in"})) for k, (a, b) in enumerate((("S", "D"), ("D", "S")))] == [False, True]),
         ("a file of a newer KiCad is named as such, an older or unnamed one is not", newer('(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")', "9.0.0") == "10.0" and newer('(kicad_pcb (version 20241229) (generator_version "9.0")', "9.0.4") == "" and newer("(kicad_pcb (version 20221018) (generator pcbnew)", "9.0.0") == ""),
     ]
 

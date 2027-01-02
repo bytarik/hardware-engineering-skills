@@ -376,6 +376,13 @@ def check_fet_sides(d: Netlist):
             pulled = lambda net: {x for r, *_ in d.net[net] if d.is_a(r, "R") for x in d.others(r, net) if d.is_supply(x)}
             if g in pulled(dr) and pulled(s) and g not in pulled(s):
                 yield "VIOLATION", "fet-reversed", ref, f"level shifter with its gate on {d.sheet_short(g)}: the source must be on the line that is pulled up to {d.sheet_short(g)}, and that is the drain ({d.sheet_short(dr)})"
+        near = [g] + [x for r, *_ in d.net[g] if d.is_a(r, "R") and 0 <= (ohms(d.value[r]) or 0) < 1000 and len(d.pins[r]) == 2 for x in d.others(r, g) if x not in (s, dr) and not d.is_gnd(x) and not d.is_supply(x)]
+        tied = {x: d.letter(r) for n in near for r, *_ in d.net[n] if d.is_a(r, "(R|D)") and len(d.pins[r]) == 2 for x in d.others(r, n) if x in (s, dr)}
+        if dr in tied and s not in tied and not d.is_gnd(s) and not d.is_gnd(dr) and (kind == "P" or kind == "N" and tied[dr] == "D"):
+            if kind == "P" and tied[dr] == "D" and d.is_supply(g):  # charger with a power path: the gate is the charging supply, and its diode feeds the load
+                yield "VIOLATION", "fet-reversed", ref, f"{d.sheet_short(g)} drives the gate and feeds {d.sheet_short(dr)} through a diode, and that side is the drain: the body diode passes it on to {d.sheet_short(s)} without control. The load belongs at the source, the battery at the drain"
+                continue
+            yield ("VIOLATION" if kind == "P" else "REVIEW"), "fet-reversed", ref, f"the {'resistor that turns it off' if tied[dr] == 'R' else 'clamp of its gate'} goes to the drain ({d.sheet_short(dr)}) and nothing goes to the source ({d.sheet_short(s)}): source and drain look swapped"
         line, held = [g], False
         for n in line:  # through series resistors up to whatever drives the gate
             for r, *_ in d.net[n]:
@@ -717,7 +724,7 @@ def check_power_parts(d: Netlist, rails: dict):
                 yield "VIOLATION", "tvs-reversed", ref, f"unidirectional clamp has its cathode on ground and anode on {d.sheet_short(a)}: conducts forward"
         if d.is_a(ref, "Q") and fet_type(d, ref) == "P":
             s, dr = d.by_function(ref, "S"), d.by_function(ref, "D")
-            if s and dr and d.is_supply(dr) and (not d.is_supply(s) or s in d.fed_by_name and dr not in d.fed_by_name):
+            if s and dr and dr not in d.fed_by_name and d.is_supply(dr) and (not d.is_supply(s) or s in d.fed_by_name):
                 yield "REVIEW", "pmos-body-diode", ref, f"drain on supply {short(dr)}: body diode always conducts (correct only for reverse-polarity protection)"
         if not d.is_a(ref, "U"):
             continue
