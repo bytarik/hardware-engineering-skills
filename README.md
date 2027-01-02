@@ -77,7 +77,7 @@ It was measured blind. AI models that knew nothing about the tool were asked for
 
 **False alarms:** on 82 public designs the wiring rules print 22 violation lines. About half of them look like real faults of those boards, such as a crossed USB pair. The rules were tuned on these designs, so expect more on yours.
 
-All seven rounds and every miss: [BLIND-TRIALS.md](BLIND-TRIALS.md). The second skill, `hardware-product-engineering`, has not been measured.
+Round 7 tested version 1.3.1. Its three misses and its false alarm are corrected in 1.4.0, which has not had a blind round of its own. All rounds and every miss: [BLIND-TRIALS.md](BLIND-TRIALS.md). The second skill, `hardware-product-engineering`, has not been measured.
 
 ## Three rules it follows
 
@@ -106,8 +106,8 @@ You can use them side by side. The weak point of this one: the full calculation 
 
 | Skill | Use it for |
 |---|---|
-| [`pcb-design`](skills/pcb-design/SKILL.md) `1.3.1` | Reviewing or designing a board |
-| [`hardware-product-engineering`](skills/hardware-product-engineering/SKILL.md) `1.0.0` | Turning a board into a product you can sell |
+| [`pcb-design`](skills/pcb-design/SKILL.md) `1.4.0` | Reviewing or designing a board |
+| [`hardware-product-engineering`](skills/hardware-product-engineering/SKILL.md) `1.0.1` | Turning a board into a product you can sell |
 
 More: [scripts, phases, standards, manual install](docs/details.md) · [all commands](skills/pcb-design/references/09-commands.md) · [blind trials](BLIND-TRIALS.md)
 

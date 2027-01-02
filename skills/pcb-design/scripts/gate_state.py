@@ -26,7 +26,7 @@ GATES: list[tuple[str, str]] = [
     ("phase4_placement_mech", "Placement, proximity, screw/lug/antenna keepouts & vibration"),
     ("phase5_power_thermal", "GND integrity, thermal vias, islands/necks, current & thermals"),
     ("phase6_routing_physics", "Intentional routing order, Kelvin, sha256 lock & coupling"),
-    ("phase7_emc_esd", "EMC 44-rule pre-screen, TVS surge path & HV milled slots"),
+    ("phase7_emc_esd", "EMC checklist, TVS surge path & HV milled slots"),
     ("phase8_adversarial_review", "Independent adversarial review, 2nd-model critique & mutation test"),
     ("phase9_fab_package", "Final DRC, SHA-256 manifest, CPL/BOM/DFT & fab EQ diff"),
     ("phase10_bench_bringup", "Virtual board (or NA) & bench first-power bring-up"),

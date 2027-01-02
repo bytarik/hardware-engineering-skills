@@ -38,6 +38,8 @@ For round 5 the description was completed from the datasheets (24 formulas, 10 s
 - **Eight part values had to be rewritten first** (`1.5 Milliohm`, `10pf`, part numbers instead of values). With the original text the tool read `1.5 Milliohm` as 1.5 megaohm and printed two false violations.
 - **On the board without a fault** it printed one false violation (two pads that share the name `REF**`) and one that looks real: the surge clamp lets 29 V through to 25 V capacitors.
 
+Version 1.4.0 corrects what this round showed: the three misses, the false alarm, and the part values it could not read. With a description that uses the new fields, two of the three misses are violations on the same board, and the third is called an overvoltage. That is a repair, not a score. No blind round has been run on 1.4.0.
+
 The untouched boards of rounds 1 to 6 produced no false violation. One violation on the vehicle board is real: the current-limit resistor of a power switch was chosen from the typical curve (1.16 A planned, 1.09 A guaranteed).
 
 Between the rounds the gaps were closed and limits from the datasheets were added to the two board descriptions, so a fault of a kind seen before is easier. Counting only kinds of faults that round 1 did not contain, round 2 found **7 of 11**. In round 3, 16 of the 19 faults were of kinds seen before, and **1 of the 3** new kinds was found. Round 3 was not planned: a second run of picker B was opened only after the rules of round 2 were finished, which makes it a fair test of them, but a small one.
@@ -46,9 +48,9 @@ Between the rounds the gaps were closed and limits from the datasheets were adde
 
 | Fault | Round | Why |
 |---|---|---|
-| Inductor of a four-switch buck-boost that saturates | 7 | This converter type is not calculated; the formula in the description compared with a fixed number instead of the limit of the part |
-| 3.3 V regulator with its input on the 12 V rail | 7 | Reported only as a difference between description and netlist. The check stops there and does not compare the new rail with the 6 V limit |
-| Freewheel diode of a pump output removed | 7 | The diodes stood in a block "not calculated, because ...". Nothing says that the output needs one |
+| Inductor of a four-switch buck-boost that saturates | 7 | This converter type was not calculated; the formula in the description compared with a fixed number instead of the limit of the part. Block type `buck_boost` added after the round |
+| 3.3 V regulator with its input on the 12 V rail | 7 | Reported only as a difference between description and netlist. The check stopped there. It compares the new rail with the limit of the part now |
+| Freewheel diode of a pump output removed | 7 | The diodes stood in a block "not calculated, because ...", and nothing said that the output needs one. A load can be declared `inductive` now |
 | Electrolytic input capacitor the wrong way round | 6 | No rule looked at the poles of a capacitor. `cap-reversed` added after the round |
 | Current shunts of 0.125 W that turn 0.26 W into heat | 6 | The current and the rating had been entered, and the tool skipped resistors with four connections without saying so. An error of the tool, corrected after the round |
 | MISO and MOSI of the position sensor crossed | 6 | USB and I2C had such a rule, SPI did not. `spi-crossed` added after the round |

@@ -56,7 +56,7 @@ All commands with examples: [09-commands.md](../skills/pcb-design/references/09-
 | `gerber_audit.py` | Finds unmasked vias inside soldered pads in the released Gerber X2 + Excellon package and rates them by hole/solder volume |
 | `netlist_rules.py` | Finds wiring mistakes with no input but the netlist: reversed diodes and FETs, open gates, chips without a supply, swapped buses, USB data lines and CC, SPI data lines, electrolytic capacitors the wrong way round, bootstrap, floating enable pins, plugs that do not fit the other board, and voltage limits. Prints its coverage. It sees wiring, not values or heat, so it does not replace `intent_check.py` |
 | `copper_solver.py` | Current flow in pours, tracks, and vias: voltage drop, the hardest-working via, and local current density, with a grid error band |
-| `board_graph.py` (+ `bg_checks.py`, `bg_design.py`, `bg_physics.py`, `bg_postlayout.py`) | Solves the whole board from netlist, datasheet limits, and layout: rail voltages and currents, part stress, pin levels and back-feed, ripple, temperature, copper, voltage spacing, and single faults. Repeats your own hand calculations, stored as formulas, whenever a part changes. Cross-checked with `ngspice`. [What goes in](../skills/pcb-design/assets/board-graph-schema.md) |
+| `board_graph.py` (+ `bg_buckboost.py`, `bg_checks.py`, `bg_design.py`, `bg_physics.py`, `bg_postlayout.py`) | Solves the whole board from netlist, datasheet limits, and layout: rail voltages and currents, part stress, pin levels and back-feed, ripple, temperature, copper, voltage spacing, and single faults. Repeats your own hand calculations, stored as formulas, whenever a part changes. Cross-checked with `ngspice`. [What goes in](../skills/pcb-design/assets/board-graph-schema.md) |
 | `run_checks.py` | Checks a project folder without a config, strict DRC included: one board or several, finished or half drawn (it says what stage it is in and what comes next), KiCad 5 to 10. Or runs a JSON list of checks; one verdict plus JSON and SARIF reports |
 | `assembly_prep.py` | JLCPCB `cpl-fix` (rotation/centroid offset, orientation audit CSV, inch-scale trap rejection) and `lcsc-check` (live API or `--mock-json`) |
 | `datasheet_lookup.py` | Offline canonical OCM datasheet/errata/PCN URL builder & 4-region distributor/search-query generator (`urls` and `bom-plan`) |
@@ -86,7 +86,7 @@ All commands with examples: [09-commands.md](../skills/pcb-design/references/09-
 | 4 | `phase4_placement_mech` | Placement, pin proximity, density, mounting-hole/lug/antenna keepouts, MLCC stress |
 | 5 | `phase5_power_thermal` | Solid GND, thermal vias, islands/necks, PDN `Z_target`, trace drop, `T_J` / `R_theta` |
 | 6 | `phase6_routing_physics` | 5-step routing order, Kelvin sensing, diff skew + package flight-time, `input.sha256` lock |
-| 7 | `phase7_emc_esd` | 18-category / 44-rule EMC pre-screen, CISPR 32 / FCC / IEC 61000-4-x, TVS & HV creepage |
+| 7 | `phase7_emc_esd` | EMC checklist in 18 groups, partly by script, CISPR 32 / FCC / IEC 61000-4-x, TVS & HV creepage |
 | 8 | `phase8_adversarial_review` | Fresh independent reviewer (`designer != reviewer`), adversarial critique, mutation testing |
 | 9 | `phase9_fab_package` | DRC summary, Gerber/ODB++/IPC-2581/IPC-D-356A, BOM/CPL parity, DFT/NPI, SHA-256 manifest |
 | 10 | `phase10_bench_bringup` | Virtual board/ELF tests *(or `NA` if bare hardware)* + safety & thermal bench bring-up |

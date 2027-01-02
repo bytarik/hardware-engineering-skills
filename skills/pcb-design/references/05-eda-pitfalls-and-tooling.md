@@ -120,7 +120,7 @@ An agent without a graphical editor can write a complete KiCad project. One file
   - `scripts/validate_skill.py` — Agent Skills package integrity, symlink, link-parser, and Python syntax validator.
   - `scripts/run_tests.py` — Full regression suite with hand-computed assertions; run after every skill edit.
 - **Complementary open-source tools (verify version, commit, and license before installing):**
-  1. `github.com/aklofas/kicad-happy` (`analyze_emc.py`): 18-category / 44-rule analytical EMC pre-check.
+  1. `github.com/aklofas/kicad-happy` (`analyze_emc.py`): analytical EMC pre-check with 44 rules in 18 groups.
   2. `github.com/daishuge/pcb-skill`: Netlist intent assertion workflow + raw Gerber/drill inspection.
   3. `github.com/Keitark/pcba-design-skills`: Gate state-machine & hash-locked manifest concepts.
   4. `github.com/John-owo/pcb-agent-workflow` (`pixel_compare.py`): Pixel-level EQ / fab-file diffing.

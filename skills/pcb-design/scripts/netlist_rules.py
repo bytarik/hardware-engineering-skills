@@ -134,7 +134,11 @@ def part_kind(ref: str, value: str, footprint: str, about: str, names: list[str]
     letters = (re.match(r"[A-Za-z_+-]*", ref) or [""])[0].upper().strip("_+-")
     if letters in ("CN", "CON", "CONN", "TB"):
         return "J"
+    if re.fullmatch(r"R_?(SENSE|SNS|SHUNT|SH|CS)(_\w*)?", letters):
+        return "R"
     body = footprint.split(":")[-1]
+    if letters in ("U", "D") and len(names) in (2, 3, 4) and {re.sub(r"_?\d+$", "", n.upper()).replace("ANODE", "A").replace("CATHODE", "K") for n in names} in ({"A", "K"}, {"A", "C"}):
+        return "D"  # a rectifier that somebody numbered as a chip
     if letters in USUAL:
         return "J" if letters == "U" and re.search(r"AMASS|(^|_)(XT|MR|MT)(30|60|90)|JST|TerminalBlock" + (r"|Pin(Header|Socket)" if len(names) <= 4 else ""), body, re.I) and not CHIP_BODY.search(body) else letters  # a battery plug that somebody numbered as a chip
     if letters in ("IC", "ASIC"):
@@ -160,8 +164,13 @@ def part_kind(ref: str, value: str, footprint: str, about: str, names: list[str]
     return "" if NO_RULE.search(text) else "U" if pads >= 5 and CHIP_BODY.search(text) else ""
 
 
+OHM_WORDS = tuple((re.compile(rf"(?<![A-Za-z]){word}[- ]?ohms?\b", re.I), letter) for word, letter in (("milli", "m"), ("micro", "u"), ("kilo", "k"), ("mega?", "M")))
+
+
 def ohms(value: str) -> float | None:
-    """Parse 4k7, 4.7k, 4,7k, 0R1, R001, 330, 1M, 10 kOhm, milliohms (10m, 50mR, 10m5), and microohms (300u). Returns 0.0 for jumpers."""
+    """Parse 4k7, 4.7k, 4,7k, 0R1, R001, 330, 1M, 10 kOhm, 1.5 Milliohm, milliohms (10m, 50mR, 10m5), and microohms (300u). Returns 0.0 for jumpers."""
+    for word, letter in OHM_WORDS:
+        value = word.sub(f"{letter}ohm", value)
     value = re.sub(r"^\s*R(?=\d+(\.\d+)?\s*[kKM](\d|\W|$))", "", value)  # R10k is 10k, R10 is 0.1 ohm
     v = value.strip().replace(",", ".").replace("\u2126", "").replace("\u03a9", "")
     mult = {"R": 1.0, "r": 1.0, "K": 1e3, "k": 1e3, "M": 1e6, "m": 1e-3, "u": 1e-6, "\u00b5": 1e-6, "\u03bc": 1e-6, "": 1.0}  # M = mega, m = milli
@@ -169,8 +178,10 @@ def ohms(value: str) -> float | None:
         return float(f"0.{m[1]}")
     if m := re.match(r"(\d+)([RrKkMmu\u00b5\u03bc])(\d+)(?![\d.])", v):
         return float(f"{m[1]}.{m[3]}") * mult[m[2]]
-    if m := re.match(r"(\d+(?:\.\d+)?)\s*([RrKkMmu\u00b5\u03bc]?)", v):
-        return float(m[1]) * mult[m[2]]
+    if m := re.match(r"(\d+(?:\.\d+)?)\s*([RrKkMmu\u00b5\u03bc]?|U(?=\s*ohm))", v, re.I if re.search(r"\dU\s*ohm", v, re.I) else 0):
+        return float(m[1]) * mult.get(m[2], 1e-6)
+    if m := re.search(r"(?<![\w.])(\d+(?:\.\d+)?)\s*([kKMmu\u00b5\u03bc]?)\s*ohms?\b", v, re.I):  # behind a part number: 'RLP25 5mohm'
+        return float(m[1]) * mult.get(m[2], 1e-6)
     return None
 
 
@@ -656,7 +667,7 @@ def check_unfed(d: Netlist):
     found = []
     for ref in sorted(d.value, key=lambda r: (len(r), r)):
         if d.is_a(ref, "U"):
-            for net in {n for n, fn, t in d.pins[ref].values() if re.fullmatch(r"[ADP]?V(CC|DD|IN|BAT|SUP)\w*|V(S|M|INA)|V\+", fn, re.I) and not t.startswith(("output", "power_out")) and not d.is_gnd(n)}:
+            for net in sorted({n for n, fn, t in d.pins[ref].values() if re.fullmatch(r"[ADP]?V(CC|DD|IN|BAT|SUP)\w*|V(S|M|INA)|V\+", fn, re.I) and not t.startswith(("output", "power_out")) and not d.is_gnd(n)}):
                 rest = [r for r, *_ in d.net[net] if r != ref and not d.is_a(r, "TP")]
                 if rest and all(d.is_a(r, "C") for r in rest):
                     found.append(f"{ref} " + "/".join(sorted({fn for n, fn, _ in d.pins[ref].values() if n == net})))

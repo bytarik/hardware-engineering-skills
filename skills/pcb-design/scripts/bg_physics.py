@@ -7,15 +7,18 @@ Never silently passes if SPICE is unavailable (returns UNCHECKABLE unless explic
 from __future__ import annotations
 
 import ctypes
+import functools
 import glob
 import math
 import os
 import re
 import sys
+import threading
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from bg_buckboost import COIL_TYPES, behind_shunt, buck_boost_dynamics, buck_boost_legs, transistors
 from bg_checks import NO_DRAW, _block_v_range, _boost_loss_w, _node_limits, is_sink, led_amps, solve_power_network
 from netlist_rules import Uncheckable, is_ground, ohms, short
 
@@ -83,6 +86,9 @@ def find_libngspice() -> str | None:
     return None
 
 
+_NG_LOCK = threading.Lock()
+
+
 def _init_ngspice() -> Any:
     global _NG_LIB, _NG_CBS
     if _NG_LIB is not None:
@@ -107,6 +113,16 @@ def _init_ngspice() -> Any:
     return lib
 
 
+def _one_at_a_time(run: Any) -> Any:
+    """ngspice keeps its circuit in global memory: a second call while one is running crashes the process."""
+    @functools.wraps(run)
+    def locked(*args: Any) -> Any:
+        with _NG_LOCK:
+            return run(*args)
+    return locked
+
+
+@_one_at_a_time
 def run_spice_real(netlist_text: str, vectors: list[str]) -> dict[str, list[float]]:
     """Run a SPICE netlist in libngspice and extract real vectors."""
     lib = _init_ngspice()
@@ -130,6 +146,7 @@ def run_spice_real(netlist_text: str, vectors: list[str]) -> dict[str, list[floa
     return out
 
 
+@_one_at_a_time
 def run_spice_ac_peak(netlist_text: str, vector: str) -> float:
     """Run an AC sweep in libngspice and return max |vector|."""
     lib = _init_ngspice()
@@ -187,11 +204,12 @@ def _output_capacitance_f(g: BoardGraph, b: dict[str, Any], out_net: str, f_hz: 
     """
     caps: list[tuple[float, float]] = []
     blind: list[str] = []
-    for t in g.nets[out_net].terminals:
+    here = behind_shunt(g, out_net)
+    for t in (t for n in here for t in g.nets[n].terminals):
         cn = g.nodes[t.ref]
         if not cn.is_a("C") or not cn.ends:
             continue
-        if not any(g.is_gnd_net(x) for x in cn.other_nets(out_net)):
+        if not any(g.is_gnd_net(x) for x in cn.ends) or not any(x in here for x in cn.ends):
             continue
         nom, c = _marked_and_effective_f(g, cn)
         if c <= 0:
@@ -213,7 +231,7 @@ def _check_min_cout(g: BoardGraph, b: dict[str, Any], out_net: str, add) -> None
     need = g.nodes[b["ic"]].limits.get("c_out_min_uf")
     if need is None:
         return
-    caps = [_marked_and_effective_f(g, g.nodes[t.ref]) for t in g.nets[out_net].terminals if g.nodes[t.ref].is_a("C") and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(out_net))]
+    caps = [_marked_and_effective_f(g, g.nodes[t.ref]) for n in behind_shunt(g, out_net) for t in g.nets[n].terminals if g.nodes[t.ref].is_a("C") and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(n))]
     marked, have = (1e6 * sum(c[k] for c in caps) for k in (0, 1))
     text = f"{short(out_net)} has {marked:.3g} uF marked and {have:.3g} uF effective, {b['ic']} needs at least {float(need):g} uF to stay stable"
     if marked < float(need):
@@ -472,6 +490,12 @@ def check_c5_dynamics_spice(
                     f_rhp = (vmin / i_o) * (1.0 - duty) ** 2 / (2.0 * math.pi * ind) / 1e3
                     add("INFO", name, "boost-rhp-zero", f"right-half-plane zero at {f_rhp:.1f} kHz: loop crossover must stay well below it")
 
+            elif bt == "buck_boost":
+                dyn_count += 1
+                if out_i(b, True) <= 0:
+                    raise Uncheckable("no load current: give current_a or add the load blocks on its output")
+                buck_boost_dynamics(g, b, out_i(b, False), out_i(b, True), sum(nom_cap_by_net.get(n, 0.0) for n in behind_shunt(g, g.resolve_net(str(b["out"])))), add)
+
             elif bt == "linear":
                 _check_min_cout(g, b, g.resolve_net(str(b["out"])), add)
                 dyn_count += g.nodes[b["ic"]].limits.get("c_out_min_uf") is not None
@@ -617,7 +641,7 @@ def check_c5_dynamics_spice(
                 bt = blk["type"]
                 in_n = _spice_node(g.resolve_net(str(blk["in"])), nmap, g)
                 out_n = _spice_node(net, nmap, g)
-                if bt in ("buck", "boost", "linear"):
+                if bt in ("buck", "boost", "buck_boost", "linear"):
                     vreg = c1["volts"][net]
                     bidx += 1
                     sp_lines.append(f"vreg{bidx} {out_n} 0 {vreg:.9g}")
@@ -626,7 +650,7 @@ def check_c5_dynamics_spice(
                     if float(blk.get("current_a") or 0.0) > c1["amps"].get(net, 0.0):
                         sp_lines.append(f"iown{bidx} {out_n} 0 {float(blk['current_a']) - c1['amps'].get(net, 0.0):.9g}")
                     p_loss = c1["loss_by_block"].get(blk["name"], 0.0)
-                    if bt in ("buck", "boost"):
+                    if bt in COIL_TYPES:
                         sp_lines.append(f"bconv{bidx} {in_n} 0 i=({vreg:.9g}*{amps_here}+{p_loss:.9g})/v({in_n})")
                     else:
                         iq = float((g.nodes[blk["ic"]].limits.get("iq_ma") if blk.get("ic") in g.nodes else 0) or 0) / 1e3
@@ -768,6 +792,11 @@ def check_c6_electro_thermal(g: BoardGraph, include_copper: bool = False) -> Che
             lim = g.nodes[b["ic"]].limits
             if (rth := _eff_rth(lim, grouped)) and lim.get("tj_max"):
                 thermal_refs[b["ic"]] = (name, lim, rth)
+        elif bt == "buck_boost":
+            for r in [b.get("ic"), *transistors(buck_boost_legs(g, b))]:
+                lim = g.nodes[r].limits if r in g.nodes else {}
+                if (rth := _eff_rth(lim, grouped)) and lim.get("tj_max"):
+                    thermal_refs[r] = (name, lim, rth)
         elif bt in ("series", "switch") and b.get("part") in g.nodes:
             for r in (x for x in g.twins(b) if x in g.nodes):
                 lim = g.nodes[r].limits
@@ -788,7 +817,9 @@ def check_c6_electro_thermal(g: BoardGraph, include_copper: bool = False) -> Che
 
     for b in g.blocks:
         refs = [b.get(k) for k in ("ic", "high", "low")] + list(b.get("high_fets") or []) + list(b.get("low_fets") or [])
-        if b["type"] in ("buck", "boost", "linear", "switch", "half_bridge", "three_phase_bridge"):
+        if b["type"] == "buck_boost":
+            refs += transistors(buck_boost_legs(g, b))
+        if b["type"] in ("buck", "boost", "buck_boost", "linear", "switch", "half_bridge", "three_phase_bridge"):
             for r in dict.fromkeys(x for x in refs + g.twins(b) if x and x not in thermal_refs):
                 add("MISSING", b["name"], "thermal-data", f"{r}: tj_max and rth_ja (or rth_jc + rth_sa) are needed; its temperature is not judged")
         elif b["type"] == "series" and b.get("part") in g.nodes and b["part"] not in thermal_refs:

@@ -10,6 +10,7 @@ import re
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
+from bg_buckboost import behind_shunt, buck_boost_point, buck_boost_stress
 from netlist_rules import (
     PORT_PIN,
     Netlist,
@@ -1158,7 +1159,7 @@ def solve_power_network(
     feeds |= from_pin
     makers: dict[str, dict[str, Any]] = {}
     for b in g.blocks:
-        if b.get("out") and b["type"] in ("buck", "boost", "linear", "series", "filter", "switch"):
+        if b.get("out") and b["type"] in ("buck", "boost", "buck_boost", "linear", "series", "filter", "switch"):
             makers.setdefault(g.resolve_net(str(b["out"])), b)
 
     # First verify acyclic current tree and collect peak/continuous demands
@@ -1214,6 +1215,9 @@ def solve_power_network(
             vout_hi = _block_v_range(g, str(b["out"]))[1]
             ic_w, l_w, _ = _boost_loss_w(g, b, i, lo, sum(_block_v_range(g, str(b["out"]))) / 2, rds_map.get(b["ic"]))
             return (vout_hi * i + ic_w + l_w) / lo
+        if bt == "buck_boost":
+            lo, vout = _block_v_range(g, str(b["in"]))[0], _block_v_range(g, str(b["out"]))
+            return (vout[1] * i + buck_boost_point(g, b, i, lo, sum(vout) / 2, rds_map)["total"]) / lo
         iq = float((g.nodes[b["ic"]].limits.get("iq_ma") if b.get("ic") in g.nodes else 0) or 0) / 1e3
         return i + iq
 
@@ -1259,7 +1263,7 @@ def solve_power_network(
                     continue
                 bt = b["type"]
                 i = max(amps[net], float(b.get("current_a") or 0.0))
-                if bt in ("buck", "boost", "linear"):
+                if bt in ("buck", "boost", "buck_boost", "linear"):
                     src = g.resolve_net(str(b["in"]))
                     drop = amps[src] * float(g.nets[src].parasitics.get("r_mohm_total") or 0.0) / 1e3 if include_copper_parasitics and src in feeds else 0.0
                     volts[net] = reachable_out(b, volts.get(src, _block_v_range(g, src)[corner]) - drop, i)
@@ -1329,6 +1333,11 @@ def solve_power_network(
                     loss_by_block[b["name"]] = ic_w + l_w
                     ic_loss_by_ref[b["ic"]] = ic_w
                     fresh[in_net] += (volts[out_net] * i + ic_w + l_w) / vin
+                elif bt == "buck_boost":
+                    at = buck_boost_point(g, b, i, vin, volts[out_net], rds_map)
+                    loss_by_block[b["name"]] = at["total"]
+                    ic_loss_by_ref.update(at["parts"])
+                    fresh[in_net] += (volts[out_net] * i + at["total"]) / vin
                 else:
                     iq = float((g.nodes[b["ic"]].limits.get("iq_ma") if b.get("ic") in g.nodes else 0) or 0) / 1e3
                     b_loss = (vin - volts[out_net]) * i + vin * iq
@@ -1509,7 +1518,7 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
         if not fb or fb == out_net:
             return
         rs = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and g.nodes[t.ref].ends]
-        top = [ohms(g.nodes[r].value) for r in rs if out_net in g.nodes[r].other_nets(fb)]
+        top = [ohms(g.nodes[r].value) for r in rs if set(behind_shunt(g, out_net)) & set(g.nodes[r].other_nets(fb))]
         low = [ohms(g.nodes[r].value) for r in rs if any(g.is_gnd_net(x) for x in g.nodes[r].other_nets(fb))]
         if p.get("vref") is None:
             add("MISSING", name, "missing-vref", f"{ic}: vref required (feedback pin is on divider)")
@@ -1523,11 +1532,28 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
             if v1 < vmin or v2 > vmax:
                 add("VIOLATION", name, "fb-divider", f"{'/'.join(rs)} sets [{v1:.2f}, {v2:.2f}] V outside [{vmin:g}, {vmax:g}] V")
 
+    def check_enable(b: dict[str, Any], lo: float) -> None:
+        """EN/UVLO divider threshold against the lowest input voltage."""
+        ic = b["ic"]
+        p, en = g.nodes[ic].limits, g.nodes[ic].pin_net(r"(EN|ENABLE|RUN|SHDN|UVLO)\d?(/.*)?")
+        in_net = g.resolve_net(str(b["in"]))
+        if not en:
+            return
+        up = [t.ref for t in g.nets[en].terminals if g.nodes[t.ref].is_a("R") and in_net in g.nodes[t.ref].other_nets(en)]
+        dn = [t.ref for t in g.nets[en].terminals if g.nodes[t.ref].is_a("R") and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(en))]
+        if len(up) == 1 and len(dn) == 1 and (r1 := ohms(g.nodes[up[0]].value)) and (r2 := ohms(g.nodes[dn[0]].value)):
+            if p.get("ven_rise_v") is None:
+                add("MISSING", b["name"], "missing-ven", f"{ic}: ven_rise_v needed for EN divider {up[0]}/{dn[0]}")
+            else:
+                v_start = parse_range(p["ven_rise_v"])[1] * (1.0 + r1 * (1.0 + r_tol_of(b)) / (r2 * (1.0 - r_tol_of(b))))
+                if v_start > lo:
+                    add("VIOLATION", b["name"], "uvlo-too-high", f"{up[0]}/{dn[0]} starts {ic} at {v_start:.1f} V > V_in,min {lo:g} V")
+
     blocks_checked = 0
     for b in selected:
         bt, name = b["type"], b["name"]
         try:
-            if bt in ("buck", "boost", "linear", "series", "filter") and b.get("out") and out_i(b, True) <= 0:
+            if bt in ("buck", "boost", "buck_boost", "linear", "series", "filter") and b.get("out") and out_i(b, True) <= 0:
                 raise Uncheckable("no load current: give current_a or add the load blocks on its output")
             if bt in ("half_bridge", "three_phase_bridge") and (b.get("current_a") is None or b.get("fsw_khz") is None):
                 raise Uncheckable("current_a and fsw_khz are required for a bridge")
@@ -1601,19 +1627,13 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                     ]
                     if rated_caps:
                         _limit_check(add, name, "cap-ripple-current", f"{short(rnet)} {cap_label}", i_req, sum(rated_caps), "A")
-                # EN/UVLO divider threshold vs V_in,min
-                en = g.nodes[ic].pin_net(r"(EN|ENABLE|RUN|SHDN|UVLO)\d?(/.*)?")
-                in_net = g.resolve_net(str(b["in"]))
-                if en:
-                    up = [t.ref for t in g.nets[en].terminals if g.nodes[t.ref].is_a("R") and in_net in g.nodes[t.ref].other_nets(en)]
-                    dn = [t.ref for t in g.nets[en].terminals if g.nodes[t.ref].is_a("R") and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(en))]
-                    if len(up) == 1 and len(dn) == 1 and (r1 := ohms(g.nodes[up[0]].value)) and (r2 := ohms(g.nodes[dn[0]].value)):
-                        if p.get("ven_rise_v") is None:
-                            add("MISSING", name, "missing-ven", f"{ic}: ven_rise_v needed for EN divider {up[0]}/{dn[0]}")
-                        else:
-                            v_start = parse_range(p["ven_rise_v"])[1] * (1.0 + r1 * (1.0 + r_tol_of(b)) / (r2 * (1.0 - r_tol_of(b))))
-                            if v_start > lo:
-                                add("VIOLATION", name, "uvlo-too-high", f"{up[0]}/{dn[0]} starts {ic} at {v_start:.1f} V > V_in,min {lo:g} V")
+                check_enable(b, lo)
+
+            elif bt == "buck_boost":
+                blocks_checked += 1
+                buck_boost_stress(g, b, out_i(b, False), out_i(b, True), _limit_check, add, lambda net: [
+                    float(g.nodes[t.ref].limits["i_rms_max_a"]) for n in behind_shunt(g, net) for t in g.nets[n].terminals if g.nodes[t.ref].is_a("C") and g.nodes[t.ref].limits.get("i_rms_max_a") is not None and any(g.is_gnd_net(x) for x in g.nodes[t.ref].ends)])
+                check_enable(b, _block_v_range(g, str(b["in"]))[0])
 
             elif bt == "boost":
                 blocks_checked += 1
@@ -1773,7 +1793,7 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                         if float(p["vc_max"]) > v_min_prot:
                             add("VIOLATION", name, "tvs-clamp-too-high",
                                 f"{ref} clamps at V_C={p['vc_max']:g} V > {ref_min} {'v_abs_max' if g.nodes[ref_min].limits.get('v_abs_max') else 'vds_max'} {v_min_prot:g} V" + (f", also {', '.join(others[:6])}" if others else ""))
-            if bt in ("buck", "boost", "linear"):
+            if bt in ("buck", "boost", "buck_boost", "linear"):
                 check_feedback(b)
         except Uncheckable as exc:
             add("UNCHECKABLE", name, "stress-input", str(exc))

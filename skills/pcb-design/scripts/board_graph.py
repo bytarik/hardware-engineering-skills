@@ -25,18 +25,19 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from bg_buckboost import COIL_TYPES, buck_boost_legs, chip_role, guess_rails, transistors, wiring_faults
 from netlist_rules import GROUND, Netlist, Uncheckable, _xml_flag, array_parts, fet_type, is_ground, ohms, part_kind, plain_name, read_xml, short
 
 SCHEMA_VERSION = 1
 
 VALID_STAGES = ("schematic", "layout_locked", "verified")
 VALID_BLOCK_TYPES = (
-    "buck", "boost", "linear", "series", "switch",
+    "buck", "boost", "buck_boost", "linear", "series", "switch",
     "half_bridge", "three_phase_bridge", "filter", "clamp",
     "load", "led", "mcu", "interface", "sensor", "analog", "other",
 )
 VALID_NODE_KINDS = (
-    "ic", "regulator_buck", "regulator_boost", "regulator_linear",
+    "ic", "regulator_buck", "regulator_boost", "regulator_buck_boost", "regulator_linear",
     "mosfet_n", "mosfet_p", "diode", "tvs", "fuse", "inductor", "bead",
     "capacitor", "resistor", "crystal", "connector", "sensor", "switch",
     "thermistor", "other",
@@ -62,6 +63,8 @@ BUILTIN_LOGIC_FAMILIES: dict[str, dict[str, float | bool]] = {
 BLOCK_LIMIT_NEEDS: dict[str, tuple[str, ...]] = {
     "buck": ("vin_min", "vin_max", "iout_max", "ilim_min", "fsw_khz", "rds_hs_mohm", "rds_ls_mohm", "tj_max", "rth_ja"),
     "boost": ("vin_min", "vin_max", "iout_max", "ilim_min", "fsw_khz", "rds_ls_mohm", "tj_max", "rth_ja"),
+    "buck_boost": ("vin_min", "vin_max", "ilim_min", "fsw_khz", "tj_max", "rth_ja"),
+    "buck_boost_chip": ("vin_min", "vin_max", "iout_max", "ilim_min", "fsw_khz", "rds_hs_mohm", "rds_ls_mohm", "tj_max", "rth_ja"),
     "inductor": ("isat_a", "irms_a", "dcr_mohm"),
     "linear": ("vin_max", "vdo_v", "iout_max", "tj_max", "rth_ja"),
     "series": ("i_max_a",),
@@ -101,12 +104,12 @@ KNOWN_FIELDS: dict[str, set[str]] = {
     "critical_loops": set("name pins max_l_nh di_dt_a_ns".split()),
     "block": set("name type stage sheet parts ports critical_loops evidence reason source ic part l high low high_fets low_fets in out "
                  "low_side parallel unbalance current_a peak_a bus_current_a fsw_khz t_dead_ns stall_worst_case overshoot_v vgs_drive_v "
-                 "gate_supply_max_ma thermal_group_rth_c_per_w protects r duty r_tol ripple_max_mv startup_load_a damping_ohm damping_c_uf".split()),
+                 "inductive active_clamp gate_supply_v gate_supply_max_ma thermal_group_rth_c_per_w protects r duty r_tol ripple_max_mv startup_load_a damping_ohm damping_c_uf".split()),
 }
 
 # Questions no check here can answer. Each needs an evidence file or a reasoned "NA: ...".
 OPEN_QUESTIONS: dict[str, tuple[str, ...]] = {
-    "buck": ("stability",), "boost": ("stability",), "linear": ("stability",),
+    "buck": ("stability",), "boost": ("stability",), "buck_boost": ("stability",), "linear": ("stability",),
     "switch": ("turn-off",), "half_bridge": ("turn-off",), "three_phase_bridge": ("turn-off",),
 }
 BOARD_QUESTIONS = {
@@ -135,10 +138,20 @@ def unknown_fields(where: str, data: Any, group: str) -> list[str]:
     return out
 
 
+SI_WORDS = tuple((re.compile(rf"(?<![A-Za-z]){word}[- ]?{unit}s?\b", re.I), letter + unit[0].upper())
+                 for word, letter in (("pico", "p"), ("nano", "n"), ("micro", "u"), ("milli", "m")) for unit in ("farad", "henry"))
+
+
 def parse_si(value: str, unit: str) -> float | None:
     """Parse engineering values: '2,2uF 100V' -> 2.2e-6, '4n7' -> 4.7e-9, '10UF' and 'X7R 10uF' -> 1e-5, '1F 5.5V' -> 1.0."""
     v = value.strip().replace(",", ".")
-    scale = lambda p: UNIT_SCALE.get(p if p == "m" else p.lower()) if p != "M" else None  # 'MF' is read as milli by some, micro by others
+    for word, letter in SI_WORDS:
+        v = word.sub(letter, v)
+    if unit == "F":  # '10pf'; 'mf' and 'MF' are read as milli by some, micro by others
+        v = re.sub(r"(?<=\d)(\s*)([pnuPNU\u00b5\u03bc])f(?![A-Za-z])", r"\1\2F", v)
+    elif unit == "H":
+        v = re.sub(r"(?<=\d)(\s*)([nmuNU\u00b5\u03bc])h(?![A-Za-z])", r"\1\2H", v)
+    scale = lambda p: UNIT_SCALE.get(p if p == "m" else p.lower()) if p != "M" else None
     if m := re.match(r"(\d+)([pnumPNU\u00b5\u03bc])(\d+)", v):
         return float(f"{m[1]}.{m[3]}") * scale(m[2])
     m = re.search(rf"(?<![\w.])(\d+(?:\.\d+)?)\s*([pnumPNUM\u00b5\u03bc]?){unit}(?![A-Za-z])", v) or re.match(r"(\d+(?:\.\d+)?)\s*([pnumPNU\u00b5\u03bc])(?![A-Za-z])", v)
@@ -503,6 +516,10 @@ class BoardGraph:
             for key, val in cn.limits.items():  # a negative time or charge, or 90 for 90 %, would erase a loss without a trace
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 0:
                     wrong.append(f"nodes.{ref}.limits.{key} cannot be negative (got {val!r})")
+            for key, rule, good in (("fsw_khz", "above 0", lambda x: x > 0), ("tol", "a fraction below 1", lambda x: x < 1)):
+                val = cn.limits.get(key)
+                if any(isinstance(x, (int, float)) and not isinstance(x, bool) and not good(x) for x in (val if isinstance(val, list) else [val])):
+                    wrong.append(f"nodes.{ref}.limits.{key} must be {rule} (got {val!r})")
             if cn.limits.get("efficiency") is not None and not 0.0 < float(cn.limits["efficiency"]) < 1.0:
                 wrong.append(f"nodes.{ref}.limits.efficiency must be a fraction between 0 and 1 (got {cn.limits['efficiency']!r})")
         for b in self.blocks:
@@ -521,7 +538,10 @@ class BoardGraph:
             raise Uncheckable("; ".join(wrong))
 
     def coil_of(self, block: dict[str, Any]) -> tuple[str, str, str] | None:
-        """Find the buck/boost inductor attached to the IC's switch pin: (inductor_ref, sw_net, other_net)."""
+        """Find the converter inductor attached to the IC's switch pin: (inductor_ref, sw_net, other_net)."""
+        if block.get("type") == "buck_boost":
+            leg = buck_boost_legs(self, block)
+            return (leg["coil"], leg["sw_in"], leg["sw_out"]) if leg else None
         ic = block.get("ic")
         if not ic or ic not in self.nodes:
             return None
@@ -530,7 +550,7 @@ class BoardGraph:
             return None
         for t in self.nets[sw].terminals:
             if t.ref != ic and self.nodes[t.ref].is_a("L"):
-                others = self.nodes[t.ref].other_nets(sw)
+                others = sorted(self.nodes[t.ref].other_nets(sw), key=self.is_gnd_net)  # a grounded shield or mounting pad is not the other end
                 if others:
                     return t.ref, sw, others[0]
         return None
@@ -676,14 +696,35 @@ class BoardGraph:
         for key in ("high_fets", "low_fets"):
             for r in b.get(key) or []:
                 found.add(str(r))
-        if b.get("type") in ("buck", "boost") and (hit := self.coil_of(b)):
+        if b.get("type") in COIL_TYPES and (hit := self.coil_of(b)):
             found.add(hit[0])
+        if b.get("type") == "buck_boost":
+            found |= set(transistors(buck_boost_legs(self, b)))
         return found
 
 
 # ---------------------------------------------------------------------------
 # C1: Schema, Netlist Agreement, Datasheet Provenance & Fail-Closed Coverage
 # ---------------------------------------------------------------------------
+
+def _supply_pins(g: BoardGraph, b: dict[str, Any], cn: ComponentNode, add) -> None:
+    """Supply pins of a regulator or switch that sit on another net than the one the block names: what does that net do to the chip?"""
+    try:
+        rail = g.nets[g.resolve_net(str(b["in"]))]
+    except Uncheckable:
+        return
+    fed = {p.net for p in cn.pins.values() if p.kicad_type.startswith("power_in") and not g.is_gnd_net(p.net)}
+    fed = fed or {p.net for p in cn.pins.values() if re.fullmatch(r"(P?V)?IN\d?|VI|VDD|VCC", p.fn, re.I) and not g.is_gnd_net(p.net)}
+    top = next(((float(cn.limits[k]), k) for k in ("vin_max", "v_abs_max") if cn.limits.get(k)), None)
+    for n in sorted(fed - {rail.name}):
+        if not (span := g.nets[n].v_range):
+            continue
+        if top and span[1] > top[0]:  # a second supply pin may have a rating of its own
+            add("REVIEW" if rail.name in fed else "VIOLATION", b["name"], "input-overvoltage", f"{cn.ref} takes its supply from {g.sheet_short(n)}, which reaches {span[1]:g} V, above its {top[1]} of {top[0]:g} V"
+                + (f"; its other supply pin is on {g.sheet_short(rail.name)}, so compare the rating of this one" if rail.name in fed else ""))
+        elif span[0] < -0.3 and rail.name not in fed and (rail.v_range is None or rail.v_range[0] >= -0.3):  # with its own rail in place, this is the negative side of a split supply
+            add("VIOLATION", b["name"], "input-overvoltage", f"{cn.ref} takes its supply from {g.sheet_short(n)}, which goes down to {span[0]:g} V")
+
 
 def check_c1_integrity(
     g: BoardGraph,
@@ -845,6 +886,7 @@ def check_c1_integrity(
     req_fields = {
         "buck": ("ic", "in", "out"),
         "boost": ("ic", "in", "out"),
+        "buck_boost": ("ic", "in", "out"),
         "linear": ("ic", "in", "out"),
         "series": ("part", "in", "out"),
         "switch": ("part", "in"),
@@ -923,6 +965,8 @@ def check_c1_integrity(
                     )
                     if not has_shunt:
                         add("REVIEW", name, "low-side-return", f"low-side switch {prim} has no GND or <1 ohm shunt return on its pins")
+            elif btype == "buck_boost" and transistors(buck_boost_legs(g, b)):
+                ends = []  # the transistors sit on the rails, not the controller
             else:
                 ends = [("in", b.get("in"))] + ([("out", b.get("out"))] if b.get("out") and btype not in ("buck", "boost") else [])
             for side, nname in ends:
@@ -945,6 +989,8 @@ def check_c1_integrity(
                 if named and rnet not in named and rnet in pin_nets:
                     add("VIOLATION", name, "wiring-pin-role",
                         f"{prim} {side}put pin is on {', '.join(sorted(g.sheet_short(x) for x in named))}, not {g.sheet_short(rnet)}")
+            if b.get("in") and cn.is_a("U"):
+                _supply_pins(g, b, cn, add)
             # A MOSFET switch whose body diode points from input to output can never turn off
             if btype == "switch" and b.get("out") and prim in g.nodes and g.nodes[prim].is_a("Q") and g.body_diode_forward(b) is None and {"D", "S"} <= {re.sub(r"\d+$", "", p.fn).upper()[:1] for p in g.nodes[prim].pins.values()}:
                 add("REVIEW", name, "channel-unknown", f"{prim} ({g.nodes[prim].value}): nothing tells an N- from a P-channel part, so the direction of its body diode is not checked; give nodes.{prim}.kind as mosfet_n or mosfet_p")
@@ -957,7 +1003,7 @@ def check_c1_integrity(
                 else:
                     add("VIOLATION", name, "body-diode-bypass", f"{prim}: its body diode conducts from {b['in']} to {b['out']}, so the switch never opens (swap drain and source)")
             # Active-high EN/SHDN tied directly to GND keeps the rail permanently off
-            if btype in ("buck", "boost", "linear", "series"):
+            if btype in ("buck", "boost", "buck_boost", "linear", "series"):
                 for p in cn.pins.values():
                     if re.fullmatch(r"(EN|ENABLE|ON|SHDN|RUN|CE)\d?(/.*)?", p.fn, re.I) and g.is_gnd_net(p.net):
                         add("VIOLATION", name, "enable-grounded",
@@ -986,12 +1032,22 @@ def check_c1_integrity(
                 except Uncheckable:
                     pass
 
+        if btype == "buck_boost" and b.get("ic") in g.nodes and b.get("in") and b.get("out"):
+            try:
+                for lv, rule, text in wiring_faults(g, b, buck_boost_legs(g, b)):
+                    add(lv, name, rule, text)
+            except Uncheckable:
+                pass  # a wrong net name is reported above
+
         # Required datasheet limits & provenance check per block
         check_pairs: list[tuple[str, str]] = []
         if btype in ("buck", "boost", "linear") and b.get("ic"):
             check_pairs.append((b["ic"], btype))
             if btype in ("buck", "boost") and (hit := g.coil_of(b)):
                 check_pairs.append((hit[0], "inductor"))
+        elif btype == "buck_boost" and b.get("ic"):
+            leg = buck_boost_legs(g, b)
+            check_pairs += [(b["ic"], chip_role(leg))] + ([(leg["coil"], "inductor")] if leg else []) + [(r, "half_bridge") for r in transistors(leg)]
         elif btype in ("series", "switch", "clamp") and b.get("part"):
             check_pairs += [(r, btype) for r in (g.twins(b) if btype != "clamp" else [b["part"]])]
         elif btype == "filter" and b.get("l"):
@@ -1042,8 +1098,8 @@ def check_c1_integrity(
                             makers.add(rn)
                     except Uncheckable:
                         pass
-            if b.get("type") in ("buck", "boost") and (hit := g.coil_of(b)):
-                rails.add(hit[1])
+            if b.get("type") in COIL_TYPES and (hit := g.coil_of(b)):
+                rails |= {hit[1], hit[2]}
         makers |= g.pin_feeds()
 
         for r, name in _helper_diodes(g).items():
@@ -1071,7 +1127,8 @@ def check_c1_integrity(
         used |= {r for b in g.blocks if b.get("type") == "led" for r in g.block_members(b)}
         used |= {str(r) for b in g.blocks for k in ("high_fets", "low_fets") for r in b.get(k) or []}
         used |= {r for b in g.blocks if b.get("type") in ("series", "switch") for r in g.twins(b)}
-        used |= {hit[0] for b in g.blocks if b.get("type") in ("buck", "boost") and (hit := g.coil_of(b))}
+        used |= {hit[0] for b in g.blocks if b.get("type") in COIL_TYPES and (hit := g.coil_of(b))}
+        used |= {r for b in g.blocks if b.get("type") == "buck_boost" for r in transistors(buck_boost_legs(g, b))}
         counts = ("load", *LOGIC_BLOCK_TYPES)  # a chip in one of these is covered by the current of the block
         idle_by_block: dict[str, list[str]] = defaultdict(list)
         for r in active:
@@ -1165,7 +1222,9 @@ def _helper_diodes(g: BoardGraph) -> dict[str, str]:
     out: dict[str, str] = {}
     for b in g.blocks:
         fets = g.twins(b) if b.get("type") == "switch" else [str(r) for k in ("high", "low") for r in [b.get(k)] if r] + [str(r) for k in ("high_fets", "low_fets") for r in b.get(k) or []]
-        pairs = [{g.nodes[r].pin_net(r"G\d?|GATE"), g.nodes[r].pin_net(r"S\d?|SOURCE")} for r in fets if r in g.nodes]
+        bridge = transistors(buck_boost_legs(g, b)) if b.get("type") == "buck_boost" else []
+        pairs = [{g.nodes[r].pin_net(r"G\d?|GATE"), g.nodes[r].pin_net(r"S\d?|SOURCE")} for r in [*fets, *bridge] if r in g.nodes]
+        pairs += [{g.nodes[r].pin_net(r"D\d?|DRAIN"), g.nodes[r].pin_net(r"S\d?|SOURCE")} for r in bridge]  # a diode beside the body diode
         for ref, cn in g.nodes.items():
             if cn.is_a("D") and len(cn.ends) == 2 and any(set(cn.ends) == p or _behind_gate_resistor(g, cn.ends, p) for p in pairs):
                 out.setdefault(ref, b["name"])
@@ -1308,7 +1367,7 @@ def _draft_power_path(g: BoardGraph, draft_net: Any, taken: set[str], returns: s
         for t in g.nets[net].terminals:
             cn = g.nodes[t.ref]
             legs = {p.net for p in cn.pins.values() if not re.fullmatch(r"G\d?|GATE", p.fn, re.I)}
-            if cn.ref in taken or any(cn.ref in (*g.twins(b), b.get("l")) for b, _ in found) or len(legs) != 2 or any(g.is_gnd_net(n) or n in returns for n in legs):
+            if cn.ref in taken or any(cn.ref in (*g.twins(b), b.get("l")) for b, _ in found) or len(legs) != 2 or net not in legs or any(g.is_gnd_net(n) or n in returns for n in legs):  # reached by its gate, it carries nothing onward
                 continue
             far = next(n for n in legs if n != net)
             tvs = re.search(r"SM[ABCDF]J|SMF|TVS|P[46]SM|zener|ESD", f"{cn.value} {cn.about}", re.I)
@@ -1380,7 +1439,18 @@ def cmd_draft(args: argparse.Namespace) -> int:
         vin = cn.pin_net(r"P?V?IN\d?|PVIN|VI") or cn.pin_net(r"VCC") or ""  # VCC of a buck is often the output of its own small regulator
         hit = g.coil_of({"type": "buck", "ic": ref})
         vout = cn.pin_net(r"V?OUT\d?|VO")
-        if hit and vin and not g.is_gnd_net(hit[2]):
+        if rails := guess_rails(g, ref):
+            blk = {"name": f"{ref} {cn.value}", "type": "buck_boost", "stage": "schematic", "ic": ref, "in": draft_net(rails[0]), "out": draft_net(rails[1])}
+            leg = buck_boost_legs(g, blk)
+            blocks.append(blk)
+            nodes_spec[ref] = {"kind": "regulator_buck_boost", "source": "", "limits": {**_blank_limits(chip_role(leg)), "vref": None}, "pin_specs": {}}
+            nodes_spec[leg["coil"]] = {"kind": "inductor", "source": "", "limits": _blank_limits("inductor"), "pin_specs": {}}
+            for r in transistors(leg):
+                nodes_spec[r] = {"kind": "mosfet_n", "source": "", "limits": {**_blank_limits("half_bridge"), "vgs_max": None}, "pin_specs": {}}
+            taken |= {ref, leg["coil"], *transistors(leg)}
+            for net in (blk["in"], blk["out"]):
+                nets_spec.setdefault(net, {"class": "power_rail", "v_range": None})
+        elif hit and vin and not g.is_gnd_net(hit[2]):
             in_s, out_s = draft_net(vin), draft_net(hit[2])
             blocks.append({
                 "name": f"{ref} {cn.value}", "type": "buck", "stage": "schematic",
@@ -1792,7 +1862,10 @@ def main() -> int:
     args = ap.parse_args()
     try:
         return args.func(args)
-    except (Uncheckable, OSError, ValueError, KeyError, TypeError) as exc:
+    except KeyError as exc:
+        print(f"UNCHECKABLE: the board graph has no field or part {exc}, and a check needs it")
+        return 2
+    except (Uncheckable, OSError, ValueError, TypeError, ArithmeticError) as exc:
         print(f"UNCHECKABLE: {exc if isinstance(exc, (Uncheckable, OSError)) else repr(exc)}")
         return 2
 

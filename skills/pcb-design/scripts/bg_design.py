@@ -14,6 +14,7 @@ import re
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
+from bg_buckboost import behind_shunt, buck_boost_legs, transistors
 from netlist_rules import GROUND, PORT_PIN, TVS, Netlist, Uncheckable, _i2c_role, ohms, short, switching_pins
 
 if TYPE_CHECKING:
@@ -199,7 +200,7 @@ def check_supplies(g: BoardGraph, add) -> tuple[int, int]:
     """Supply range of chips that no regulator block judges; returns how many were judged, and out of how many."""
     judged, blank = 0, []
     half = 0
-    regulators = {str(b.get("ic")) for b in g.blocks if b.get("type") in ("buck", "boost", "linear")}
+    regulators = {str(b.get("ic")) for b in g.blocks if b.get("type") in ("buck", "boost", "buck_boost", "linear")}
     chips = [cn for _, cn in sorted(g.nodes.items()) if cn.is_a("(U|PS)") and cn.ref not in regulators]
     for cn in chips:
         feeds = [n for n in _feeds(g, cn) if g.nets[n].v_range]
@@ -435,7 +436,9 @@ def check_loose_limits(g: BoardGraph, add, used: set[str]) -> None:
     placed: set[str] = set()
     for b in g.blocks:
         bridge = [str(r) for k in ("high", "low") for r in [b.get(k)] if r] + [str(r) for k in ("high_fets", "low_fets") for r in b.get(k) or []]
-        refs = g.twins(b) if b.get("type") in ("series", "switch") else ([str(b["ic"])] if b.get("ic") and b.get("type") in ("buck", "boost", "linear") else []) + bridge
+        if b.get("type") == "buck_boost":
+            bridge += transistors(buck_boost_legs(g, b))
+        refs = g.twins(b) if b.get("type") in ("series", "switch") else ([str(b["ic"])] if b.get("ic") and b.get("type") in ("buck", "boost", "buck_boost", "linear") else []) + bridge
         placed |= set(refs)
         for ref in (r for r in refs if r in g.nodes):
             cn = g.nodes[ref]
@@ -503,6 +506,129 @@ def check_line_diodes(g: BoardGraph, add) -> None:
                 add("VIOLATION", "board", "line-clamp", f"{ref} ({cn.value}) stands off {float(cn.limits['vrwm']):g} V on {g.sheet_short(net)}, which goes to {top:g} V in normal use: it clamps the signal")
 
 
+INDUCTIVE_NAME = re.compile(r"(?<![a-z])(?:v_?)?(pumps?|pompa|pmp|motors?|mot|relays?|rly|solenoids?|sol|valves?|injectors?|clutch|contactor|horn|fans?|coil)(?![a-z])", re.I)
+
+
+def _clamps(cn: ComponentNode) -> bool:
+    """A part made to break down at a stated voltage."""
+    return bool(cn.limits.get("vrwm") or cn.limits.get("vz_v") or TVS.match(cn.value) or zener_volts(cn) or re.search(r"\bTVS\b|zener|D_TVS|1\.5KE|SM15T|SM6T|P6KE", f"{cn.value} {cn.about} {cn.sym}", re.I))
+
+
+def _diode_paths(g: BoardGraph, net: str, goal, used: tuple[str, ...] = ()) -> list[tuple[str, list[tuple[str, bool | str | None, bool]]]]:
+    """Ways from `net` over one or two diodes to a net that `goal` accepts: (that net, [(part, its cathode points to `net`, it is a clamp)]); "both" for a clamp that works both ways, None where the pins do not tell."""
+    out = []
+    for ref in dict.fromkeys(t.ref for t in g.nets[net].terminals):
+        cn = g.nodes[ref]
+        if ref in used or not (cn.is_a("D") or re.search(r"schottky|rectifier|freewheel|flyback|\bTVS\b", f"{cn.value} {cn.about}", re.I)):
+            continue
+        end = lambda p: {"ANODE": "A", "CATHODE": "K", "C": "K"}.get(re.sub(r"_?\d+$", "", p.fn.upper()), re.sub(r"_?\d+$", "", p.fn.upper()))
+        ends = lambda n: {end(p) for p in cn.pins.values() if p.net == n}
+        raw = lambda n: {p.fn.upper() for p in cn.pins.values() if n is None or p.net == n}
+        here, all_ends = ends(net), {end(p) for p in cn.pins.values()}
+        both_ways = re.search(r"bidir", f"{cn.about} {cn.sym}", re.I) or re.search(r"(SMAJ|SMBJ|SMCJ|SMDJ|P6SMB|P4SMA|SMF|1\.5KE|P6KE|SM15T|SM6T)\d+(\.\d+)?CA?(?![A-Z])", cn.value, re.I) or (all_ends == {"A"} and _clamps(cn))
+        way = "both" if both_ways else None if "K" not in all_ends or len(here) != 1 or not here <= {"A", "K"} else here == {"K"}
+        for far in dict.fromkeys(cn.other_nets(net)):
+            if isinstance(way, bool) and not ends(far) & ({"K", "COM"} if here == {"A"} else {"A", "COM"}):
+                continue  # from anode to anode of a double diode, or to a pin without a function
+            if {"A1", "A2", "K1", "K2"} <= raw(None) and not {n[-1:] for n in raw(net)} & {n[-1:] for n in raw(far)}:
+                continue  # two separate diodes in one package
+            step = (ref, way, _clamps(cn))
+            if goal(far):
+                out.append((far, [step]))
+            elif not used:
+                out += [(stop, [step, *rest]) for stop, rest in _diode_paths(g, far, goal, (ref,))]
+    return out
+
+
+def _freewheel(g: BoardGraph, nets: list[str], rail: str, low: bool) -> tuple[str, str]:
+    """(what the best path does, its parts): 'ok', 'high' (only above a clamping voltage), 'unknown' direction, 'reversed' (a short), or '' for none."""
+    found: dict[str, str] = {}
+    for net in nets:
+        for stop, path in _diode_paths(g, net, lambda n: g.is_gnd_net(n) or (low and n == rail)):
+            to_rail = not g.is_gnd_net(stop)
+            free = lambda inward: all(way is inward for _, way, _ in path)  # inward: from `stop` to `net`, without any breakdown
+            above = lambda inward: all(way is inward or (clamp and way is not None) for _, way, clamp in path)
+            # Off, a coil pushes current out of a drain, and pulls it into a net that was fed from above
+            if free(to_rail):  # the supply of the coil finds the same way while nothing should conduct
+                kind = "reversed"
+            elif free(not low):
+                kind = "ok"
+            elif above(not low):
+                kind = "ok" if low else "high"
+            else:
+                kind = "unknown" if all(way in (None, not low) or clamp for _, way, clamp in path) else ""
+            found.setdefault(kind, " + ".join(r for r, _, _ in path))
+    return next(((k, found[k]) for k in ("reversed", "ok", "high", "unknown") if k in found), ("", ""))
+
+
+def check_inductive_loads(g: BoardGraph, add) -> None:
+    """A coil that a switch turns off needs a way for its current; without one the switch takes the voltage."""
+    def net_of(b: dict[str, Any], key: str) -> str | None:
+        try:
+            return g.resolve_net(str(b[key])) if b.get(key) else None
+        except Uncheckable:
+            return None  # a wrong name is reported in C1
+
+    parts = [b for b in g.blocks if b.get("type") in ("switch", "series") and g.nodes.get(str(b.get("part")))]
+    makers = {n: b for b in parts if not b.get("low_side") and (n := net_of(b, "out"))}
+    drain = lambda b: net_of(b, "out") or g.nodes[str(b["part"])].pin_net(r"D\d?|DRAIN|C|OUT\d?")
+    sinks = {n: b for b in parts if b.get("type") == "switch" and b.get("low_side") and (n := drain(b))}
+    chip = lambda b: g.nodes[str(b["part"])].is_a("U")
+    flows = (getattr(g, "solution", None) or {}).get("amps_peak") or {}
+    for b in g.blocks:
+        if b.get("type") not in ("load", "switch") or b.get("inductive") is False:
+            continue
+        said, low = bool(b.get("inductive")), b.get("type") == "switch" and bool(b.get("low_side"))
+        rail = net_of(b, "in")
+        if not rail or (b["type"] == "switch" and not (said and g.nodes.get(str(b.get("part"))))):
+            continue  # without the word of the designer, netlist_rules asks about transistors to ground
+        if b["type"] == "load" and rail in sinks:  # the load is drawn at the drain
+            low, switch, net, rail = True, sinks[rail], rail, net_of(sinks[rail], "in") or rail
+            nets = behind_shunt(g, net)
+        elif low:
+            switch, net = b, drain(b)
+            nets = behind_shunt(g, net) if net else []
+        else:
+            net = net_of(b, "out") if b["type"] == "switch" else rail
+            if not net:
+                continue
+            switch, nets, walked = (b if b["type"] == "switch" else makers.get(net)), behind_shunt(g, net), {net}
+            while switch and switch["type"] == "series" and not chip(switch):  # a fuse or shunt between switch and load
+                up = net_of(switch, "in")
+                if not up or up in walked:
+                    switch = None
+                    break
+                walked.add(up)
+                nets, switch = [*nets, *behind_shunt(g, up)], makers.get(up)
+        if said and net and not switch:
+            add("REVIEW", b["name"], "freewheel-not-judged", f"no switch block turns {g.sheet_short(net)} off, so the way of the coil current was not looked at; for a switch to ground, write inductive: true into the switch block")
+        if not net or not switch or switch.get("active_clamp"):
+            continue  # nothing on this board turns it off, or the switch has its own clamp
+        leaves = any(g.nodes[t.ref].is_a("(J|P|CN|CON|X|TB)") for n in behind_shunt(g, net) for t in g.nets[n].terminals)
+        hint = INDUCTIVE_NAME.search(f"{b['name']} {g.sheet_short(net)}".replace("_", " ")) if leaves and not said else None
+        if not (said or hint) or any(g.nodes[t.ref].is_a("(RV|MOV)") for n in nets for t in g.nets[n].terminals):
+            continue
+        kind, names = _freewheel(g, nets, rail, low)
+        where, ref = g.sheet_short(net), str(switch["part"])
+        amps = max(float(flows.get(net) or 0.0) if not low else 0.0, *(float(x.get(k) or 0.0) for x in g.blocks if x is b or (not low and x.get("type") == "load" and net_of(x, "in") == net) for k in ("peak_a", "current_a")))
+        weak = [f"{r} ({v:g} A)" for r in names.split(" + ") if r and (v := float(g.nodes[r].limits.get("i_peak_max_a") or g.nodes[r].limits.get("i_max_a") or 0.0)) and v < amps]
+        if not kind:
+            add("VIOLATION" if said and not chip(switch) else "REVIEW", b["name"], "freewheel-missing",
+                f"{where} " + ("feeds an inductive load" if said else f"looks like the feed of an inductive load ('{hint[1]}')") + f", and no diode takes its current when {ref} switches off: "
+                + (f"the drain rises until {ref} breaks down" if low else f"the net is pulled far below ground, and {ref} sees that on top of its supply; a capacitor only helps when it stores more than the coil")
+                + ("" if said else ". Say inductive: true or false in this block (a fan with its own driver is false)") + ("; if the chip has its own clamp, say active_clamp: true in its block" if chip(switch) else ""))
+        elif kind == "reversed":
+            add("VIOLATION", b["name"], "freewheel-reversed", f"{names} is the wrong way round on {where}: it carries the full supply current, past the load or past {ref}")
+        elif kind == "high":
+            add("REVIEW", b["name"], "freewheel-high", f"{names} takes the current only above its breakdown voltage: when {ref} switches off, {where} goes that far below ground, and {ref} sees it on top of its supply. A diode or a one-way clamp holds it at -1 V")
+        elif kind == "unknown":
+            add("REVIEW", b["name"], "freewheel-unknown", f"{names} may take the current of {where} when {ref} switches off; its pin names do not tell its direction")
+        elif weak:
+            add("REVIEW", b["name"], "freewheel-weak", f"{names} takes the {amps:.3g} A of {where} when {ref} switches off, more than {', '.join(weak)}; compare the pulse with its surge rating and give i_peak_max_a")
+        else:
+            add("INFO", b["name"], "freewheel-ok", f"{names} takes the {amps:.3g} A of {where} when {ref} switches off")
+
+
 def check_c8_design(g: BoardGraph, target_block: str | None = None) -> CheckSummary:
     """Whole-board questions; with --block only the limits of that block are looked at."""
     from board_graph import Finding, _summarize
@@ -516,6 +642,7 @@ def check_c8_design(g: BoardGraph, target_block: str | None = None) -> CheckSumm
     check_loose_limits(g, add, used)
     check_measuring_pins(g, add)
     check_line_diodes(g, add)
+    check_inductive_loads(g, add)
     if not g.spec.get("formulas"):
         add("REVIEW", "board", "no-formulas", "no hand calculation is stored: thresholds, current loops, timing, and limits set by a resistor are not repeated when a part changes (see 'formulas' in board-graph-schema.md)")
     return _summarize("c8_design", "C8 Designer's Formulas, Supplies, Addresses & Reset Levels", findings, f"formulas={formulas}, supplies judged={judged} of {chips}, i2c addresses={buses}, reset levels={resets}")

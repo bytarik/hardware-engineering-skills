@@ -10,7 +10,7 @@
 
 ## 1. Phase 7 — EMC, ESD & High-Voltage Pre-Compliance
 
-1. **18-category / 44-rule analytical EMC taxonomy:**
+1. **EMC checklist in 18 groups.** The grouping and its two-letter names follow the 44 rules of [kicad-happy](https://github.com/aklofas/kicad-happy) (`analyze_emc.py`, MIT, Andrew Klofas). Scripts here calculate only a part of it: gaps under signals (`pcb_audit.py return-path`), capacitor distance (`decoupling`), fast nets beside a noisy pour (`noisy-plane`), vias beside clamps (`esd-ground`), the hot loop of a converter (`board_graph.py`), and limits, skew, and PDN impedance (`pcb_calc.py`). **Read the rest by hand and say so in the report.**
    - `GP` (ground plane integrity, slot crossings, fragmentation), `DC` (decoupling distance/vias), `IO` (filter & GND-pin ratio), `SW` (switching harmonics, SW copper area, hot loop), `CK` (outer-layer/long clocks, crystal GND), `VS` (**via stitching pitch `<= λ_eff / 20`**, where `λ_eff = c / (f_max · √ε_r,eff)`; e.g., at 1 GHz on FR-4 `ε_r,eff ≈ 3.8`, `λ_eff ≈ 154 mm` → pitch `<= 7.7 mm`, tighter at edges/connectors; note `λ/10` rules are looser pre-screens), `SU` (stackup adjacency), `DP` (diff skew/CM/layer change), `BE` (edge clearance, guard ring), `PD` (PDN anti-resonance), `RP` (layer-transition return vias), `XT` (`3H` crosstalk), `EF` (input-filter cutoff), `ES` (TVS placement & GND vias), `TH` (MLCC DC-bias SRF shift, ferrites near heat), `SH` (connector aperture resonance), `EE` (enclosure/board resonance), `ML` (sensitive analog within 15 mm of unshielded inductors).
    - *Limitation:* Analytical pre-screen only — does not replace 3D EM simulation or accredited EMC chamber testing.
 2. **Emission limits (FCC / CE) & immunity matrix:**

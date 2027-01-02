@@ -12,7 +12,7 @@ compatibility: >-
   Python 3.10+ (standard library only). Firmware tests can use clang, Unicorn, QEMU, PlatformIO, or ESP-IDF if installed.
 metadata:
   author: bytarik
-  version: "1.0.0"
+  version: "1.0.1"
 ---
 
 # Hardware Product Engineering (`hardware-product-engineering`)

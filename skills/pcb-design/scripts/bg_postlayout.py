@@ -12,6 +12,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+from bg_buckboost import COIL_TYPES, behind_shunt, buck_boost_legs, shunts, transistors
 from bg_checks import _block_v_range, _pin_spec_for, led_amps, same_moment_dv, solve_linear_mna, solve_power_network
 from netlist_rules import Uncheckable, is_ground, ohms, short
 
@@ -183,7 +184,15 @@ def _hv_nets(g: BoardGraph) -> dict[str, tuple[float, float, float | None]]:
         for nname, v in c["mna_volts"].items():
             widen(nname, v, v)
     for b in g.blocks:
-        if not b.get("in") or b["type"] not in ("buck", "boost", "half_bridge", "three_phase_bridge"):
+        if not b.get("in") or b["type"] not in ("buck", "boost", "buck_boost", "half_bridge", "three_phase_bridge"):
+            continue
+        if b["type"] == "buck_boost":
+            try:
+                for net, side in zip((g.coil_of(b) or ("",))[1:], ("in", "out")):
+                    for near in behind_shunt(g, net):
+                        widen(near, 0.0, _block_v_range(g, str(b[side]))[1])
+            except Uncheckable:
+                pass
             continue
         rail = str(b["out"] if b["type"] == "boost" else b["in"])
         try:
@@ -370,17 +379,23 @@ def _copper_jobs(g: BoardGraph, selected: list[dict[str, Any]], add) -> list[tup
         else:
             add("REVIEW", "board", "copper-source", f"supplies.{sname} names no connector: copper from the board input is not judged")
     for b in g.blocks:
-        hit = g.coil_of(b) if b["type"] in ("buck", "boost") else None
+        hit = g.coil_of(b) if b["type"] in COIL_TYPES else None
+        leg = buck_boost_legs(g, b) if b["type"] == "buck_boost" else None
         maker = (hit[0] if hit and b["type"] == "buck" else b.get("ic") or b.get("part") or b.get("l"))
         if b.get("out") and maker in g.nodes and b["type"] not in NO_DRAW:
             net = g.resolve_net(str(b["out"]))
-            feeds[net].append((b["name"], [q for r in (g.twins(b) if b.get("part") == maker else [maker]) if r in g.nodes for q in g.nodes[r].pins_on(net)]))
+            makers = leg["out_hi"] if transistors(leg) else g.twins(b) if b.get("part") == maker else [maker]
+            feeds[net].append((b["name"], [q for r in makers if r in g.nodes for q in g.nodes[r].pins_on(net)]))
         if hit and b["name"] in names:
             amps = max(cont.get(g.resolve_net(str(b["out"])), 0.0), float(b.get("current_a") or 0.0))
-            if b["type"] == "boost":
+            if b["type"] in ("boost", "buck_boost"):
                 lo = _block_v_range(g, str(b["in"]))[0]
-                amps *= _block_v_range(g, str(b["out"]))[1] / max(0.85 * lo, 1e-3)
-            if amps > 0:
+                amps *= max(_block_v_range(g, str(b["out"]))[1] / max(0.85 * lo, 1e-3), 1.0)
+            if amps > 0 and leg:
+                for node, refs in ((hit[1], leg["in_hi"]), (hit[2], leg["out_hi"])):
+                    if coil := g.nodes[hit[0]].pins_on(node) or [q for r in shunts(g, node) for q in g.nodes[r].pins_on(node)]:
+                        jobs.append((b["name"], node, [q for r in refs or [b["ic"]] for q in g.nodes[r].pins_on(node)], [(coil, amps)], surge(g.resolve_net(str(b["out"])))))
+            elif amps > 0:
                 jobs.append((b["name"], hit[1], g.nodes[b["ic"]].pins_on(hit[1]), [(g.nodes[hit[0]].pins_on(hit[1]), amps)], surge(g.resolve_net(str(b["out"])))))
     sides = sol.get("corners", {})
     for net, sources in feeds.items():
@@ -391,13 +406,14 @@ def _copper_jobs(g: BoardGraph, selected: list[dict[str, Any]], add) -> list[tup
             if b.get("out") and b["type"] not in ("half_bridge", "three_phase_bridge"):
                 out_i = max(cont.get(g.resolve_net(str(b["out"])), 0.0), float(b.get("current_a") or 0.0))
                 v_in = min((c["volts"].get(net, 0.0) for c in sides.values()), default=0.0) or _block_v_range(g, net)[0]
-                amps = out_i * _block_v_range(g, str(b["out"]))[1] / (0.85 * v_in) if b["type"] in ("buck", "boost") else out_i
+                amps = out_i * _block_v_range(g, str(b["out"]))[1] / (0.85 * v_in) if b["type"] in COIL_TYPES else out_i
             elif b["type"] == "led":
                 amps = led_amps(g, b, _block_v_range(g, net)[1]) * float(b.get("duty", 1.0))
             else:
                 amps = float(b.get("bus_current_a", b.get("current_a")) or 0.0)
             hit = g.coil_of(b) if b["type"] == "boost" else None
-            refs = [hit[0]] if hit else g.twins(b) if b.get("part") else [b.get("ic") or b.get("l") or b.get("high")] if b["type"] != "three_phase_bridge" else list(b.get("high_fets") or [])
+            tops = buck_boost_legs(g, b) if b["type"] == "buck_boost" else None
+            refs = [hit[0]] if hit else tops["in_hi"] if tops and tops["in_hi"] else g.twins(b) if b.get("part") else [b.get("ic") or b.get("l") or b.get("high")] if b["type"] != "three_phase_bridge" else list(b.get("high_fets") or [])
             if not any(refs):
                 members = [r for r in sorted(g.block_members(b)) if r in g.nodes]
                 refs = [r for r in members if any(p.net == net and p.kicad_type.startswith("power_in") for p in g.nodes[r].pins.values())] or [r for r in members if g.nodes[r].pins_on(net)]
@@ -427,34 +443,45 @@ def _check_board_matches_netlist(g: BoardGraph, board: Any, add) -> None:
     """All copper results are about the wrong circuit when the board was not updated from this netlist."""
     from pcb_audit import SKIP_BBOX_RE
     all_parts = {**{r: c for r, c in g.nodes.items() if "@" not in r}, **getattr(g, "arrays", {}), **getattr(g, "unfitted", {})}
+    drawn: dict[tuple[str, str], set[str]] = defaultdict(set)  # two parts called REF** share their pin numbers
+    for n, nn in g.nets.items():
+        for t in nn.terminals:
+            drawn[t.ref, t.pin].add(n)
     wrong = []
     missing_pads = []
     wrong_on: list[tuple[str, str]] = []
     schematic = {(r, n): p.net for r, cn in all_parts.items() for n, p in cn.pins.items()}
     on_board: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    for r, fp in board.footprints.items():
+    footprints = [(r, f) for r, fp in board.footprints.items() for f in (fp, *(getattr(board, "twins", None) or {}).get(r, ()))]
+    for r, fp in footprints:
         for p in fp.pads:
             if (r, p.num) in schematic:
                 on_board[p.net].add((r, p.num))
     dnp_pcb_only = []
     dnp_sch_only = []
-    for ref, fp in board.footprints.items():
+    copies: dict[str, list[Any]] = defaultdict(list)
+    for ref, fp in footprints:
+        copies[ref].append(fp)
+    for ref, same in copies.items():
         if ref in all_parts:
             cn = all_parts[ref]
-            fp_attrs = getattr(fp, "attrs", set()) or set()
-            pcb_dnp = "dnp" in fp_attrs
-            if cn.dnp and not pcb_dnp:
+            marks = {"dnp" in (getattr(f, "attrs", set()) or set()) for f in same}
+            pcb_dnp = marks == {True}
+            if cn.dnp and True not in marks:
                 dnp_sch_only.append(ref)
             elif not cn.dnp and pcb_dnp:
                 dnp_pcb_only.append(ref)
-            pad_nums = {p.num for p in fp.pads}
-            for p in fp.pads:
+            pad_nums = {p.num for f in same for p in f.pads}
+            for p in (p for f in same for p in f.pads):
                 pin = cn.pins.get(p.num)
-                if pin and pin.net != p.net and not (not p.net and pin.net.lower().startswith("unconnected")):
+                if pin and pin.net != p.net and p.net not in drawn[ref, p.num] and not (not p.net and pin.net.lower().startswith("unconnected")):
                     wrong_on.append((p.net, f"{ref}.{p.num} ({g.sheet_short(p.net) or 'no net'} on the board, {g.sheet_short(pin.net)} in the schematic)"))
             for pnum, pin in cn.pins.items():
                 if not pin.net.lower().startswith("unconnected") and pin.kicad_type != "no_connect" and pnum not in pad_nums:
                     missing_pads.append(f"{ref}.{pnum}")
+    for (ref, num), nets in drawn.items():  # several parts with one name: each net that the schematic gives this pin must have a pad
+        if len(nets) > 1 and ref in board.footprints:
+            wrong += [f"{ref}.{num} (no pad on {g.sheet_short(n)}, where the schematic has one)" for n in sorted(nets - {p.net for f in copies[ref] for p in f.pads if p.num == num}) if not n.lower().startswith("unconnected")]
     renamed = {n for n in on_board if n and n not in g.nets and len(sch := {schematic.get(x) for x in on_board[n]}) == 1 and None not in sch
                and {x for x, net in schematic.items() if net == next(iter(sch)) and x[0] in board.footprints} == on_board[n]}
     for net, text in wrong_on:
@@ -486,7 +513,7 @@ def _check_board_matches_netlist(g: BoardGraph, board: Any, add) -> None:
     if dnp_pcb_only:
         add("VIOLATION", "board", "dnp-mismatch", f"PCB marks DNP, schematic treats as fitted: {', '.join(sorted(dnp_pcb_only)[:10])}")
     if getattr(board, "duplicate_refs", None):
-        add("REVIEW", "board", "duplicate-footprint", f"duplicate footprint reference(s) on PCB: {', '.join(board.duplicate_refs[:10])}")
+        add("REVIEW", "board", "duplicate-footprint", f"duplicate footprint reference(s) on PCB, which netlist, assembly, and copper checks cannot tell apart: {', '.join(r or '(empty)' for r in board.duplicate_refs[:10])}")
     if getattr(board, "graphic_copper_count", 0) > 0:
         add("REVIEW", "board", "graphic-copper", f"{board.graphic_copper_count} graphic primitive(s) on copper layers are not modeled by copper or HV checks")
 
@@ -667,10 +694,18 @@ def _run_pcb_back_annotation(g: BoardGraph, board_path: str, target_block: str |
             if lp.get("di_dt_a_ns") is not None and b.get("in"):
                 v_spike = l_nh * float(lp["di_dt_a_ns"])  # nH * A/ns = V!
                 v_in_hi = _block_v_range(g, str(b["out"] if b["type"] == "boost" and b.get("out") else b["in"]))[1]  # a boost switch blocks V_out
+                if b["type"] == "buck_boost" and b.get("out"):
+                    v_in_hi = max(v_in_hi, _block_v_range(g, str(b["out"]))[1])
                 v_peak = v_in_hi + v_spike
                 # Compare against primary switch/IC voltage rating
                 prim = b.get("ic") or b.get("part") or b.get("high") or (b.get("high_fets") or [None])[0]
                 v_lim = None
+                if leg := buck_boost_legs(g, b) if b["type"] == "buck_boost" else None:  # each transistor against the rail of its own leg
+                    here = {str(x).split(".")[0] for x in lp["pins"]}
+                    rated = [(_block_v_range(g, str(b[side]))[1], r) for side in ("in", "out") for r in leg[f"{side}_hi"] + leg[f"{side}_lo"]]
+                    if rated := [x for x in rated if x[1] in here] or rated:
+                        v_in_hi, prim = max(rated, key=lambda x: (x[0] + v_spike) / float(g.nodes[x[1]].limits.get("vds_max") or 1e-9))
+                        v_peak = v_in_hi + v_spike
                 if prim and prim in g.nodes:
                     lim = g.nodes[prim].limits
                     v_lim = lim.get("vds_max") or lim.get("vsw_max") or (lim.get("vin_max") if b["type"] != "boost" else None) or lim.get("v_abs_max")
@@ -710,7 +745,7 @@ def _run_pcb_back_annotation(g: BoardGraph, board_path: str, target_block: str |
         else:
             add("INFO", b["name"], "input-loop", text)
 
-    bare = [b["name"] for b in selected if b["type"] in ("half_bridge", "three_phase_bridge") and not b.get("critical_loops")]
+    bare = [b["name"] for b in selected if b["type"] in ("half_bridge", "three_phase_bridge", "buck_boost") and not b.get("critical_loops")]
     if bare:
         add("REVIEW", "board" if target_block is None else target_block, "loop-not-declared", f"no critical_loops for {', '.join(bare[:6])}: switching-loop inductance was not judged")
 
@@ -730,18 +765,18 @@ def _run_single_fault_fmea(g: BoardGraph, target_block: str | None, add) -> int:
     #    If lower FB resistor opens -> V_out drops to V_ref (fail-safe).
     #    If upper FB resistor opens or lower FB shorts -> V_FB=0 -> V_out runs away up to V_in,max (buck)!
     for b in selected:
-        if b["type"] not in ("buck", "linear", "boost") or not b.get("ic") or b["ic"] not in g.nodes or not b.get("out"):
+        if b["type"] not in ("buck", "linear", "boost", "buck_boost") or not b.get("ic") or b["ic"] not in g.nodes or not b.get("out"):
             continue
         ic = b["ic"]
         out_net = g.resolve_net(str(b["out"]))
         fb = g.nodes[ic].pin_net(r"V?(FB|ADJ|SENSE)\d?")
         if not fb or fb == out_net:
             continue
-        top_r = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and out_net in g.nodes[t.ref].other_nets(fb)]
+        top_r = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and set(behind_shunt(g, out_net)) & set(g.nodes[t.ref].other_nets(fb))]
         low_r = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(fb))]
         if top_r and low_r:
             faults_tested += 1
-            if b["type"] == "boost":
+            if b["type"] in ("boost", "buck_boost"):
                 lim = g.nodes[ic].limits.get("v_ovp_max")
                 if lim is None:
                     add("MISSING" if single_fault or {*top_r, *low_r} & explicit_targets else "REVIEW", b["name"], "fmea-boost-runaway",

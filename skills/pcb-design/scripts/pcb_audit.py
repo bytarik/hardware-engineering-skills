@@ -116,6 +116,7 @@ class Board:
     net_shorts: dict[str, str] = field(default_factory=dict)
     stackup: dict[str, float] = field(default_factory=dict)
     duplicate_refs: list[str] = field(default_factory=list)
+    twins: dict[str, list[Footprint]] = field(default_factory=dict)  # further footprints with a reference that is already in use
     graphic_copper_count: int = 0
 
 
@@ -602,7 +603,7 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
     nets: dict[int, str] = {}
     net_shorts: dict[str, str] = {}
     footprints: dict[str, Footprint] = {}
-    duplicate_refs: list[str] = []
+    twins: dict[str, list[Footprint]] = defaultdict(list)
     graphic_copper_count = 0
     segments: list[Segment] = []
     vias: list[Via] = []
@@ -795,15 +796,15 @@ def load_board(path: Path, load_outer_zones: bool = False, all_zone_layers: bool
         pins = [(p.num, p.pinfunction) for p in fp.pads]
         for p, name in zip(fp.pads, plain_names(pins) if numbered_names else [plain_name(fn) for _, fn in pins]):
             p.pinfunction = name
-        if ref in footprints and ref not in duplicate_refs:
-            duplicate_refs.append(ref)
+        if ref in footprints:
+            twins[ref].append(footprints[ref])
         footprints[ref] = fp
 
     return Board(
         copper_layers=copper_layers, nets=nets, footprints=footprints,
         segments=segments, vias=vias, edge_points=edge_points, bad_arcs=bad_arcs,
         zones=zones, copper_net_nodes=copper_net_nodes, resolved_copper_nets=resolved_copper_nets,
-        net_shorts=net_shorts, stackup=stackup, duplicate_refs=duplicate_refs,
+        net_shorts=net_shorts, stackup=stackup, duplicate_refs=list(twins), twins=dict(twins),
         graphic_copper_count=graphic_copper_count,
     )
 
@@ -1686,6 +1687,10 @@ def cmd_parity(args: argparse.Namespace) -> int:
         want = {(d.get("ref", ""), d.get("pin", "")): n.get("name") or "" for n in read_xml(args.netlist).iter("net") for d in n.iter("node")}
     except (OSError, ET.ParseError) as exc:
         return _err(f"Netlist: {exc}")
+    doubles = {r for r in board.twins if any(k[0] == r for k in want)}
+    vague = {r for r in doubles if "*" in r or "?" in r or not r}
+    want = {k: n for k, n in want.items() if k[0] not in doubles}
+    board.footprints = {r: f for r, f in board.footprints.items() if r not in doubles}
     have = {(r, p.num): p.net for r, f in board.footprints.items() for p in f.pads if p.num and p.net}
     twice: dict[tuple[str, str], set[str]] = defaultdict(set)
     for r, f in board.footprints.items():
@@ -1696,7 +1701,9 @@ def cmd_parity(args: argparse.Namespace) -> int:
     if not both:
         return _err("Board and netlist have no connected pad in common.")
     lone = lambda net: net.lower().startswith("unconnected-")
-    bad = 0
+    bad = len(doubles - vague)
+    for r in sorted(doubles):
+        print(f"{'REVIEW' if r in vague else 'VIOLATION'} {1 + len(board.twins[r])} footprints are called {r or '(empty)'}: nobody can tell which one the schematic means, so their pads were not compared")
     for side, mine, other, text in (("board", have, want, "joined on the board, apart in the schematic"), ("schematic", want, have, "joined in the schematic, apart on the board")):
         groups: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         for k in both:
