@@ -5,6 +5,7 @@ Usage: run_checks.py design/checks.json [--out design/gates/checks] [--jobs 4]
        run_checks.py <project folder> [--board PATH] [--out design/gates/checks]     everything that can be checked without a config
 With a folder it scans the project, exports netlist, ERC, and DRC with kicad-cli, runs every check that needs no hand-written input,
 adds design/board-graph.json, ledger.json, intent.json, and change-plan.json + baseline.xml where they exist, and names what was NOT checked.
+What could have been checked and was not (no kicad-cli, no board graph, no ledger) makes exit code 2.
 checks.json (paths are relative to --root, default: current directory):
 {"board": "board.kicad_pcb",
  "checks": [{"name": "holes", "run": ["pcb_audit.py", "mounting-holes", "board.kicad_pcb"]},
@@ -26,13 +27,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from drc_audit import find_kicad_cli
-from project_scan import HARD_RULES, OLD_PATH, RULE_FLOOR
+from project_scan import CLASS_FLOOR, ERROR_RULES, HARD_RULES, RULE_FLOOR
 
 HERE = Path(__file__).resolve().parent
 ALLOWED = {"pcb_audit.py", "drc_audit.py", "intent_check.py", "gerber_audit.py", "netlist_rules.py", "copper_solver.py", "assembly_prep.py", "gate_state.py", "board_graph.py", "project_scan.py", "ledger.py"}
 LEVEL = [
     (re.compile(r"^\s*(VIOLATION|UNDER-WASHER|OUT-OF-BOARD|MISMATCH|ERROR:|\[(ERROR|UNCONNECTED|PARITY)\])"), "error"),
-    (re.compile(r"^\s*(OPEN/MISSING|MISSING|UNCHECKABLE|\[CRITICAL WARNING\]|REVIEW\b|\[REVIEW\]|DENSE CELL|WARNING)"), "warning"),
+    (re.compile(r"^\s*(OPEN/MISSING|MISSING|UNCHECKABLE|\[CRITICAL WARNING\]|REVIEW\b|TOUCHED|\[REVIEW\]|DENSE CELL|WARNING)"), "warning"),
 ]
 
 
@@ -72,27 +73,67 @@ def to_sarif(results: list[dict], board: str) -> dict:
     }
 
 
-def strict_copy(pcb: Path, folder: Path) -> Path | None:
-    """A copy of the board whose lowered, ignored, and hidden design rules are back on; None when none was touched."""
+def strict_project(pro_file: Path) -> tuple[dict, bool, bool] | None:
+    """The project settings with every lowered, silenced, and hidden rule back on, and whether that changes DRC and ERC."""
     try:
-        pro = json.loads(pcb.with_suffix(".kicad_pro").read_text(encoding="utf-8"))
-        ds = pro["board"]["design_settings"]
-        rules, sev = ds.setdefault("rules", {}), ds.setdefault("rule_severities", {})
+        pro = json.loads(pro_file.read_text(encoding="utf-8"))
+        ds = pro.setdefault("board", {}).setdefault("design_settings", {})
+        erc = pro.setdefault("erc", {})
+        rules = ds.setdefault("rules", {})
         low = [k for k, (floor, _) in RULE_FLOOR.items() if rules.get(k) is not None and float(rules[k]) < floor - 1e-9]
-        off = [k for k, v in sev.items() if v == "ignore" and k in HARD_RULES]
+        thin = [c for c in (pro.get("net_settings") or {}).get("classes") or [] if c.get("clearance") is not None and float(c["clearance"]) < CLASS_FLOOR - 1e-9]
+        changed = []
+        for part, hidden in ((ds, "drc_exclusions"), (erc, "erc_exclusions")):
+            sev = part.setdefault("rule_severities", {})
+            off = [k for k, v in sev.items() if (v == "ignore" and k in HARD_RULES) or (v == "warning" and k in ERROR_RULES)]
+            sev.update({k: "error" for k in off})
+            changed.append(bool(off or part.get(hidden)))
+            part[hidden] = []
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
-    if not low and not off and not ds.get("drc_exclusions"):
-        return None
     rules.update({k: RULE_FLOOR[k][0] for k in low})
-    sev.update({k: "error" for k in off})
-    ds["drc_exclusions"] = []
-    folder.mkdir()
-    (folder / pcb.name).write_bytes(pcb.read_bytes())
-    (folder / pcb.with_suffix(".kicad_pro").name).write_text(json.dumps(pro), encoding="utf-8")
-    if (dru := pcb.with_suffix(".kicad_dru")).is_file():
-        (folder / dru.name).write_bytes(dru.read_bytes())
-    return folder / pcb.name
+    for c in thin:
+        c["clearance"] = CLASS_FLOOR
+    return pro, bool(changed[0] or low or thin), changed[1]
+
+
+def strict_copy(pcb: Path, folder: Path, sheets: list[Path] = (), root: Path | None = None) -> tuple[Path | None, Path | None]:
+    """Copies of board and schematic with the strict settings, each None when its rules were not touched."""
+    got = strict_project(pcb.with_suffix(".kicad_pro"))
+    if got is None or not (got[1] or got[2]):
+        return None, None
+    pro, drc, erc = got
+    root = root or pcb.parent
+    home = folder / pcb.parent.relative_to(root)
+    home.mkdir(parents=True)
+    (home / pcb.with_suffix(".kicad_pro").name).write_text(json.dumps(pro), encoding="utf-8")
+    beside = [pcb] if drc and pcb.is_file() else []
+    beside += [p for p in (pcb.with_suffix(".kicad_dru"), pcb.parent / "sym-lib-table", pcb.parent / "fp-lib-table") if p.is_file()]
+    for f in beside + [s for s in sheets if erc and s.is_file()]:
+        if f.is_relative_to(root):
+            (folder / f.relative_to(root)).parent.mkdir(parents=True, exist_ok=True)
+            (folder / f.relative_to(root)).write_bytes(f.read_bytes())
+    board, top = home / pcb.name, home / pcb.with_suffix(".kicad_sch").name
+    return (board if board.is_file() else None), (top if erc and top.is_file() else None)
+
+
+def only_new(strict: Path, before: Path) -> None:
+    """Keep what the strict run found beyond the errors of the normal one, as errors."""
+    def rows(data: dict) -> list[dict]:
+        return [*(data.get("violations") or []), *(data.get("unconnected_items") or []), *(v for s in data.get("sheets") or [] for v in s.get("violations") or [])]
+
+    key = lambda v: (v.get("type"), tuple(sorted(str(i.get("uuid") or i.get("description")) for i in v.get("items") or [])))
+    known = {key(v) for v in rows(json.loads(before.read_text(encoding="utf-8"))) if v.get("severity") == "error"} if before.is_file() else set()
+    data = json.loads(strict.read_text(encoding="utf-8"))
+    pick = lambda found: [{**v, "severity": "error"} for v in found or [] if key(v) not in known and v.get("type") in HARD_RULES]
+    data["violations"] = pick(data.get("violations"))
+    if "unconnected_items" in data:
+        data["unconnected_items"] = pick(data["unconnected_items"])
+    for sheet in data.get("sheets") or []:
+        sheet["violations"] = pick(sheet.get("violations"))
+    if "sheets" in data:
+        data.pop("violations")
+    strict.write_text(json.dumps(data), encoding="utf-8")
 
 
 def auto_config(folder: Path, board: str | None, work: Path) -> dict:
@@ -101,64 +142,65 @@ def auto_config(folder: Path, board: str | None, work: Path) -> dict:
     subprocess.run([sys.executable, "-B", str(HERE / scan_cmd[0]), *scan_cmd[1:]], capture_output=True, timeout=120)
     if not (work / "intake.json").is_file():
         raise ValueError("the folder could not be scanned")
-    found = [b["board"] for b in json.loads((work / "intake.json").read_text(encoding="utf-8"))["boards"]]
+    intake = json.loads((work / "intake.json").read_text(encoding="utf-8"))
+    found, plans = [b["board"] for b in intake["boards"]], [b["schematic"] for b in intake.get("schematics") or []]
     checks = [{"name": "files", "run": scan_cmd}]
-    open_points: list[str] = []
-    if not found:  # a new design: the schematic alone can be checked too
-        tops = [p.with_suffix(".kicad_sch") for p in sorted(folder.glob("**/*.kicad_pro")) if p.with_suffix(".kicad_sch").is_file() and not OLD_PATH.search(str(p.relative_to(folder)))]
-        if len(tops) != 1:
-            raise ValueError(f"no board, and {len(tops)} projects with a schematic; name the folder of one")
+    open_points: list[str] = []  # nobody can check these with a script
+    undone: list[str] = []       # these could be checked and were not: the result is incomplete
+    if not found and plans:  # a new design: the schematic alone can be checked too
         open_points.append("layout: there is no board yet")
     elif len(found) != 1:
-        raise ValueError(f"{len(found)} boards could be meant ({', '.join(found)}); name one with --board")
-    pcb = tops[0].with_suffix(".kicad_pcb") if not found else Path(board).resolve() if board and Path(board).is_file() else folder / found[0]
+        raise ValueError(f"{len(found)} boards could be meant ({', '.join(found) or 'none'}); name one with --board")
+    pcb = (folder / plans[0]).with_suffix(".kicad_pcb") if not found else Path(board).resolve() if board and Path(board).is_file() else folder / found[0]
     sch, net = pcb.with_suffix(".kicad_sch"), work / "netlist.xml"
     cli = find_kicad_cli()
     if cli is None:
-        open_points.append("ERC, DRC, and the netlist: kicad-cli is not installed")
+        undone.append("ERC, DRC, and the netlist: kicad-cli is not installed")
     else:
         jobs = [] if not found else [[cli, "pcb", "drc", "--format", "json", "--severity-all", "--schematic-parity", "-o", str(work / "drc.json"), str(pcb)]]
         if sch.is_file():
             jobs += [[cli, "sch", "export", "netlist", "--format", "kicadxml", "-o", str(net), str(sch)], [cli, "sch", "erc", "--format", "json", "--severity-all", "-o", str(work / "erc.json"), str(sch)]]
-        if strict := strict_copy(pcb, work / "strict") if found else None:
-            jobs.append([cli, "pcb", "drc", "--format", "json", "--severity-all", "-o", str(work / "strict.json"), str(strict)])
+        sheets = [folder / i["file"] for b in intake["boards"] + (intake.get("schematics") or []) for i in b.get("sheets") or []]
+        strict_pcb, strict_sch = strict_copy(pcb, work / "strict", sheets, folder if pcb.is_relative_to(folder) else None)
+        if strict_pcb:
+            jobs.append([cli, "pcb", "drc", "--format", "json", "--severity-all", "-o", str(work / "strict-drc.json"), str(strict_pcb)])
+        if strict_sch:
+            jobs.append([cli, "sch", "erc", "--format", "json", "--severity-all", "-o", str(work / "strict-erc.json"), str(strict_sch)])
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(lambda c: subprocess.run(c, capture_output=True, timeout=300), jobs))
+        project = ["--project", str(pcb.with_suffix(".kicad_pro"))] if pcb.with_suffix(".kicad_pro").is_file() else []
         for kind in ("drc", "erc") if found else ("erc",):
             if (work / f"{kind}.json").is_file():
-                checks.append({"name": kind, "run": ["drc_audit.py", kind, str(work / f"{kind}.json"), *(["--project", str(pcb.with_suffix(".kicad_pro"))] if pcb.with_suffix(".kicad_pro").is_file() else [])]})
+                checks.append({"name": kind, "run": ["drc_audit.py", kind, str(work / f"{kind}.json"), *project]})
             else:
-                open_points.append(f"{kind.upper()}: kicad-cli wrote no report")
-        if strict and not (work / "strict.json").is_file():
-            open_points.append("DRC with the switched-off rules on: kicad-cli wrote no report")
-        elif strict:
-            before = json.loads((work / "drc.json").read_text(encoding="utf-8")) if (work / "drc.json").is_file() else {}
-            after = json.loads((work / "strict.json").read_text(encoding="utf-8"))
-            key = lambda v: (v.get("type"), tuple(sorted(str(i.get("uuid")) for i in v.get("items") or [])))
-            known = {key(v) for v in before.get("violations") or []}
-            after["violations"] = [{**v, "severity": "error"} for v in after.get("violations") or [] if key(v) not in known and v.get("type") in HARD_RULES]
-            (work / "strict.json").write_text(json.dumps(after), encoding="utf-8")
-            checks.append({"name": "drc with the switched-off rules on", "run": ["drc_audit.py", "drc", str(work / "strict.json")]})
+                undone.append(f"{kind.upper()}: kicad-cli wrote no report, the file may be damaged")
+        for kind, copy in (("drc", strict_pcb), ("erc", strict_sch)):
+            if copy and (work / f"strict-{kind}.json").is_file():
+                only_new(work / f"strict-{kind}.json", work / f"{kind}.json")
+                checks.append({"name": f"{kind} with the switched-off rules on", "run": ["drc_audit.py", kind, str(work / f"strict-{kind}.json")]})
+            elif copy:
+                undone.append(f"{kind.upper()} with the switched-off rules on: kicad-cli wrote no report")
     checks += [] if not found else [{"name": "outline", "run": ["pcb_audit.py", "density", str(pcb), "--max-cell-pct", "1e9"]}, {"name": "decoupling", "run": ["pcb_audit.py", "decoupling", str(pcb), *(["--netlist", str(net)] if net.is_file() else [])]}, {"name": "screws", "run": ["pcb_audit.py", "mounting-holes", str(pcb), "--allow-no-holes"]}]
-    have = {n: next((p for p in (folder / "design" / n, pcb.parent / "design" / n, pcb.parent / n) if p.is_file()), None) for n in ("board-graph.json", "ledger.json", "intent.json", "change-plan.json", "baseline.xml")}
+    have = {n: next((p for p in (folder / "design" / n, pcb.parent / "design" / n, pcb.parent / n) if p.is_file()), None) for n in ("board-graph.json", "ledger.json", "intent.json", "change-plan.json", "baseline.xml", "baseline.kicad_pcb")}
+    if have["baseline.kicad_pcb"] and found:
+        checks.append({"name": "copper changes", "run": ["pcb_audit.py", "layout-diff", str(have["baseline.kicad_pcb"]), str(pcb)]})
     if net.is_file():
         checks.append({"name": "wiring", "run": ["netlist_rules.py", str(net)]})
         graph, led = have["board-graph.json"], have["ledger.json"]
         if graph:
             checks.append({"name": "calculation", "run": ["board_graph.py", "check", str(graph), str(net), *(["--board", str(pcb)] if found else [])]})
         if led:
-            checks.append({"name": "pins", "run": ["ledger.py", "check", str(led), str(net), *(["--graph", str(graph)] if graph else []), *(["--texts", str(led.parent / "datasheets")] if (led.parent / "datasheets").is_dir() else [])]})
+            checks.append({"name": "pins", "run": ["ledger.py", "check", str(led), str(net), *(["--graph", str(graph)] if graph else []), *(["--texts", str(texts)] if (texts := next((p for p in (led.parent / "datasheets", folder / "datasheets", folder / "docs" / "datasheets") if p.is_dir()), None)) else [])]})
         if have["intent.json"]:
             checks.append({"name": "intent", "run": ["intent_check.py", str(have["intent.json"]), str(net)]})
         if have["baseline.xml"]:
             checks.append({"name": "changes", "run": ["ledger.py", "diff", str(have["baseline.xml"]), str(net), *(["--plan", str(have["change-plan.json"])] if have["change-plan.json"] else [])]})
     else:
-        open_points.append("wiring, currents, and pins: there is no netlist")
-    open_points += [text for name, text in (("board-graph.json", "voltages, currents, heat, and ratings: no design/board-graph.json (board_graph.py draft)"),
+        undone.append("wiring, currents, and pins: there is no netlist")
+    undone += [text for name, text in (("board-graph.json", "voltages, currents, heat, and ratings: no design/board-graph.json (board_graph.py draft)"),
                                             ("ledger.json", "pins against the datasheets: no design/ledger.json (ledger.py draft)")) if not have[name]]
     open_points += ["loop stability, EMC, mechanics, firmware, and the datasheets themselves: no script judges them", "fabrication files: run drc_audit.py gerber-match and bom-cpl-match on the package that is sent"]
-    checks = checks if found else checks[1:]  # the scan would only repeat that the board is missing
-    return {"board": str(pcb), "checks": checks, "not_checked": open_points}
+    return {"board": str(pcb), "checks": checks, "not_checked": open_points, "undone": undone}
 
 
 def main() -> int:
@@ -199,16 +241,19 @@ def main() -> int:
             print(f"    {f['text'][:200]}")
         if len(r["findings"]) > 5:
             print(f"    ... {len(r['findings']) - 5} more in the report")
+    undone = cfg.get("undone") or []
+    for text in undone:
+        print(f"NOT DONE    {text}")
     for text in cfg.get("not_checked") or []:
         print(f"NOT CHECKED {text}")
     states = [r["state"] for r in results]
-    rc = 1 if "FAIL" in states else 2 if {"UNCHECKABLE", "ERROR"} & set(states) else 0
+    rc = 1 if "FAIL" in states else 2 if {"UNCHECKABLE", "ERROR"} & set(states) or undone else 0
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.with_name(out.name + ".json").write_text(json.dumps({"verdict": rc, "results": results, "not_checked": cfg.get("not_checked") or []}, indent=1), encoding="utf-8")
+        out.with_name(out.name + ".json").write_text(json.dumps({"verdict": rc, "results": results, "not_done": undone, "not_checked": cfg.get("not_checked") or []}, indent=1), encoding="utf-8")
         out.with_name(out.name + ".sarif").write_text(json.dumps(to_sarif(results, str(cfg.get("board", args.config))), indent=1), encoding="utf-8")
-    print("CHECKS: " + " | ".join(f"{states.count(s)} {s}" for s in ("PASS", "FAIL", "UNCHECKABLE", "ERROR", "SKIPPED") if s in states or s in ("PASS", "FAIL")))
+    print("CHECKS: " + " | ".join(f"{states.count(s)} {s}" for s in ("PASS", "FAIL", "UNCHECKABLE", "ERROR", "SKIPPED") if s in states or s in ("PASS", "FAIL")) + (f" | {len(undone)} NOT DONE" if undone else ""))
     return rc
 
 

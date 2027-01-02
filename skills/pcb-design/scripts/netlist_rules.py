@@ -221,7 +221,9 @@ def check_transistor_pins(d: Netlist):
     for ref in sorted(d.value):
         if not d.is_a(ref, "Q"):
             continue
+        word = {"GATE": "G", "DRAIN": "D", "SOURCE": "S", "BASE": "B", "COLLECTOR": "C", "EMITTER": "E"}
         fn = {p: re.sub(r"\d+$", "", f).upper() for p, (_, f, _) in d.pins[ref].items()}
+        fn = {p: word.get(f, f) for p, f in fn.items()}
         kind = {"G", "D", "S"} if {"G", "D", "S"} <= set(fn.values()) else {"B", "C", "E"} if {"B", "C", "E"} <= set(fn.values()) else None
         if kind is None:
             continue
@@ -230,26 +232,55 @@ def check_transistor_pins(d: Netlist):
         tab = (re.search(r"TabPin(\d+)", fp) or ["", "2"])[1]
         if TAB_PACKAGE.search(fp) and not re.search(r"-[5-9](_|$)", fp) and fn.get(tab) in kind - {back}:
             yield "VIOLATION", "package-pinout", ref, f"pad {tab} is the tab of {fp.split(':')[-1]} and the symbol calls it {fn[tab]}; the tab of a transistor is its {'drain' if back == 'D' else 'collector'}, so the symbol has the wrong pin order"
+        elif TAB_PACKAGE.search(fp) and len(fn) == 3 and fn.get("1") in ("S", "E") and fn.get(tab) == back:
+            yield "REVIEW", "package-pinout", ref, f"pad 1 of {fp.split(':')[-1]} is the {'source' if back == 'D' else 'emitter'} in the symbol; nearly all such parts have the {'gate' if back == 'D' else 'base'} there, compare with the datasheet"
         elif re.search(r"SOT-?23(-3)?(_|$)", fp) and fn.get("3") in kind - {back}:
             yield "REVIEW", "package-pinout", ref, f"pad 3 of a three-pin SOT-23 is nearly always the {'drain' if back == 'D' else 'collector'}, the symbol calls it {fn['3']}; compare with the datasheet"
 
 
-HOLD_PIN = re.compile(r"~?\{?(DE|RE|N?RE|OE\d?|N?OE|TXEN|EN\d?|ENABLE|STBY?|SLEEP|N?SLP|INH|SHDN|SHUTDOWN|RTS)\}?N?", re.I)
+HOLD_PIN = re.compile(r"[~/]?\{?/?(DE|N?RE|RE[_/]?N|RE#|OE\d?|N?OE|TXEN|EN\d?|ENABLE|STBY?|SLEEP|N?SLP|INH|SHDN|SHUTDOWN)\}?N?", re.I)
 
 
 def check_reset_levels(d: Netlist):
     """Control pins that only a controller pin holds: while it is in reset or being programmed, nothing defines their level."""
+    def onward(ref: str, net: str) -> str | None:
+        ends = {n for n, _, _ in d.pins[ref].values()}
+        return next(iter(ends - {net})) if len(ends) == 2 else None
+
     for net, rows in d.net.items():
         held = [(r, f) for r, _, f, t in rows if d.is_a(r, "U") and HOLD_PIN.fullmatch(f) and not t.startswith(("output", "power"))]
-        drive = [r for r, _, f, t in rows if d.is_a(r, "U") and t in ("bidirectional", "tri_state") and not HOLD_PIN.fullmatch(f)]
-        if not held or not drive or len(held) + len(drive) != len(rows) or d.is_gnd(net):
-            continue  # anything else on the net (resistor, connector, second chip) may hold it
-        names = {re.sub(r"[~{}]", "", f).upper() for _, f in held}
-        ref = held[0][0]
+        if not held or d.is_gnd(net) or d.is_supply(net):
+            continue
+        ref, seen, todo, drive, fixed = held[0][0], {net}, [net], [], False
+        while todo:  # through series resistors to whatever drives or pulls
+            here = todo.pop()
+            for r, p, f, t in d.net[here]:
+                if (r, f) in held or d.is_a(r, "C") or d.is_a(r, "TP") or d.is_a(r, "D"):
+                    continue  # none of these sets a level
+                if d.is_a(r, "R") and (far := onward(r, here)) is not None:
+                    if d.is_gnd(far) or d.is_supply(far):
+                        fixed = True
+                    elif far not in seen and len(seen) < 4:
+                        seen.add(far)
+                        todo.append(far)
+                elif d.is_a(r, "U") and r != ref and t in ("bidirectional", "tri_state", "passive", "unspecified"):
+                    drive.append(r)
+                else:
+                    fixed = True  # an output, a connector, a switch, a transistor: not for this rule to judge
+        if fixed or len(set(drive)) != 1:
+            continue
+        names = {re.sub(r"[~{}/#_]", "", f).upper() for _, f in held}
         if "DE" in names and names & {"RE", "NRE", "REN"}:
             yield "REVIEW", "reset-level", ref, f"{short(net)}: DE and RE are joined and only {drive[0]} drives them. Inside the chip DE is usually pulled down and RE up, so during reset the level lies in between and the driver may hold the bus: add 1k to 10k to ground"
         else:
             yield "REVIEW", "reset-level", ref, f"{short(net)}: only {drive[0]} drives {', '.join(sorted(names))}; during its reset the level comes from a pull inside {ref}, if the datasheet names one"
+
+
+def check_packs(d: Netlist):
+    """Resistor packs whose pins do not tell which two belong together."""
+    for ref in sorted(d.value):
+        if re.match(r"(RN|RA|RP)\d", ref) and "@" not in ref and len(d.pins[ref]) >= 4:
+            yield "REVIEW", "pack-not-read", ref, "the pin names do not say which pads form a resistor (R1.1, R1.2, ...), so its pull-ups and dividers are not seen by any check"
 
 
 def _i2c_role(text: str) -> str | None:
@@ -494,7 +525,7 @@ def main() -> int:
         if args.rails and (not isinstance(rails, dict) or not rails or any(not isinstance(v, list) or len(v) not in (2, 3) for v in rails.values())):
             raise Uncheckable("rails.json must map a regex to [min, max] or [min, max, surge]")
         stat: Counter = Counter()
-        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_transistor_pins(d), *check_reset_levels(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
+        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_transistor_pins(d), *check_reset_levels(d), *check_packs(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
         if rails:
             found += check_voltage(d, rails, read_bom(args.bom) if args.bom else {}, stat)
     except (Uncheckable, OSError, ValueError, re.error, ET.ParseError) as exc:

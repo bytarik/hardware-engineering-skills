@@ -16,7 +16,7 @@ import math
 import re
 import sys
 import xml.etree.ElementTree as ET
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
@@ -1845,6 +1845,13 @@ def cmd_layout_diff(args: argparse.Namespace) -> int:
     if gone:
         print(f"REVIEW {len(gone)} net(s) no longer exist under the same name: {', '.join(gone[:5])}")
     bad = notes = poured = 0
+    shape = lambda q, n: Counter([(s.layer, *sorted([(round(s.x1, 3), round(s.y1, 3)), (round(s.x2, 3), round(s.y2, 3))]), round(s.width, 3)) for s in q[1][n]] + [(round(v.x, 3), round(v.y, 3), v.size, v.drill) for v in q[2][n]])
+    touched = sorted({_short(n, new[0]) for n in {*old[1], *new[1], *old[2], *new[2]} if n and shape(old, n) != shape(new, n)})
+    spot = lambda q: {f.ref: (round(f.fx, 3), round(f.fy, 3), round(f.deg % 360, 2), f.layer) for f in q[0].footprints.values()}
+    was, now = spot(old), spot(new)
+    moved = sorted(r for r in was if r in now and was[r] != now[r])
+    print(f"TOUCHED {len(touched)} net(s) with other tracks or vias: {', '.join(touched[:15]) or 'none'}" + (f" and {len(touched) - 15} more" if len(touched) > 15 else "")
+          + f" | moved parts: {', '.join(moved[:10]) or 'none'} | added: {', '.join(sorted(set(now) - set(was))[:10]) or 'none'} | removed: {', '.join(sorted(set(was) - set(now))[:10]) or 'none'}")
     for net in common:
         name = _short(net, new[0])
         if net in old[4] or net in new[4]:

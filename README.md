@@ -22,9 +22,9 @@ Then ask your agent: *"Use pcb-design to review this KiCad board."*
 python3 skills/pcb-design/scripts/run_checks.py path/to/kicad-project
 ```
 
-It finds the boards and every sheet, compares schematic, layout, and netlist, runs ERC and DRC, and then runs **DRC once more on a copy with every switched-off or lowered rule back on**. It ends with a list of what was not checked.
+It finds the boards and every sheet, compares schematic, layout, and netlist, runs ERC and DRC, and then runs **both once more on a copy where the rules against shorts, bad holes, and open pins are back on** if the project had switched off, lowered, or hidden them. It ends with a list of what was not done. Without a board graph and a pin ledger that list is not empty, and the exit code is 2, not 0.
 
-That second DRC is there for a reason. Version 0.4.0 of a public 100 A battery board ([LibreSolar BMS C1](https://github.com/LibreSolar/bms-c1)) had copper 0.1 mm from a locating hole, and DRC said nothing because its copper-to-hole rule was 0. In one user's batch [that hole was plated and shorted 3.3 V to ground](https://github.com/LibreSolar/bms-c1/issues/55):
+That second DRC was added after reading about a real failure. Version 0.4.0 of a public 100 A battery board ([LibreSolar BMS C1](https://github.com/LibreSolar/bms-c1)) had copper 0.1 mm from a locating hole, and DRC said nothing because its copper-to-hole rule was 0. In one user's batch [that hole was plated and shorted 3.3 V to ground](https://github.com/LibreSolar/bms-c1/issues/55):
 
 ```text
 REVIEW  [weak-rule] copper to hole (min_hole_clearance) is 0, so DRC does not test it

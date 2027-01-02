@@ -40,19 +40,21 @@ Between the rounds the gaps were closed and limits from the datasheets were adde
 
 ## A public board against its own history
 
-The [LibreSolar BMS C1](https://github.com/LibreSolar/bms-c1) is a tested 16-cell, 100 A battery board: about 210 parts, 4 layers, 5 sheets, CERN-OHL-W. Its issue list says what really went wrong, which makes it an answer key. The findings on the current version (v0.4.2, commit `7c2dcc1`) were written down **before** the README, test report, and issues were read. This is one board, and not a fourth blind round: the tool was corrected on it, mostly false alarms.
+The [LibreSolar BMS C1](https://github.com/LibreSolar/bms-c1) is a tested 16-cell, 100 A battery board: about 210 parts, 4 layers, 5 sheets, CERN-OHL-W. Its issue list says what really went wrong, which makes it an answer key. Of nine reports, **3 were found before reading them, 3 only by rules that were added after reading, and 3 not at all.** The findings on the current version (v0.4.2, commit `7c2dcc1`) were written down **before** the README, test report, and issues were read. This is one board, and not a fourth blind round: the tool was corrected on it, mostly false alarms.
 
 | Reported by its users or maker | Result |
 |---|---|
 | [Voltage spikes destroy the buck converter](https://github.com/LibreSolar/bms-c1/issues/68) | **Found before reading:** the TVS clamps at 113 V, above the converter (85 V) and the MOSFETs (80 V) |
-| [Battery voltage too close to ground](https://github.com/LibreSolar/bms-c1/issues/10) | **Found before reading:** five net pairs at 67 V or more, 0.21 to 0.35 mm apart |
-| [87 to 91 C at 100 A without heat sink](https://github.com/LibreSolar/bms-c1/issues/42), 66 to 67 C above the room | **Calculated before reading:** MOSFETs 45 C (average one) to 64 C (busiest one) above the air, from the datasheet's test-board value, so a little too cool |
-| [Locating hole of the USB socket shorts 3.3 V to ground](https://github.com/LibreSolar/bms-c1/issues/55) (v0.4.0) | KiCad's DRC does not mention it, the rule was 0. Found by the second DRC with all rules on, **added after** reading the issue |
+| [Battery voltage too close to ground](https://github.com/LibreSolar/bms-c1/issues/10) | **Found before reading:** five net pairs at 67 V or more, 0.21 to 0.35 mm apart; a correction made later added a sixth |
+| [87 to 91 C at 100 A without heat sink](https://github.com/LibreSolar/bms-c1/issues/42), 66 to 67 C above the room | **Calculated before reading:** MOSFETs 45 C (average one) to 64 C (busiest one) above the air, from the datasheet's test-board value. The agreement is partly luck: the FETs do not heat each other in this calculation, and the busiest one is assumed to carry 1.2 times its share |
+| [Locating hole of the USB socket shorts 3.3 V to ground](https://github.com/LibreSolar/bms-c1/issues/55) (v0.4.0) | KiCad's DRC does not mention it, the rule was 0. Found by the second DRC with that rule back on, **added after** reading the issue |
 | [MOSFET with the wrong pin order](https://github.com/LibreSolar/bms-c1/issues/36) (v0.3.1) | Found by the rule for transistor packages, **added after** reading. It reports the old version and is silent on the corrected one |
 | [Copper thickness in the note differs from the stackup](https://github.com/LibreSolar/bms-c1/issues/47) | Found by the project scan, **added after** reading |
-| [Is the reverse-polarity diode the wrong way round?](https://github.com/LibreSolar/bms-c1/issues/40), [pulse current of a small diode](https://github.com/LibreSolar/bms-c1/issues/33), [an unneeded diode](https://github.com/LibreSolar/bms-c1/issues/69) | **Not found.** Nothing calculates these parts; they are only listed as not calculated |
+| [Is the reverse-polarity diode the wrong way round?](https://github.com/LibreSolar/bms-c1/issues/40) | **Not found.** Nothing calculates this part; it is only listed as not calculated |
+| [Pulse current of a small diode](https://github.com/LibreSolar/bms-c1/issues/33) | **Not found**, same reason |
+| [An unneeded diode](https://github.com/LibreSolar/bms-c1/issues/69) | **Not found**, same reason |
 
-The tool also reported two push-pull outputs on one CAN receive line. The schematic notes that only one of the two transceivers is fitted, but neither is marked so. Its first run on this board raised 17 violations; 7 were left after the false ones were corrected, and five of those are the spacing in the second row.
+The tool also reported two push-pull outputs on one CAN receive line. The schematic notes that only one of the two transceivers is fitted, but neither is marked so. Its first run on this board raised 17 violations, and **10 of them were judged false** and corrected. A stricter review of those corrections brought two lines back, so nine are reported today: the clamp, the two outputs, six spacings, and one via on the 100 A path, calculated at 41 C above the air with a limit of 40 C. That last one is a borderline result of a simple model, not a proven fault.
 
 ## A new board designed with the skill
 
@@ -62,7 +64,9 @@ An agent that knew nothing of this project got a one-page wish list (24 V field 
 - **False alarms:** four, all one cause. The logic input of a high-side switch was taken for its supply pin.
 - **Missed, found by a second reader:** `DE` and `RE` of the RS-485 chip joined without a resistor, so the bus driver is undefined during reset. The pin ledger had a correct quote for each pin and the wrong conclusion for the pair.
 
-The false alarm and the miss are corrected and have tests. One board by one agent is an example, not a measurement.
+The false alarm and the miss are corrected and have tests. The same agent then revised the board with the corrected skill. Looking for more faults of that kind, it found one that no script here can see: the boot program of the microcontroller drives one pin high, and that pin switched an output on. Revision 0.2 moves it and adds the missing resistor: 144 parts, ERC 0, DRC 0, and no copper changed outside the plan. The agent also fed the change check four wrong revisions. Two got through, a resistor to the wrong rail and a resistor of the wrong value; a plan can now say both (`expect`).
+
+One board by one agent is an example, not a measurement.
 
 ## Limits of this test
 

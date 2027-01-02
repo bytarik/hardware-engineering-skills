@@ -21,9 +21,18 @@ python3 -B <S>/scripts/run_checks.py <folder> --out design/gates/checks         
 python3 -B <S>/scripts/ledger.py draft design/gates/netlist.xml --out design/ledger.json
 python3 -B <S>/scripts/ledger.py check design/ledger.json design/gates/netlist.xml --texts design/datasheets --graph design/board-graph.json
 python3 -B <S>/scripts/ledger.py diff design/baseline.xml design/gates/netlist.xml --plan design/change-plan.json
+python3 -B <S>/scripts/ledger.py accept design/ledger.json design/gates/netlist.xml U4.12 U4.13 --because "10k to GND now holds EN low in reset"  # after reading them again
 ```
 
-`run_checks.py <folder>` looks for `board-graph.json`, `ledger.json`, `intent.json`, `baseline.xml`, and `change-plan.json` in `design/`, and for datasheets in `design/datasheets/`. Files it cannot find appear as `NOT CHECKED`.
+`run_checks.py <folder>` looks for `board-graph.json`, `ledger.json`, `intent.json`, `baseline.xml`, `baseline.kicad_pcb`, and `change-plan.json` in `design/`, and for datasheets in `design/datasheets/`, `datasheets/`, or `docs/datasheets/`.
+
+- `NOT DONE` could have been checked and was not: no `kicad-cli`, no report from it, no board graph, no ledger. The exit code is then 2.
+- `NOT CHECKED` is what no script judges. It is for you to answer and does not change the exit code.
+- The second DRC and ERC raise the rules against shorts, bad holes, and open pins that were ignored, turned into warnings, lowered, or excluded. Exceptions in `.kicad_dru` stay in force and are listed as `rule-exception`: read their conditions.
+
+**Ledger fields:** `quote` must stand in the datasheet text, `page` is for the reader and is not checked. `source` names another document when the proof is not in the datasheet of the part, for example `"source": "AN2606.pdf"`. A `quotes-not-checked` or `tolerance-without-quote` line keeps the ledger open (exit code 2).
+
+**Change plan:** `{"changes": [{"id": "1", "why": "RE and DE float in reset", "parts": ["R48"], "expect": {"R48": "10k", "R48.2": "GND"}}]}`. Without `expect` a new part with the wrong value or on the wrong rail counts as planned.
 
 ## 1. Gates, evidence, release manifest
 
@@ -92,7 +101,7 @@ python3 -B <S>/scripts/pcb_audit.py via-budget board.kicad_pcb --critical "ESTOP
 python3 -B <S>/scripts/pcb_audit.py esd-ground board.kicad_pcb --refs D1,D2,U7
 python3 -B <S>/scripts/pcb_audit.py noisy-plane board.kicad_pcb --noisy "VBUS|SW" --victims "SCK|CS|ADC"
 python3 -B <S>/scripts/pcb_audit.py return-path board.kicad_pcb --nets "CLK|SCK|USB|PWM" --max-extra-mm 6  # without --nets: review list only
-python3 -B <S>/scripts/pcb_audit.py layout-diff accepted.kicad_pcb board.kicad_pcb --nets "SW|GATE|SENSE"  # after every re-route
+python3 -B <S>/scripts/pcb_audit.py layout-diff accepted.kicad_pcb board.kicad_pcb --nets "SW|GATE|SENSE"  # after every re-route; TOUCHED lists every net and part that changed
 python3 -B <S>/scripts/copper_solver.py board.kicad_pcb design/copper.json --outer-oz 2 --inner-oz 1  # experimental, pours + vias
 python3 -B <S>/scripts/gerber_audit.py open-vias release/gerbers.zip
 python3 -B <S>/scripts/run_checks.py design/checks.json --out design/gates/checks  # all of the above in parallel -> JSON + SARIF

@@ -125,21 +125,46 @@ def _shape_gap(a: list[Piece], b: list[Piece]) -> float:
     return min(_pieces_gap(x, y) for x in a for y in b)
 
 
-def via_rise_between_pours(amps: float, drill_mm: float, length_mm: float = 1.6, plate_mm: float = 0.018) -> float:
-    """Rise in C of a plated barrel above the air when a pour at each end cools it.
+def via_rise_between_pours(amps: float, drill_mm: float, loss_w: float, others_mm: list[float], area_mm2: float, pour_mm: float = 0.07, length_mm: float = 1.6, plate_mm: float = 0.018, one_end: bool = False) -> float:
+    """Rise in C above the air of the busiest barrel, when pours at both ends carry its heat away together with that of its neighbours.
 
-    Two parts, both for copper at 80 C: the barrel as a bar heated evenly and held at both ends, P L / (8 k A), and the way of
-    that heat into a 10 mm disc of two 35 um pours, ln(10 / r) / (2 pi k 0.07), and from there to air at 10 W/m2K on both faces.
+    Copper at 80 C. The barrel: P L / (8 k A), a bar heated evenly and held at both ends, or four times that when only one end
+    leads to enough copper (one_end). The pour: a disc of its real area, where
+    each via adds P ln(R / distance) / (2 pi k t), and the heat of all of them leaves to air at 10 W/m2K on both faces. Current
+    that narrows from the pour into the hole heats it too. Neighbours are taken as hard-working as the busiest via, until all of
+    them together make the loss_w that the copper solution found for the whole net.
     """
-    area = math.pi * (drill_mm + plate_mm) * plate_mm
-    watts = amps * amps * 2.13e-5 * length_mm / area
-    disc = math.log(10.0 / (drill_mm / 2.0)) / (2.0 * math.pi * 0.385 * 0.07) + 1.0 / (1e-5 * 2.0 * math.pi * 100.0)
-    return watts * (length_mm / (8.0 * 0.385 * area) + disc)
+    section, k, rho = math.pi * (drill_mm + plate_mm) * plate_mm, 0.385, 2.13e-5
+    r0, edge = drill_mm / 2.0, max(math.sqrt(area_mm2 / math.pi), drill_mm)
+    watts = amps * amps * (rho * length_mm / section + 2.0 * rho * math.log(max(edge / r0, 1.0)) / (math.pi * pour_mm))
+    near = sorted(others_mm)[:max(0, math.ceil(loss_w / max(watts, 1e-12)) - 1)]
+    spread = sum(math.log(max(edge / max(x, r0), 1.0)) for x in [r0, *near]) / (2.0 * math.pi * k * pour_mm)
+    return watts * (length_mm / ((2.0 if one_end else 8.0) * k * section) + spread + (1 + len(near)) / (2.0 * 1e-5 * area_mm2))
 
 
-def _in_two_pours(board: Any, net: str, x: float, y: float) -> bool:
+def _pours_at(board: Any, net: str, x: float, y: float) -> dict[str, tuple[float, list[tuple[float, float]]]]:
+    """{layer: (area, outline)} of the filled pours of a net that a via at x, y joins."""
     from pcb_audit import _in_poly
-    return len({layer for z in board.zones if z.net == net for layer, pts in z.polygons if _in_poly(pts, x, y)}) >= 2
+    size = lambda pts: abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1]))) / 2.0
+    found: dict[str, tuple[float, list[tuple[float, float]]]] = {}
+    for z in board.zones:
+        for layer, pts in z.polygons if z.net == net else []:
+            if _in_poly(pts, x, y) and size(pts) > found.get(layer, (0.0, []))[0]:
+                found[layer] = (size(pts), pts)
+    return found
+
+
+def _via_rise(board: Any, net: str, x: float, y: float, drill: float, amps: float, loss_w: float, oz: tuple[float, float]) -> float | None:
+    """Rise of a via that joins pours on two layers; None when it does not, or when its current density is beyond any such estimate."""
+    from pcb_audit import _in_poly
+    pours = _pours_at(board, net, x, y)
+    if len(pours) < 2 or amps / (math.pi * (drill + 0.018) * 0.018) > 200.0:
+        return None
+    area, outline = max(pours.values(), key=lambda p: p[0])
+    others = [d for v in board.vias if v.net == net and 0.01 < (d := math.dist((v.x, v.y), (x, y))) and _in_poly(outline, v.x, v.y)]
+    wide = [layer for layer, (size, _) in pours.items() if size >= 0.25 * area]  # a small island at one end cools nothing
+    copper = sum(0.0348 * oz[0 if layer in ("F.Cu", "B.Cu") else 1] for layer in wide)
+    return via_rise_between_pours(amps, drill, loss_w, others, area, copper, one_end=len(wide) < 2)
 
 
 def _hv_nets(g: BoardGraph) -> dict[str, tuple[float, float, float | None]]:
@@ -230,16 +255,29 @@ def _check_hv_clearance(g: BoardGraph, board: Any, add) -> int:
 
     span = max(v[1] for v in hv_nets.values()) - min([0.0] + [v[0] for v in hv_nets.values()])
     widest = max(_min_hv_clearance_mm(span, False, k)[1] for k in ("PP", "TP", "TT"))
-    worst: dict[tuple[str, str], tuple[float, float, float, float, str]] = {}
-    pin_gaps: dict[tuple[str, str], tuple[float, str]] = {}
+    worst: dict[tuple[str, str, str], tuple[float, float, float, float, str]] = {}  # the third key is the chip whose pins leave no more room
+    chip_pairs: dict[tuple[str, str], list[tuple[float, str, Any, Any]]] = {}
 
-    def pin_gap(pair: tuple[str, str]) -> tuple[float, str]:
-        """Smallest distance between pins of one chip that carry these two nets: no track to those pins can keep more."""
-        if pair not in pin_gaps:
-            gaps = [(_shape_gap(a.outline, b.outline), ref) for ref, fp in board.footprints.items() if len(fp.pads) > 2
-                    for a in fp.pads if a.net == pair[0] for b in fp.pads if b.net == pair[1] and set(a.layers) & set(b.layers)]
-            pin_gaps[pair] = min(gaps, default=(math.inf, ""))
-        return pin_gaps[pair]
+    def at_chip(net_a: str, shape_a: list[Piece], net_b: str, shape_b: list[Piece], layer: str, gap: float, need: float) -> str:
+        """The chip whose own pins on these nets are no further apart than `gap`, when both pieces of copper lie at those pins (1 mm) and come this close only there."""
+        if (net_a, net_b) not in chip_pairs:
+            chip_pairs[net_a, net_b] = [(_shape_gap(a.outline, b.outline), ref, a, b) for ref, fp in board.footprints.items() if len(fp.pads) > 2 and re.match(r"(U|IC|Q)\d", ref)
+                                        for a in fp.pads if a.net == net_a for b in fp.pads if b.net == net_b and set(a.layers) & set(b.layers)]
+        def leaving(shape: list[Piece], pin: Any) -> list[Piece]:
+            """The part of a track that is more than 2 mm away from the pin: there it could have been drawn further apart."""
+            out = []
+            for pts, r in shape if len(shape) == 1 and len(shape[0][0]) == 2 else []:
+                (x1, y1), (x2, y2) = pts
+                steps = [(x1 + (x2 - x1) * k / 40, y1 + (y2 - y1) * k / 40) for k in range(41)]
+                far = [_shape_gap([([p], r)], pin.outline) > 2.0 for p in steps]
+                out += [([p, q], r) for p, q, u, v in zip(steps, steps[1:], far, far[1:]) if u and v]
+            return out
+
+        for apart, ref, a, b in chip_pairs[net_a, net_b]:
+            if apart <= gap + 1e-3 and layer in a.layers and layer in b.layers and _shape_gap(shape_a, b.outline) <= 1.0 and _shape_gap(shape_b, a.outline) <= 1.0:
+                if not any(_shape_gap([p], other) < need - 1e-6 for shape, pin, other in ((shape_a, a, shape_b), (shape_b, b, shape_a)) for p in leaving(shape, pin)):
+                    return f"{ref}, pins {apart:.3f} mm apart"
+        return ""
 
     done: set[tuple[int, int, bool]] = set()
     for k, (net, layers, shape, ref, label) in enumerate(items):
@@ -262,16 +300,16 @@ def _check_hv_clearance(g: BoardGraph, board: Any, add) -> int:
                 viol, rev = (0.0, 0.0) if dv < 30.0 else _min_hv_clearance_mm(dv, inner, "".join("T" if x == "" else "V" if x == "+" else "P" for x in (ref, oref)))
                 viol, rev = max(viol, own), max(rev, own)  # a clearance asked for a net can only add to the one its voltage needs
                 gap = _shape_gap(shape, oshape)
-                pair = (min(net, other), max(net, other))
+                pair = (min(net, other), max(net, other), at_chip(net, shape, other, oshape, lyr, gap, viol) if gap < viol - 1e-6 else "")
                 if gap < rev and (pair not in worst or gap - viol < worst[pair][0] - worst[pair][1]):
                     worst[pair] = (gap, viol, rev, dv, f"{lyr}: {label} to {olabel}")
 
     close = []
     at_pins = []
-    for (na, nb), (gap, viol, rev, dv, where) in sorted(worst.items(), key=lambda x: x[1][0] - x[1][1]):
+    for (na, nb, chip), (gap, viol, rev, dv, where) in sorted(worst.items(), key=lambda x: x[1][0] - x[1][1]):
         text = f"{short(na)} to {short(nb)} (dV={dv:g} V): {max(gap, 0.0):.3f} mm"
-        if gap < viol - 1e-6 and pin_gap((na, nb))[0] <= gap + 1e-3:
-            at_pins.append(f"{text} at {pin_gap((na, nb))[1]}, pins {pin_gap((na, nb))[0]:.3f} mm apart")
+        if gap < viol - 1e-6 and chip:
+            at_pins.append(f"{text} at {chip}")
         elif gap < viol - 1e-6:
             add("VIOLATION", "board", "hv-clearance", f"{text} < {viol:g} mm clearance ({where})")
         else:
@@ -579,10 +617,11 @@ def _run_pcb_back_annotation(g: BoardGraph, board_path: str, target_block: str |
             drill = min((v.drill for v in board.vias if v.net == net and math.dist((v.x, v.y), top_via[1:3]) < 0.01), default=0.5)
             hot = (total_i * top_via[0] / ipc2221_current(math.pi * (drill + 0.018) * 0.018 / 0.00064516, 1.0, 0.024)) ** (1 / 0.44)  # rise in C
             note = f"via at ({top_via[1]:.1f}, {top_via[2]:.1f}), {drill:.2f} mm drill, carries {total_i * top_via[0]:.1f} A: about {hot:.0f} C rise by IPC-2221"
-            if hot > 40.0 and _in_two_pours(board, net, *top_via[1:3]) and (own := via_rise_between_pours(total_i * top_via[0], drill)) <= 20.0:
-                add("REVIEW", bname, "pcb-via-between-pours", f"{short(net)}: {note}, which treats the barrel as a long wire; the pours at both ends cool it to about {own:.0f} C above them. Add vias if there is room")
+            own = _via_rise(board, net, *top_via[1:3], drill, total_i * top_via[0], total_i * total_i * r_ohm, g.copper_oz) if hot > 40.0 else None
+            if own is not None and own <= 40.0:  # the same 40 C that tracks may rise
+                add("REVIEW", bname, "pcb-via-between-pours", f"{short(net)}: {note}, which treats the barrel as a long wire. With the pours that cool it and the vias beside it, the heat of the vias alone makes about {own:.0f} C; add vias if there is room")
             elif hot > 40.0:
-                why.append(note)
+                why.append(note + (f", about {own:.0f} C when the pours at both ends and the vias beside it are counted (limit 40 C)" if own is not None else ""))
             elif hot > 20.0:
                 add("REVIEW", bname, "pcb-via-warm", f"{short(net)}: {note}")
         if why:

@@ -204,7 +204,10 @@ class ComponentNode:
         """Voltage rating: limits first, then the value ('10uF 50V'), then a symbol field such as 'Voltage' or 'min. 100V'."""
         if self.limits.get("v_abs_max") is not None:
             return float(self.limits["v_abs_max"])
-        for text in (self.value, *(v for k, v in self.fields.items() if RATING_FIELD.search(k))):
+        free = re.compile(r"remark|note|comment", re.I)  # "24V bus decoupling" is no rating, "min. 100V" is one
+        meant = re.compile(r"(\bmin\b\.?|at least|rated|rating|>=?|≥)[^,;\d]{0,12}\d+(\.\d+)?\s*V|^\s*\d+(\.\d+)?\s*V(DC)?\s*$", re.I)
+        told = [v if not free.search(k) else m[0] for k, v in self.fields.items() if RATING_FIELD.search(k) and (m := meant.search(v) or not free.search(k))]
+        for text in (self.value, *told):
             if m := re.search(r"(?<![\w.])(\d+(?:\.\d+)?)\s*V(?:DC)?(?![A-Za-z])", text.replace(",", "."), re.I):
                 return float(m[1])
         for k, v in self.fields.items():
@@ -368,7 +371,7 @@ class BoardGraph:
             if own := array_parts({pad: p.fn for pad, p in cn.pins.items()}):
                 self.arrays[ref] = self.nodes.pop(ref)
                 for pad, name in own.items():
-                    one = self.nodes.setdefault(f"{name}@{ref}", replace(cn, ref=f"{name}@{ref}", pins={}, limits={}))
+                    one = self.nodes.setdefault(f"{name}@{ref}", replace(cn, ref=f"{name}@{ref}", pins={}, limits={}, pin_specs={}, fields=dict(cn.fields)))
                     one.pins[pad] = replace(cn.pins[pad], ref=one.ref)
                     row = self.nets[cn.pins[pad].net].terminals
                     row[row.index(cn.pins[pad])] = one.pins[pad]
@@ -475,6 +478,10 @@ class BoardGraph:
         # Node metadata
         wrong: list[str] = []
         for ref, ndata in (spec.get("nodes") or {}).items():
+            if ref in self.arrays and isinstance(ndata, dict):
+                for one in (c for r, c in self.nodes.items() if r.endswith(f"@{ref}")):
+                    one.source, one.limits = str(ndata.get("source") or "").strip(), dict(ndata.get("limits") or {})
+                continue
             if ref not in self.nodes or not isinstance(ndata, dict):
                 continue  # C1 reports missing/malformed node entries
             cn = self.nodes[ref]
@@ -528,39 +535,64 @@ class BoardGraph:
         return chain
 
     def ride_dv(self, net_a: str, net_b: str) -> float | None:
-        """Largest |V(a) - V(b)| when one rides on the other or both ride on a common net; None when 'rides' does not tie them."""
-        ground = lambda n: "GND" if self.is_gnd_net(n) else n
-        below = {ground(n): (lo, hi) for n, lo, hi in reversed(self.ride_chain(net_b))}
-        for n, lo, hi in self.ride_chain(net_a):
-            if ground(n) in below:
-                blo, bhi = below[ground(n)]
+        """Largest |V(a) - V(b)| when one rides on the other or both ride on a common net; None when 'rides' does not tie them.
+
+        Two nets that only meet at ground are two sources, and one may be off. Two that ride side by side (two gates on one rail)
+        may each be off too, so 0 V above the common net belongs to both ranges.
+        """
+        up, down = self.ride_chain(net_a), {n: (lo, hi) for n, lo, hi in reversed(self.ride_chain(net_b))}
+        for n, lo, hi in up:
+            meets = n if n in down else next((x for x in down if self.is_gnd_net(x)), None) if self.is_gnd_net(n) else None
+            if meets is None:
+                continue
+            blo, bhi = down[meets]
+            if n == net_a or meets == net_b:  # one below the other
                 return max(abs(lo - bhi), abs(hi - blo))
+            if self.is_gnd_net(n) or self.nets[net_a].powered_when != self.nets[net_b].powered_when:
+                return None
+            return max(abs(min(lo, 0.0) - max(bhi, 0.0)), abs(max(hi, 0.0) - min(blo, 0.0)))
         return None
 
-    def body_diode_forward(self, b: dict[str, Any]) -> bool | None:
-        """True when the body diode of a switch conducts from its input to its output, False when it blocks, None when unknown."""
-        cn = self.nodes.get(str(b.get("part")))
-        if b.get("type") != "switch" or not b.get("in") or not b.get("out") or cn is None or not (d := cn.pin_net(r"D\d?|DRAIN")) or not (src := cn.pin_net(r"S\d?|SOURCE")):
-            return None
+    def body_diodes(self, b: dict[str, Any]) -> list[bool | None]:
+        """For each transistor of a switch: does its body diode conduct from input to output? None when pins or channel do not tell."""
+        if b.get("type") != "switch" or not b.get("in") or not b.get("out"):
+            return []
         try:
-            ends = (self.resolve_net(str(b["in"])), self.resolve_net(str(b["out"])))
+            ends, seen = (self.resolve_net(str(b["in"])), self.resolve_net(str(b["out"]))), []
         except Uncheckable:
-            return None
-        p_type = cn.kind == "mosfet_p" or (cn.kind != "mosfet_n" and bool(re.search(r"PMOS|P-?CH|_P\b|PFET", f"{cn.about} {cn.value} {cn.sym}", re.I)))
-        return None if set(ends) != {d, src} else (d, src) == (ends if p_type else ends[::-1])
+            return []
+        for ref in self.twins(b):
+            cn = self.nodes.get(ref)
+            d, src = (cn.pin_net(r"D\d?|DRAIN"), cn.pin_net(r"S\d?|SOURCE")) if cn else (None, None)
+            text = f"{cn.about} {cn.value} {cn.sym}" if cn else ""
+            word = lambda c: bool(re.search(rf"{c}MOS|(?<![A-Za-z]){c}-?CH(?!IP)|{c}FET", text, re.I))  # not the "n-ch" of "on-chip"
+            kind = cn.kind if cn else ""
+            p_type = kind == "mosfet_p" if kind in ("mosfet_p", "mosfet_n") else word("P") if word("P") != word("N") else None
+            seen.append(None if d is None or src is None or set(ends) != {d, src} or p_type is None else (d, src) == (ends if p_type else ends[::-1]))
+        return seen
+
+    def body_diode_forward(self, b: dict[str, Any]) -> bool | None:
+        """True when any transistor of a switch conducts from input to output while off, False when all block, None when unknown."""
+        seen = self.body_diodes(b)
+        return True if True in seen else None if None in seen or not seen else False
 
     def back_to_back(self, b: dict[str, Any]) -> dict[str, Any] | None:
-        """The switch in series with b whose body diode points the other way, if nothing else is fed from the net between them."""
-        if self.body_diode_forward(b) is None:
+        """The switch in series with b whose body diodes all point the other way, if no block feeds or loads the net between them."""
+        mine = self.body_diode_forward(b)
+        if mine is None or len(set(self.body_diodes(b))) != 1:  # transistors side by side that point both ways block nothing
             return None
-        here = {self.resolve_net(str(b[s])): s for s in ("in", "out")}
+        nets = lambda x: [self.resolve_net(str(x[k])) for k in ("in", "out") if x.get(k)] + [self.resolve_net(str(p["net"])) for p in x.get("ports") or [] if isinstance(p, dict) and p.get("net")]
+        ends = {self.resolve_net(str(b[k])) for k in ("in", "out")}
         for o in self.blocks:
-            if o is b or self.body_diode_forward(o) in (None, self.body_diode_forward(b)):
+            if o is b or self.body_diode_forward(o) in (None, mine) or len(set(self.body_diodes(o))) != 1:
                 continue
-            for mine, theirs in (("out", "in"), ("in", "out")):
-                mid = self.resolve_net(str(o[theirs]))
-                if here.get(mid) == mine and not any(x is not b and x is not o and x.get("in") and self.resolve_net(str(x["in"])) == mid for x in self.blocks):
-                    return o
+            far = {self.resolve_net(str(o[k])) for k in ("in", "out")}
+            mid = ends & far
+            if len(mid) != 1 or len(ends | far) != 3:  # side by side is not in series
+                continue
+            in_line = self.resolve_net(str(b["out"])) == self.resolve_net(str(o["in"])) or self.resolve_net(str(b["in"])) == self.resolve_net(str(o["out"]))
+            if in_line and not any(x is not b and x is not o and x.get("type") != "clamp" and mid & set(nets(x)) for x in self.blocks):
+                return o
         return None
 
     def twins(self, b: dict[str, Any]) -> list[str]:
@@ -587,7 +619,7 @@ class BoardGraph:
         """All component refs owned by block b (explicit refs, patterns, sheet filter, auto-attached inductor)."""
         found: set[str] = set()
         for pat in b.get("parts") or []:
-            found |= {r for r in self.nodes if fnmatch.fnmatchcase(r, str(pat))}
+            found |= {r for r in self.nodes if fnmatch.fnmatchcase(r.split("@")[-1], str(pat)) or r == str(pat)}
         if b.get("sheet"):
             sh = str(b["sheet"])
             found |= {r for r, cn in self.nodes.items() if cn.sheet == sh}
@@ -861,15 +893,21 @@ def check_c1_integrity(
                 # Named supply pin cannot be hidden by an enable pin on the same net
                 pat = r"P?V?IN\d?|PVIN" if side == "in" else r"V?OUT\d?"
                 named = {p.net for p in cn.pins.values() if re.fullmatch(pat, p.fn, re.I)}
-                if side == "in" and any(p.net == rnet and p.kicad_type.startswith("power_in") for p in cn.pins.values()):
+                logic_in = not any(p.kicad_type.startswith("power") for p in cn.pins.values() if re.fullmatch(pat, p.fn, re.I))
+                if side == "in" and logic_in and not g.is_gnd_net(rnet) and any(p.net == rnet and p.kicad_type.startswith("power_in") for p in cn.pins.values()):
                     named = set()  # high-side switch: VCC carries the power, IN is its logic input
                 if named and rnet not in named and rnet in pin_nets:
                     add("VIOLATION", name, "wiring-pin-role",
                         f"{prim} {side}put pin is on {', '.join(sorted(g.sheet_short(x) for x in named))}, not {g.sheet_short(rnet)}")
             # A MOSFET switch whose body diode points from input to output can never turn off
+            if btype == "switch" and b.get("out") and prim in g.nodes and g.nodes[prim].is_a("Q") and g.body_diode_forward(b) is None and {"D", "S"} <= {re.sub(r"\d+$", "", p.fn).upper()[:1] for p in g.nodes[prim].pins.values()}:
+                add("REVIEW", name, "channel-unknown", f"{prim} ({g.nodes[prim].value}): nothing tells an N- from a P-channel part, so the direction of its body diode is not checked; give nodes.{prim}.kind as mosfet_n or mosfet_p")
             if btype == "switch" and g.body_diode_forward(b):
                 if mate := g.back_to_back(b):
                     add("INFO", name, "back-to-back-switch", f"{prim} and {mate['part']} block in opposite directions: the path is open only while both are off")
+                    mid = {g.resolve_net(str(b[k])) for k in ("in", "out")} & {g.resolve_net(str(mate[k])) for k in ("in", "out")}
+                    if plugs := sorted({t.ref for n in mid for t in g.nets[n].terminals if g.nodes[t.ref].is_a("(J|P|CN|CON|X|TB)")}):
+                        add("REVIEW", name, "open-middle", f"{', '.join(plugs)} sit(s) on {', '.join(g.sheet_short(n) for n in mid)} between {prim} and {mate['part']}: whatever is connected there stays joined to one side through a body diode")
                 else:
                     add("VIOLATION", name, "body-diode-bypass", f"{prim}: its body diode conducts from {b['in']} to {b['out']}, so the switch never opens (swap drain and source)")
             # Active-high EN/SHDN tied directly to GND keeps the rail permanently off

@@ -15,6 +15,7 @@ from netlist_rules import (
     Uncheckable,
     check_channels,
     check_fets,
+    check_packs,
     check_reset_levels,
     check_transistor_pins,
     check_i2c,
@@ -217,7 +218,7 @@ def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) ->
         if not (cn.is_a("Q") and gate and src and gate != src and (vr := rail(src)) and not g.nets[gate].is_gnd):
             continue
         p_type = vr[0] > 0.0  # a source on a supply rail is a P-channel high side; on ground an N-channel low side
-        if p_type and (cn.kind == "mosfet_n" or re.search(r"N-?CH|NMOS", f"{cn.about} {cn.sym}", re.I)):
+        if p_type and (cn.kind == "mosfet_n" or re.search(r"(?<![A-Za-z])N-?CH(?!IP)|NMOS", f"{cn.about} {cn.sym}", re.I)):
             continue  # an N-channel high side needs a charge pump or driver, not a pull-down
         zener = any(src in g.nodes[t.ref].other_nets(gate) for t in g.nets[gate].terminals if g.nodes[t.ref].is_a("D"))
         pulls = [v for r, far in two_pin(gate, "R") if far == src and (v := ohms(r.value))]
@@ -341,6 +342,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
             *check_fets(nl),
             *check_transistor_pins(nl),
             *check_reset_levels(nl),
+            *check_packs(nl),
             *check_i2c(nl, []),
             *check_usb(nl),
             *check_power_parts(nl, rails_map),
@@ -808,8 +810,14 @@ def solve_linear_mna(
     resistors: list[tuple[str, str, str, float]] = []
     for ref, cn in sorted(g.nodes.items()):
         if cn.is_a("R") and set(cn.pins) == {"1", "2", "3", "4"} and len({p.net for p in cn.pins.values()}) == 4 and (rv := ohms(cn.value)) and rv < 1.0:
-            net = {k: p.net for k, p in cn.pins.items()}  # four-terminal shunt: current enters 1 and leaves 4, 2 and 3 only sense
-            resistors += [(ref, net["1"], net["4"], rv), (f"{ref}.2", net["1"], net["2"], 1e-3), (f"{ref}.3", net["4"], net["3"], 1e-3)]
+            net = {k: p.net for k, p in cn.pins.items()}  # four-terminal shunt as in KiCad's R_Shunt: current enters 1 and leaves 4, 2 and 3 only sense
+            main = [k for k, p in cn.pins.items() if re.match(r"[IFC]\d?[+-]?$|[IF]_", p.fn, re.I)]  # other symbols name them I+ and I-
+            a, z = main if len(main) == 2 else ("1", "4")
+            sense = [k for k in ("1", "2", "3", "4") if k not in (a, z)]
+            near_a, near_z = sense if not re.search(r"-", cn.pins[sense[0]].fn) else sense[::-1]
+            if "-" in cn.pins[a].fn:
+                a, z = z, a
+            resistors += [(ref, net[a], net[z], rv), (f"{ref}.{near_a}", net[a], net[near_a], 1e-3), (f"{ref}.{near_z}", net[z], net[near_z], 1e-3)]
             continue
         if not cn.is_a("R") or not cn.ends:
             continue
@@ -929,10 +937,10 @@ def same_moment_dv(g: BoardGraph, net_a: str, net_b: str) -> float | None:
     Two rails move together when fuses, diodes, switches, or filters lead both back to one net, or when one of them is only
     defined by resistors. Two declared rails from different sources or regulators do not.
     """
-    if (ridden := g.ride_dv(net_a, net_b)) is not None:
-        return ridden
     corners = (getattr(g, "solution", {}) or {}).get("corners") or {}
     seen = [c["mna_volts"] for c in corners.values() if net_a in c["mna_volts"] and net_b in c["mna_volts"]]
+    if (ridden := g.ride_dv(net_a, net_b)) is not None:  # what the circuit really does counts when it is worse than what the file says
+        return max([ridden] + [abs(v[net_a] - v[net_b]) for v in seen])
     if not seen:
         return None
     makers = g.solution.get("makers", {})
@@ -1526,6 +1534,9 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 l_tol = float(q.get("tol", 0.2))
                 v_rip = min(vmax, max(vmin, hi / 2.0))  # ripple peaks at half the input
                 ripple = v_rip * (1.0 - v_rip / hi) / (ind * (1.0 - l_tol) * fmin) if hi > v_rip else 0.0
+                slow = float(p.get("ton_min_ns") or 0.0) * 1e-9
+                if p.get("f_foldback") and slow > vmin / hi / fmax:  # the pulse cannot get shorter, so the coil sees it at full input
+                    ripple = max(ripple, (hi - vmin) * slow / (ind * (1.0 - l_tol)))
                 i_c, i_pk = out_i(b, False), out_i(b, True)
                 pk_total = i_pk + ripple / 2.0
                 _limit_check(add, name, "iout-max", f"{ic} output", i_c, float(p["iout_max"]), "A")
@@ -1765,6 +1776,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
     for ref, cn in sorted(g.nodes.items()):
         if allowed_refs is not None and ref not in allowed_refs:
             continue
+        if cn.is_a("R") and len({p.net for p in cn.pins.values()}) == 4 and (ohms(cn.value) or 1.0) < 1.0 and cn.limits.get("i_rms_a") is None and ref not in in_series:
+            shunts.append(ref)
         if cn.is_a("R") and cn.ends:
             res_seen += 1
             rv = ohms(cn.value)
@@ -1802,6 +1815,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 dv = max(abs(v_hi_map[ends[0]] - v_lo_map[ends[1]]), abs(v_hi_map[ends[1]] - v_lo_map[ends[0]]))
             size = size_m[1] if size_m else "no chip size"
             p_max, v_max = CHIP_RESISTOR[size] if size_m else (0.0, math.inf)
+            if "@" in ref:  # one element of a pack: a 4 x 0603 pack is rated 62.5 mW each, its neighbours heat it
+                p_max *= 0.625
             if cn.limits.get("p_max_w"):
                 p_max = float(cn.limits["p_max_w"])
             if ta_max > 70.0:

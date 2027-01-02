@@ -36,6 +36,10 @@ KINDS = {".kicad_sch": "schematic", ".kicad_pcb": "board", ".kicad_pro": "projec
 # Below these a common 1.6 mm board house asks questions or silently changes the file. 0 switches the test off.
 RULE_FLOOR = {"min_hole_clearance": (0.2, "copper to hole"), "min_copper_edge_clearance": (0.2, "copper to board edge"), "min_hole_to_hole": (0.25, "hole to hole"), "min_through_hole_diameter": (0.2, "drill"),
               "min_via_annular_width": (0.1, "via ring"), "min_track_width": (0.09, "track width")}
+CLASS_FLOOR = 0.09  # clearance of a net class, mm
+# Rules that KiCad itself treats as errors: a warning here is a rule that somebody turned down
+ERROR_RULES = {"clearance", "shorting_items", "unconnected_items", "hole_clearance", "hole_to_hole", "copper_edge_clearance", "tracks_crossing", "track_width", "annular_width", "drill_out_of_range", "solder_mask_bridge", "invalid_outline",
+               "pin_to_pin", "pin_not_connected", "power_pin_not_driven", "pin_not_driven", "duplicate_sheet_names", "unannotated"}
 # Rules whose absence has shorted or opened real boards; the other rules are matters of taste
 HARD_RULES = {"clearance", "shorting_items", "unconnected_items", "hole_clearance", "hole_to_hole", "copper_edge_clearance", "tracks_crossing", "track_width", "annular_width", "drill_out_of_range", "via_dangling", "track_dangling",
               "starved_thermal", "courtyards_overlap", "solder_mask_bridge", "zones_intersect", "net_conflict", "missing_footprint", "extra_footprint", "duplicate_footprints", "invalid_outline", "item_on_disabled_layer",
@@ -230,15 +234,25 @@ def check_rules(pj: Project, pro: Path | None, where: str) -> dict[str, Any]:
         if limits.get(key) is not None and float(limits[key]) < floor - 1e-9:
             val = float(limits[key])
             pj.add("REVIEW", "weak-rule", pj.rel(pro), f"{name} ({key}) is " + ("0, so DRC does not test it" if val == 0 else f"{val:g} mm, below the usual {floor:g} mm: a value this odd is often lowered until DRC is quiet" if round(val * 1000) % 5 else f"{val:g} mm, below the usual {floor:g} mm") + "; take the number of your board house")
+    for c in classes:
+        if c.get("clearance") is not None and float(c["clearance"]) < CLASS_FLOOR - 1e-9:
+            pj.add("REVIEW", "weak-rule", pj.rel(pro), f"net class {c['name']} keeps only {float(c['clearance']):g} mm clearance")
     off = {}
     for name, sev, exc in (("DRC", ds.get("rule_severities"), ds.get("drc_exclusions")), ("ERC", erc.get("rule_severities"), erc.get("erc_exclusions"))):
         ignored = sorted(k for k, v in (sev or {}).items() if v == "ignore")
         off[name] = {"ignored": ignored, "exclusions": len(exc or [])}
         if hard := [k for k in ignored if k in HARD_RULES]:
             pj.add("REVIEW", "rule-off", pj.rel(pro), f"{name} ignores {', '.join(hard)}")
+        if soft := sorted(k for k, v in (sev or {}).items() if v == "warning" and k in ERROR_RULES):
+            pj.add("REVIEW", "rule-turned-down", pj.rel(pro), f"{name} reports {', '.join(soft)} only as a warning")
         if exc:
             pj.add("REVIEW", "exclusions", pj.rel(pro), f"{len(exc)} {name} finding(s) are hidden one by one: open each and write down why")
     dru = pro.with_suffix(".kicad_dru")
+    for rule in re.split(r"(?=\(rule\b)", dru.read_text(encoding="utf-8", errors="replace"))[1:] if dru.is_file() else []:
+        title = (re.match(r'\(rule\s+("[^"]*"|[^\s()]+)', rule) or ["", "?"])[1].strip('"')
+        low = [float(m[2]) for m in re.finditer(r"\(constraint\s+(clearance|hole_clearance|edge_clearance|hole_to_hole)\s+\(min\s+([\d.]+)\s*mm\)", rule) if float(m[2]) < (CLASS_FLOOR if m[1] == "clearance" else 0.2)]
+        if re.search(r"\(severity\s+(ignore|warning)\)", rule) or low:
+            pj.add("REVIEW", "rule-exception", pj.rel(dru), f"custom rule '{title}' " + (f"allows {min(low):g} mm" if low else "turns a finding down") + ": check that its condition names only the place it was written for")
     return {"net_classes": classes, "minimums": {k: limits.get(k) for k in RULE_FLOOR}, "off": off, "custom_rules": dru.read_text(encoding="utf-8", errors="replace").count("(rule ") if dru.is_file() else 0,
             "text_variables": data.get("text_variables") or {}}
 
@@ -257,11 +271,17 @@ def note_copper(notes: list[str], copper: dict[str, float]) -> list[str]:
 
 
 def same_value(a: str, b: str) -> bool:
-    """'47µF' and '47u' are one value, '47' and '51' are not."""
-    def key(v: str) -> str:
-        v = re.sub(r"\s+", "", v.replace("µ", "u").replace("μ", "u").replace("Ω", "").replace("Ω", "")).lower()
-        return re.sub(r"(?<=[0-9pnumk])(f|h|ohms?|r)$", "", v)
-    return key(a) == key(b)
+    """'47µF' and '47u', '100NF' and '100nF' are one value; '47' and '51', '10m' and '10M', or '10uF' and '10uH' are not."""
+    def split(v: str) -> tuple[str, str, str]:
+        v = re.sub(r"\s+", "", v.replace("µ", "u").replace("μ", "u").replace(",", "."))
+        v = re.sub(r"Ω|Ω|[Oo][Hh][Mm][Ss]?", "ohm", v)
+        m = re.fullmatch(r"(\d+)([pnumkKMGUPNRr])(\d+)()(F|H|f|h|ohm)?", v) or re.fullmatch(r"(\d+(?:\.\d+)?)([pnumkKMGUPN]?)()(R|r)?(F|H|f|h|ohm)?", v)
+        if not m:
+            return v.lower(), "", ""
+        prefix = {"K": "k", "U": "u", "P": "p", "N": "n", "R": "", "r": ""}.get(m[2], m[2])
+        return f"{float(m[1] + ('.' + m[3] if m[3] else '')):g}", prefix, "ohm" if m[4] or m[2] in ("R", "r") else (m[5] or "").lower()
+    (na, pa, ua), (nb, pb, ub) = split(a), split(b)
+    return (na, pa) == (nb, pb) and (ua == ub or not ua or not ub)
 
 
 def compare(pj: Project, where: str, left: dict[str, dict], right: dict[str, dict], name: str, footprints: bool = True) -> None:
@@ -343,15 +363,27 @@ def scan_board(pj: Project, pcb: Path, files: list[Path], netlists: list[Path]) 
             want = {r for r, p in parts.items() if p["in_bom"] and not p["dnp"]}
             if refs and len(refs & want) >= 0.5 * len(want):
                 lost, more = sorted(want - refs), sorted(refs - set(parts))
+                if skip := sorted(r for r in refs & set(parts) if parts[r]["dnp"]):
+                    pj.add("VIOLATION", "dnp-listed", pj.rel(t), f"{len(skip)} part(s) that must not be fitted are in the list without a mark: {', '.join(skip[:8])}")
                 if lost or more:
                     pj.add("REVIEW", "table-differs", pj.rel(t), (f"{len(lost)} fitted part(s) are not listed: {', '.join(lost[:8])}" if lost else "") + ("; " if lost and more else "") + (f"{len(more)} listed part(s) are not in the schematic: {', '.join(more[:8])}" if more else ""))
     out["part_list"] = parts
     return out
 
 
+def scan_schematic(pj: Project, top: Path) -> dict[str, Any]:
+    """A project that has no board yet: its sheets, part numbers, and ERC settings."""
+    pro = top.with_suffix(".kicad_pro")
+    rules = check_rules(pj, pro if pro.is_file() else None, pj.rel(top))
+    instances, parts = pj.tree(top)
+    if bare := sorted(r for r, p in parts.items() if p["on_board"] and not p["footprint"] and not p["dnp"]):
+        pj.add("REVIEW", "no-footprint", pj.rel(top), f"{len(bare)} part(s) have no footprint: {', '.join(bare[:10])}")
+    return {"schematic": pj.rel(top), "rules": rules, "sheets": instances, "parts": len(parts), "part_list": parts}
+
+
 def status_of(pj: Project, pcb: Path) -> tuple[str, str]:
     rel = pj.rel(pcb)
-    if OLD_PATH.search(rel):
+    if OLD_PATH.search(rel) or pcb.stem.startswith("baseline"):
         return "archive", "its path names a backup or an old version"
     if DERIVED.search(rel):
         return "derived", "its path names a panel or production output"
@@ -370,7 +402,7 @@ def reading_list(pj: Project, files: list[Path], boards: list[dict[str, Any]], o
         rel, kind = pj.rel(f), kind_of(f)
         if f.suffix.lower() == ".txt" and f.with_suffix("") in pdfs:  # the text of a datasheet that is listed already
             continue
-        if OLD_PATH.search(rel) or kind not in ("schematic", "board", "design rules", "text", "document") or re.search(r"(^|/)(licen[cs]e|copying)", rel, re.I):
+        if OLD_PATH.search(rel) or f.stem.startswith("baseline") or kind not in ("schematic", "board", "design rules", "text", "document") or re.search(r"(^|/)(licen[cs]e|copying)", rel, re.I):
             continue
         if kind == "schematic":
             data = pj.sheet(f)
@@ -446,12 +478,16 @@ def main() -> int:
         wanted = [p for p, s in zip(pcbs, listed) if s["status"] == "active"] or [p for p, s in zip(pcbs, listed) if s["status"] == "unknown"]
         if len(wanted) > 1 and not args.all_boards:
             pj.add("MISSING", "which-board", ".", f"{len(wanted)} boards could be meant: {', '.join(pj.rel(p) for p in wanted)}; ask, then pass --board or --all-boards")
-    if not wanted:
+    plans = [p.with_suffix(".kicad_sch") for p in files if p.suffix == ".kicad_pro" and p.with_suffix(".kicad_sch").is_file() and not OLD_PATH.search(pj.rel(p))] if not wanted else []
+    if len(plans) == 1 and not pcbs:
+        pj.add("REVIEW", "no-board-yet", pj.rel(plans[0]), "there is a schematic and no board: only the schematic was scanned")
+    elif not wanted:
         pj.add("MISSING", "no-board", ".", "no .kicad_pcb that could be reviewed" + ("" if not pcbs else " (only archived or derived ones)"))
     netlists = [f for f in files if f.suffix == ".xml" and not f.stem.startswith("baseline") and not OLD_PATH.search(pj.rel(f)) and "<export" in f.read_text(encoding="utf-8", errors="replace")[:400]] + [Path(x).resolve() for x in args.netlist]
     boards = [scan_board(pj, p, files, netlists) for p in wanted]
-    reached = {i["file"] for b in boards for i in b.get("sheets") or []}
-    if boards:
+    drafts = [scan_schematic(pj, plans[0])] if len(plans) == 1 and not pcbs else []
+    reached = {i["file"] for b in boards + drafts for i in b.get("sheets") or []}
+    if boards or drafts:
         for f in files:
             if f.suffix == ".kicad_sch" and pj.rel(f) not in reached and not OLD_PATH.search(pj.rel(f)):
                 other = f.with_suffix(".kicad_pcb").is_file()
@@ -467,7 +503,7 @@ def main() -> int:
         if len(same) > 1:
             equal = len({sha(f) for f in same}) == 1
             pj.add("INFO" if equal else "REVIEW", "same-name", name, f"{len(same)} files of this name, {'identical' if equal else 'with different content'}: {', '.join(pj.rel(f) for f in same[:5])}")
-    todo = reading_list(pj, files, boards, old)
+    todo = reading_list(pj, files, boards + drafts, old)
     partly = [e for e in todo if isinstance(e["read"], str) and e["what"].startswith("document") and re.search(r"\d", e["read"])]  # "pages 3-17 of 37"
     unread = [e for e in todo if e["read"] is not True and e not in partly]
     hints = mates(boards)
@@ -485,6 +521,8 @@ def main() -> int:
               f"{len(b['rules'].get('net_classes') or [])} net class(es), {b['rules'].get('custom_rules', 0)} custom rule(s), {len(off.get('ignored') or [])} DRC rule(s) ignored")
         for i in b.get("sheets") or []:
             print(f"    {i['name']}  {i['file']}  {i['parts']} parts, {i['notes']} notes")
+    for b in drafts:
+        print(f"REVIEWED {b['schematic']}: no board yet, {b['parts']} parts, {len(b['sheets'])} sheet use(s)")
     for f in pj.findings:
         print(f"{f['level']:<11} [{f['rule']}] {f['where']}: {f['text']}")
     if hints:
@@ -497,7 +535,7 @@ def main() -> int:
     count = Counter(f["level"] for f in pj.findings)
     print(f"SCAN VERDICT (rc={rc}): {count['VIOLATION']} contradiction(s), {count['UNCHECKABLE'] + count['MISSING']} gap(s), {count['REVIEW']} to review. This is about the files, not about the circuit.")
 
-    report = {"tool": "project_scan", "verdict": rc, "folder": root.name, "files": dict(kinds), "boards_found": listed, "boards": boards, "findings": pj.findings, "mate_hints": hints, "skipped": skipped, "reading_list": todo}
+    report = {"tool": "project_scan", "verdict": rc, "folder": root.name, "files": dict(kinds), "boards_found": listed, "boards": boards, "schematics": drafts, "findings": pj.findings, "mate_hints": hints, "skipped": skipped, "reading_list": todo}
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")

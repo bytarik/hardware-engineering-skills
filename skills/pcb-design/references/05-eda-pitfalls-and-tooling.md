@@ -38,7 +38,7 @@ Each row cost somebody a board or a wrong review. The right column is the method
 
 | Where it hides | Why everyone misses it | What catches it |
 |---|---|---|
-| **A design rule that is off or was lowered.** One public board shipped with copper 0.105 mm from a USB locating hole. Its copper-to-hole rule was 0, so DRC was silent, and in one batch the hole was plated and shorted 3.3 V to ground. | A clean DRC is read as "no fault", not as "no fault among the rules that are on" | `run_checks.py <folder>` runs DRC again on a copy with lowered, ignored, and excluded rules back on |
+| **A design rule that is off or was lowered.** One public board shipped with copper 0.105 mm from a USB locating hole. Its copper-to-hole rule was 0, so DRC was silent, and in one batch the hole was plated and shorted 3.3 V to ground. | A clean DRC is read as "no fault", not as "no fault among the rules that are on" | `run_checks.py <folder>` runs DRC and ERC again on a copy where such rules (shorts, holes, edges, open pins) are back on. Exceptions in `.kicad_dru` are only listed: read their conditions |
 | **Symbol pin order against the package** (`GDS` / `GSD`) | ERC and DRC agree with each other, both trust the symbol | `package-pinout` in `netlist_rules.py`; the pin ledger for everything else |
 | **A TVS that protects nothing:** its clamping voltage lies above the limit of the part behind it | The stand-off voltage looks right | clamp block in the board graph, with every protected part listed |
 | **Datasheet numbers from memory** | They are nearly right, and they look calculated | facts with page and quote in `ledger.py`; the quote must be in the text, the number in the quote |
@@ -48,6 +48,8 @@ Each row cost somebody a board or a wrong review. The right column is the method
 | **The unread remainder** ("the other pins are standard") | Nobody writes down what was not looked at | pins stay open in the ledger, parts stay uncalculated in the graph, `NOT CHECKED` lines |
 | **Text on the drawing that contradicts the data** (copper 70 um in the note, 35 um in the stackup) | The fabricator reads the note, the tool reads the file | `copper-note` in the scan; read every note |
 | **Two correct pins that are wrong together.** `DE` and `RE` of an RS-485 chip joined to one controller pin: each has an internal 2 MOhm pull, one down and one up. Every quote was right, and the level during reset was still undefined | A pin is checked against its own row in the table | `reset-level` in `netlist_rules.py`; in the ledger, read the other pins under `beside` too |
+| **A pin that the boot ROM drives.** Many controllers run a boot program after reset that switches pins to outputs, also when you never use it. On an STM32 `PA6` can go to 3.3 V that way (AN2606); on one board it was the enable of an output | The reset table says "floating input", and the schematic looks right | No script here sees it. For every pin that switches something on, read the boot chapter of that controller, and quote it in the ledger with `source` |
+| **A plan that names the part and not the result.** `R48 added` fits 10k to ground, 10R, and 10k to 3.3 V | The change is ticked off because it happened | `expect` in the change plan: value of the part and net of each pin |
 | **A tolerance somebody typed in** (`five_v_tolerant`) | The calculation believes it, so everything is green | the graph lists it as an assumption; the ledger compares it with the quoted pin table |
 | **Equal parts that are wired unequally** | The first channel is checked, the others are "the same" | `same_as` in the ledger, `check_channels` in `netlist_rules.py` |
 | **Voltages that move together** (gate and source, cell taps) | Highest minus lowest gives absurd numbers, so the check is ignored | `rides` in the board graph |
@@ -62,7 +64,7 @@ Each row cost somebody a board or a wrong review. The right column is the method
 - `dnp` may be set on the symbol, on the sheet, or only on the board. KiCad 6 keeps part numbers of all sheets in the root file, later versions in each sheet.
 - A reused sheet is one file and several circuits: count uses, not files.
 - A PDF that a tool cannot read returns an empty or garbled text, not an error. Look for a number you can see before trusting a search.
-- Assigning a pad's whole current to each layer, or to one via, invents hot spots. IPC-2221 treats a via as a long wire; between two pours the copper at both ends cools it.
+- Assigning a pad's whole current to each layer, or to one via, invents hot spots. IPC-2221 treats a via as a long wire; between two pours the copper at both ends cools it. Count the vias beside it too: nine hot vias in one 20 mm pour share the same cooling, and the one in the middle gets far hotter than a single via would.
 
 ### 1C. A new board from nothing, with scripts
 
@@ -76,7 +78,8 @@ An agent without a graphical editor can write a complete KiCad project. One file
 6. **Route.** Without a router installed, a two-layer grid router with rip-up and a price of 3 to 5 mm per via is enough for a board like this; keep vias out of SMD pads and lay power copper by hand. Never install a tool without asking.
 7. **Fill and check.** `pcbnew` 9.0.0 crashes when zones are filled on a board that was only built in memory: save it, load it in a new process, fill, save. Keep a copy of `.kicad_pro`, saving the board may rewrite it.
 8. **Audit the copper** with the board graph on the routed board, `esd-ground`, `open-vias`, and `gerber-match`. DRC was at 0 while surge clamps hung on a single via.
-9. **Regenerating the ledger by script defeats it.** Only the entries whose surroundings did not change may be carried over.
+9. **Regenerating the ledger by script defeats it.** Only the entries whose surroundings did not change may be carried over; close the others one by one with `ledger.py accept`.
+10. **Revise, do not rebuild.** Running all scripts again moves most tracks, and the old review is worth nothing. Load the accepted board, keep its copper as fixed obstacles, remove only the tracks of the planned nets, and route those. `pcb_audit.py layout-diff` against `design/baseline.kicad_pcb` must then name the planned nets and parts and no others.
 
 ### 1D. Hardware-as-Code Principles
 - **Single source of truth & determinism:** Generate schematic, intent assertions, BOM, and placement from one authoritative definition; sort pad lists deterministically before passing them to routers so schematic reordering never perturbs routing.
