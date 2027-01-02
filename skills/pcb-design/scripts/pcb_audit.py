@@ -988,7 +988,8 @@ def cmd_mounting_holes(args: argparse.Namespace) -> int:
             print(f"REVIEW {href} {side} {net} {mm_val:.2f} mm " + ("lies under the washer: fine only if the screw may be grounded" if mm_val < keep[href] - 0.5 else "is beside the washer, which can sit 0.5 mm off centre"))
             continue
         print(f"UNDER-WASHER {href} {side} {net} {mm_val:.2f} mm (< {keep[href]:.2f} mm)")
-    print(f"MOUNTING HOLES: {len(holes)} holes | radius {"/".join(f"{r:.2f}" for r in sorted(set(keep.values())))} mm | copper violations: {len(violations) - near}")
+    radii = "/".join(f"{r:.2f}" for r in sorted(set(keep.values())))
+    print(f"MOUNTING HOLES: {len(holes)} holes | radius {radii} mm | copper violations: {len(violations) - near}")
     return 1 if len(violations) > near else 0
 
 

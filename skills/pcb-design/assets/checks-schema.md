@@ -2,6 +2,8 @@
 
 `scripts/run_checks.py` runs these checks in parallel and returns one verdict: `0` clean, `1` violation, `2` something could not be checked. A check that cannot run is never counted as a pass.
 
+Start without this file: `run_checks.py <project folder>` runs everything that needs no configuration and adds the files it finds in `design/`. Write `checks.json` when a project needs its own limits, net names, or extra checks.
+
 ```json
 {
   "board": "board.kicad_pcb",

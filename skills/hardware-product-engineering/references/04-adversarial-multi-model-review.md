@@ -23,6 +23,7 @@ The agent or engineer who produced a design naturally re-confirms its own assump
 ## 2. Three-Stage Workflow: Full Context → Narrow Math → Closure Diff
 
 - **Embed primary sources programmatically — never paraphrase:** Inject schematics, code, BOM excerpts, and command outputs using `{file:rel/path}` and opt-in `{cmd:...}` in `scripts/review_packet.py`. Manual summaries hide the exact bug you need caught.
+- **Say what nobody read:** attach the output of `project_scan.py`, `ledger.py check`, and `run_checks.py <folder>` of the `pcb-design` skill. A reviewer who sees the unread sheets, open pins, and `NOT CHECKED` lines starts where the faults are.
 - **Round 1 — Full-system overview:** Share goals, architecture, schematic/code excerpts, measurements, and pass/fail criteria in one view so cross-layer contradictions surface immediately.
 - **Round 2 — Narrow quantitative questions:** Ask targeted questions containing formula, result, limit, and verdict (preserves context budget and sharpens math verification).
 - **Round 3 — Closure diff:** Send only the diff of applied fixes **plus explicit rationales for rejected objections**. Require two answers: *(1) did each fix genuinely close the original issue? (2) did any fix introduce a NEW bug?*
