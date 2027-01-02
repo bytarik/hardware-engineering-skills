@@ -167,7 +167,7 @@ def _trace_series_paths(g: BoardGraph, start_net: str, max_hops: int = 2) -> lis
             if rv is None or rv < 0:
                 continue
             for nxt in cn.other_nets(cur):
-                if is_ground(nxt):
+                if g.is_gnd_net(nxt):
                     continue
                 cand = r_acc + rv
                 if cand < best.get(nxt, math.inf):
@@ -183,7 +183,7 @@ def _trace_series_paths(g: BoardGraph, start_net: str, max_hops: int = 2) -> lis
 def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) -> None:
     """Charge-pump capacitors, the gate voltage a FET really gets, supply and air temperature limits of every part."""
     from board_graph import parse_range
-    rail = lambda n: (0.0, 0.0) if is_ground(n) else g.nets[n].v_range
+    rail = lambda n: (0.0, 0.0) if g.is_gnd_net(n) else g.nets[n].v_range
     two_pin = lambda net, kind: [(g.nodes[t.ref], g.nodes[t.ref].other_nets(net)[0]) for t in g.nets[net].terminals if g.nodes[t.ref].is_a(kind) and len(g.nodes[t.ref].pins) == 2 and g.nodes[t.ref].other_nets(net)]
     for ref, cn in sorted(g.nodes.items()):
         if only is not None and ref not in only:
@@ -191,7 +191,7 @@ def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) ->
         lim = cn.limits
         if lim.get("ta_max") is not None and g.ambient_c and g.ambient_c[1] > float(lim["ta_max"]):
             add("VIOLATION", scope, "ambient-max", f"{ref} is specified up to {float(lim['ta_max']):g} C, the air here reaches {g.ambient_c[1]:g} C")
-        feeds = sorted({p.net for p in cn.pins.values() if p.kicad_type.startswith("power_in") and not is_ground(p.net)})
+        feeds = sorted({p.net for p in cn.pins.values() if p.kicad_type.startswith("power_in") and not g.is_gnd_net(p.net)})
         for net in feeds if len(feeds) == 1 else []:  # with several supplies the one limit cannot be tied to a pin
             if cn.is_a("U") and lim.get("v_abs_max") is not None and (vr := rail(net)) and vr[1] > float(lim["v_abs_max"]):
                 add("VIOLATION", scope, "supply-overvoltage", f"{ref} is fed from {short(net)} ({vr[1]:g} V), above its {float(lim['v_abs_max']):g} V limit")
@@ -202,7 +202,7 @@ def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) ->
         if cn.is_a("U") and vcp and motor:
             top = rail(motor)[1] + float(lim.get("vcp_boost_v") or 10.0)
             for c, far in two_pin(vcp, "C"):
-                if not is_ground(far):
+                if not g.is_gnd_net(far):
                     continue
                 if lim.get("vcp_boost_v") is None:
                     g.assume(f"{ref}:vcp", f"the charge pump of {ref} runs 10 V above {short(motor)} (limits.vcp_boost_v)")
@@ -226,7 +226,7 @@ def _check_part_wiring(g: BoardGraph, only: set[str] | None, scope: str, add) ->
             high = None  # voltage at the far end of the gate resistor while the FET is meant to be on, as (lowest, highest) drive
             for t in g.nets[far].terminals:
                 other, ps = g.nodes[t.ref], _pin_spec_for(g.nodes[t.ref], t)
-                if p_type and ((other.is_a("Q") and re.fullmatch(r"D\d?|DRAIN|C", t.fn, re.I) and (es := other.pin_net(r"S\d?|SOURCE|E")) and is_ground(es)) or ps.get("role") == "open_drain" or t.kicad_type == "open_collector"):
+                if p_type and ((other.is_a("Q") and re.fullmatch(r"D\d?|DRAIN|C", t.fn, re.I) and (es := other.pin_net(r"S\d?|SOURCE|E")) and g.is_gnd_net(es)) or ps.get("role") == "open_drain" or t.kicad_type == "open_collector"):
                     high = vr
                 elif not p_type and ps.get("role") in ("cmos_out", "cmos_io"):
                     try:
@@ -256,7 +256,7 @@ def _check_set_points(g: BoardGraph, only: set[str] | None, scope: str, add) -> 
     for ref, cn in sorted(g.nodes.items()):
         if only is not None and ref not in only:
             continue
-        supplies = {p.net for p in cn.pins.values() if p.kicad_type.startswith("power_in") and not is_ground(p.net)}
+        supplies = {p.net for p in cn.pins.values() if p.kicad_type.startswith("power_in") and not g.is_gnd_net(p.net)}
         fed = {r for s in supplies for r, ohm in _trace_series_paths(g, s) if r in rails and ohm <= 1000.0}
         for p in cn.pins.values():
             ps = _pin_spec_for(cn, p)
@@ -476,7 +476,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
                                 for term in g.nets[r_net].terminals
                                 if g.nodes[term.ref].is_a("R") and len(g.nodes[term.ref].pins) == 2
                                 for x in g.nodes[term.ref].other_nets(r_net)
-                                if not is_ground(x) and x not in (drv_net, nname)
+                                if not g.is_gnd_net(x) and x not in (drv_net, nname)
                             }
                             pu_rails = [x for x in pulls if _net_voltage_envelope(g, x) is not None]
                             if pu_rails:
@@ -532,7 +532,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
                 c_shunt_pf = 0.0
                 for term in nn.terminals:
                     cn_c = g.nodes[term.ref]
-                    if cn_c.is_a("C") and len(cn_c.pins) == 2 and any(is_ground(x) for x in cn_c.other_nets(nname)):
+                    if cn_c.is_a("C") and len(cn_c.pins) == 2 and any(g.is_gnd_net(x) for x in cn_c.other_nets(nname)):
                         if cv := parse_si(cn_c.value, "F"):
                             c_shunt_pf += cv * 1e12
                 c_tot_f = (c_in_pf + c_bus_pf + c_shunt_pf) * 1e-12
@@ -541,7 +541,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
                         v for term in nn.terminals
                         if g.nodes[term.ref].is_a("R") and len(g.nodes[term.ref].pins) == 2
                         for x in g.nodes[term.ref].other_nets(nname)
-                        if not is_ground(x) and _net_voltage_envelope(g, x) is not None
+                        if not g.is_gnd_net(x) and _net_voltage_envelope(g, x) is not None
                         and (v := ohms(g.nodes[term.ref].value)) is not None and v > 0
                     ]
                     if not pu_vals:
@@ -603,7 +603,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
                         if net_th is not None:
                             k = net_th[0] / v_hi if v_hi else 1.0
                             v_lo, v_hi, r_tot = v_lo * k, net_th[0], net_th[1] + r_src
-                        down = [x for t in nn.terminals if g.nodes[t.ref].is_a("R") and any(is_ground(n) for n in g.nodes[t.ref].other_nets(nname))
+                        down = [x for t in nn.terminals if g.nodes[t.ref].is_a("R") and any(g.is_gnd_net(n) for n in g.nodes[t.ref].other_nets(nname))
                                 and (x := ohms(g.nodes[t.ref].value))] if r_tot > 0 and net_th is None else []
                         if down:
                             r_low = 1.0 / sum(1.0 / x for x in down)
@@ -736,7 +736,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
     if checked_pins == 0 and port_links_checked == 0:
         note_if_nothing_checked(g, add, "c2", "no pin_specs and no connected ports: only the netlist rules ran")
     signal_pins = sum(1 for cn in g.nodes.values() if cn.is_a("U") for p in cn.pins.values()
-                      if not is_ground(p.net) and not p.kicad_type.startswith("power") and not p.net.lower().startswith("unconnected"))
+                      if not g.is_gnd_net(p.net) and not p.kicad_type.startswith("power") and not p.net.lower().startswith("unconnected"))
     cov = (
         f"pin_specs={checked_pins} (the board has {signal_pins} connected IC signal pins), logic_pairs={logic_pairs_checked}, "
         f"clamped_pins={backfeed_pins_checked}, port_links={port_links_checked}, "
@@ -1055,7 +1055,7 @@ def gate_times_ns(g: BoardGraph, b: dict[str, Any], ref: str) -> tuple[float, fl
     paths = []
     for gate in sorted({q.net for q in cn.pins.values() if re.fullmatch(r"G\d?|GATE\d?|G[HL]\d?", q.fn, re.I)}):
         rs = [v for t in g.nets[gate].terminals if g.nodes[t.ref].is_a("R") and len(g.nodes[t.ref].pins) == 2
-              and not any(is_ground(x) or x in {q.net for q in cn.pins.values() if q.net != gate} for x in g.nodes[t.ref].other_nets(gate)) and (v := ohms(g.nodes[t.ref].value))]
+              and not any(g.is_gnd_net(x) or x in {q.net for q in cn.pins.values() if q.net != gate} for x in g.nodes[t.ref].other_nets(gate)) and (v := ohms(g.nodes[t.ref].value))]
         if rs:
             paths.append(1.0 / sum(1.0 / v for v in rs))
     if not paths or p.get("qg_nc") is None:
@@ -1312,7 +1312,7 @@ def solve_power_network(
             for ref, cn in g.nodes.items():
                 if cn.is_a("R") and len(cn.pins) == 2 and (rv := ohms(cn.value)):
                     ends = [p.net for p in cn.pins.values()]
-                    touches_gnd = any(is_ground(x) for x in ends)
+                    touches_gnd = any(g.is_gnd_net(x) for x in ends)
                     up_hi[ref] = rv * (1.0 + r_tol if touches_gnd else 1.0 - r_tol)
                     up_lo[ref] = rv * (1.0 - r_tol if touches_gnd else 1.0 + r_tol)
             v_hi_tol, _, _ = solve_linear_mna(g, volts, resistor_override=up_hi)
@@ -1461,7 +1461,7 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
             return
         rs = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and len(g.nodes[t.ref].pins) == 2]
         top = [ohms(g.nodes[r].value) for r in rs if out_net in g.nodes[r].other_nets(fb)]
-        low = [ohms(g.nodes[r].value) for r in rs if any(is_ground(x) for x in g.nodes[r].other_nets(fb))]
+        low = [ohms(g.nodes[r].value) for r in rs if any(g.is_gnd_net(x) for x in g.nodes[r].other_nets(fb))]
         if p.get("vref") is None:
             add("MISSING", name, "missing-vref", f"{ic}: vref required (feedback pin is on divider)")
         elif not top or not low or not all(top) or not all(low) or len(top) + len(low) != len(rs):
@@ -1533,7 +1533,7 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 in_net = g.resolve_net(str(b["in"]))
                 if en:
                     up = [t.ref for t in g.nets[en].terminals if g.nodes[t.ref].is_a("R") and in_net in g.nodes[t.ref].other_nets(en)]
-                    dn = [t.ref for t in g.nets[en].terminals if g.nodes[t.ref].is_a("R") and any(is_ground(x) for x in g.nodes[t.ref].other_nets(en))]
+                    dn = [t.ref for t in g.nets[en].terminals if g.nodes[t.ref].is_a("R") and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(en))]
                     if len(up) == 1 and len(dn) == 1 and (r1 := ohms(g.nodes[up[0]].value)) and (r2 := ohms(g.nodes[dn[0]].value)):
                         if p.get("ven_rise_v") is None:
                             add("MISSING", name, "missing-ven", f"{ic}: ven_rise_v needed for EN divider {up[0]}/{dn[0]}")
@@ -1750,7 +1750,7 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 fixed = sol["corners"][1]["volts"] if sol.get("corners") else g.nets
                 if ref in in_series or ends[0] == ends[1] or rv <= 0:
                     continue
-                known = [x for x in ends if x in fixed or is_ground(x)]
+                known = [x for x in ends if x in fixed or g.is_gnd_net(x)]
                 if known and all(x in known or x not in v_hi_map for x in ends):
                     shunts.append(ref)
                 if known or any(x not in v_hi_map for x in ends):  # both ends unknown: a gate or snubber resistor
@@ -1800,11 +1800,11 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 continue
             cap_checked += 1
             stress = max(abs(v_hi_map[ends[0]] - v_lo_map[ends[1]]), abs(v_hi_map[ends[1]] - v_lo_map[ends[0]]))
-            if not any(is_ground(x) for x in ends):  # rails that move together differ little at any one moment
+            if not any(g.is_gnd_net(x) for x in ends):  # rails that move together differ little at any one moment
                 apart = same_moment_dv(g, *ends)
                 stress = stress if apart is None else apart
-            elif any(is_ground(x) for x in ends):  # a regulated rail may sit at the top of its range
-                stress = max([stress] + [max(abs(x) for x in g.nets[n].v_range) for n in ends if g.nets[n].v_range and not is_ground(n)])
+            elif any(g.is_gnd_net(x) for x in ends):  # a regulated rail may sit at the top of its range
+                stress = max([stress] + [max(abs(x) for x in g.nets[n].v_range) for n in ends if g.nets[n].v_range and not g.is_gnd_net(n)])
             is_tant = bool(re.search(r"tant|CP_EIA", f"{cn.value} {cn.footprint}", re.I))
             derate = 0.5 if is_tant else 0.8
             if stress > v_rat:

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from netlist_rules import Uncheckable, is_ground, ohms, short
+from netlist_rules import GROUND, Uncheckable, _xml_flag, is_ground, ohms, short
 
 SCHEMA_VERSION = 1
 
@@ -190,6 +190,8 @@ class ComponentNode:
     source: str = ""
     limits: dict[str, Any] = field(default_factory=dict)
     pin_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    dnp: bool = False
+    exclude_from_board: bool = False
 
     def is_a(self, prefix: str) -> bool:
         return bool(re.match(prefix + r"\d", self.ref))
@@ -220,7 +222,7 @@ class NetNode:
 
     @property
     def is_gnd(self) -> bool:
-        return is_ground(self.name)
+        return bool(GROUND.match(self.short_name))
 
     @property
     def is_supply(self) -> bool:
@@ -253,7 +255,9 @@ class BoardGraph:
         self.spec = spec or {}
         self.root = root or netlist_path.parent
         self.nodes: dict[str, ComponentNode] = {}
+        self.unfitted: dict[str, ComponentNode] = {}
         self.nets: dict[str, NetNode] = {}
+        self.sheet_prefixes: list[str] = []
         self._short_index: dict[str, list[str]] = defaultdict(list)
         self.blocks: list[dict[str, Any]] = []
         self.supplies: dict[str, dict[str, Any]] = {}
@@ -265,6 +269,18 @@ class BoardGraph:
         if spec is not None:
             self._apply_spec(spec)
 
+    def sheet_short(self, name: str) -> str:
+        if name.startswith("/"):
+            for pref in self.sheet_prefixes:
+                if name.startswith(pref):
+                    return name[len(pref):]
+        return short(name)
+
+    def is_gnd_net(self, name: str) -> bool:
+        if name in self.nets:
+            return self.nets[name].is_gnd
+        return bool(GROUND.match(self.sheet_short(name)))
+
     def _load_netlist(self, path: Path) -> None:
         if not path.is_file():
             raise Uncheckable(f"netlist file not found: {path}")
@@ -272,6 +288,11 @@ class BoardGraph:
             root = ET.parse(path).getroot()
         except ET.ParseError as exc:
             raise Uncheckable(f"malformed XML netlist {path}: {exc}") from exc
+        self.sheet_prefixes = sorted(
+            {s.get("name") or "" for s in root.iter("sheet") if (s.get("name") or "").startswith("/") and (s.get("name") or "") != "/"},
+            key=len,
+            reverse=True,
+        )
         for comp in root.iter("comp"):
             ref = (comp.get("ref") or "").strip()
             if not ref:
@@ -282,14 +303,24 @@ class BoardGraph:
             sheet = (sp.get("names") or "/") if sp is not None else "/"
             lib = comp.find("libsource")
             about = f"{lib.get('part', '')} {lib.get('description', '')}".strip() if lib is not None else ""
-            self.nodes[ref] = ComponentNode(ref=ref, value=val, footprint=fp, sheet=sheet, about=about, sym=(lib.get("part") or "") if lib is not None else "")
+            is_dnp = _xml_flag(comp, "dnp", ("dnp", "do not populate", "not fitted"))
+            ex_board = _xml_flag(comp, "exclude_from_board", ("exclude_from_board",))
+            cn = ComponentNode(
+                ref=ref, value=val, footprint=fp, sheet=sheet, about=about,
+                sym=(lib.get("part") or "") if lib is not None else "",
+                dnp=is_dnp, exclude_from_board=ex_board,
+            )
+            if is_dnp:
+                self.unfitted[ref] = cn
+            else:
+                self.nodes[ref] = cn
         for n in root.iter("net"):
             name = (n.get("name") or "").strip()
             if not name:
                 raise Uncheckable("netlist contains an unnamed <net>")
             if name in self.nets:
                 raise Uncheckable(f"netlist contains duplicate net {name!r}")
-            net_node = NetNode(name=name, short_name=short(name))
+            net_node = NetNode(name=name, short_name=self.sheet_short(name))
             for d in n.iter("node"):
                 ref = (d.get("ref") or "").strip()
                 pin = (d.get("pin") or "").strip()
@@ -297,14 +328,17 @@ class BoardGraph:
                 typ = (d.get("pintype") or "").strip()
                 if not ref or not pin:
                     continue
+                pd = PinData(ref=ref, pin=pin, net=name, fn=fn, kicad_type=typ)
+                if ref in self.unfitted:
+                    self.unfitted[ref].pins[pin] = pd
+                    continue
                 if ref not in self.nodes:
                     self.nodes[ref] = ComponentNode(ref=ref, value="", footprint="", sheet="/", about="")
-                pd = PinData(ref=ref, pin=pin, net=name, fn=fn, kicad_type=typ)
                 net_node.terminals.append(pd)
                 self.nodes[ref].pins[pin] = pd
             self.nets[name] = net_node
             self._short_index[net_node.short_name].append(name)
-        if not self.nodes or not any(c.pins for c in self.nodes.values()):
+        if not self.nodes and not self.unfitted or not (any(c.pins for c in self.nodes.values()) or any(c.pins for c in self.unfitted.values())):
             raise Uncheckable(f"no components/pins in {path} (is this a KiCad XML netlist?)")
 
     def assume(self, key: str, text: str) -> None:
@@ -319,7 +353,9 @@ class BoardGraph:
             return hits[0]
         if len(hits) > 1:
             raise Uncheckable(f"net {name!r} is ambiguous ({', '.join(hits[:4])}); use full net path")
-        raise Uncheckable(f"net {name!r} is not in the netlist")
+        hints = [f"{nn.short_name!r} ({full})" for full, nn in sorted(self.nets.items()) if nn.short_name.rsplit("/", 1)[-1] == name]
+        hint_msg = f" (did you mean {', '.join(hints[:3])}?)" if hints else ""
+        raise Uncheckable(f"net {name!r} is not in the netlist{hint_msg}")
 
     def _apply_spec(self, spec: dict[str, Any]) -> None:
         if not isinstance(spec, dict):
@@ -509,6 +545,9 @@ def check_c1_integrity(
 
     # 2. Validate raw spec 'nodes' and 'nets' keys against the real netlist
     for ref, ndata in (g.spec.get("nodes") or {}).items():
+        if ref in g.unfitted:
+            add("VIOLATION", "board", "dnp-part", f"nodes.{ref} is marked DNP (unfitted) in netlist.xml")
+            continue
         if ref not in g.nodes:
             add("VIOLATION", "board", "ghost-node", f"nodes.{ref} does not exist in netlist.xml")
             continue
@@ -584,10 +623,12 @@ def check_c1_integrity(
             continue
         conn = sdata.get("connector")
         if conn:
-            if conn not in g.nodes:
+            if conn in g.unfitted:
+                add("VIOLATION", "board", "dnp-part", f"supplies.{sname!r} names connector {conn!r} which is marked DNP (unfitted)")
+            elif conn not in g.nodes:
                 add("VIOLATION", "board", "ghost-supply-conn", f"supplies.{sname!r} names connector {conn!r} which is not in netlist")
             elif not g.nodes[conn].pins_on(snet):
-                add("VIOLATION", "board", "supply-wiring", f"supplies.{sname!r}: connector {conn} has no pin on {short(snet)}")
+                add("VIOLATION", "board", "supply-wiring", f"supplies.{sname!r}: connector {conn} has no pin on {g.sheet_short(snet)}")
         if sdata.get("v_range") is not None:
             try:
                 lo, hi = parse_range(sdata["v_range"], f"supplies.{sname}.v_range")
@@ -629,7 +670,9 @@ def check_c1_integrity(
         for k in ("high_fets", "low_fets"):
             part_refs += [str(r) for r in (b.get(k) or [])]
         for r in part_refs:
-            if r not in g.nodes:
+            if r in g.unfitted:
+                add("VIOLATION", name, "dnp-part", f"block references {r!r} which is marked DNP (unfitted) in the netlist")
+            elif r not in g.nodes:
                 add("VIOLATION", name, "ghost-part", f"block references {r!r} which is not in the netlist")
         # Verify nets & port declarations
         for side in ("in", "out"):
@@ -662,10 +705,10 @@ def check_c1_integrity(
             if btype == "switch" and b.get("low_side"):
                 # Low-side switch connects to the load net (drain) and GND/shunt (source), not directly to the high-side rail
                 ends = []
-                if not any(is_ground(n) for n in pin_nets):  # a net name is no proof of a return path; a < 1 ohm resistor to GND is
+                if not any(g.is_gnd_net(n) for n in pin_nets):  # a net name is no proof of a return path; a < 1 ohm resistor to GND is
                     has_shunt = any(
                         g.nodes[t.ref].is_a("R") and (rv := ohms(g.nodes[t.ref].value)) is not None and rv < 1.0
-                        and any(is_ground(x) for x in g.nodes[t.ref].other_nets(pn))
+                        and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(pn))
                         for pn in pin_nets for t in g.nets[pn].terminals
                     )
                     if not has_shunt:
@@ -680,15 +723,15 @@ def check_c1_integrity(
                 except Uncheckable:
                     continue
                 if rnet not in pin_nets:
-                    others = sorted({short(n) for n in pin_nets if not is_ground(n)})[:6]
+                    others = sorted({g.sheet_short(n) for n in pin_nets if not g.is_gnd_net(n)})[:6]
                     add("VIOLATION", name, "wiring-mismatch",
-                        f"{prim} has no pin on {short(rnet)} (claimed as '{side}'); pins are on {', '.join(others)}")
+                        f"{prim} has no pin on {g.sheet_short(rnet)} (claimed as '{side}'); pins are on {', '.join(others)}")
                 # Named supply pin cannot be hidden by an enable pin on the same net
                 pat = r"P?V?IN\d?|PVIN" if side == "in" else r"V?OUT\d?"
                 named = {p.net for p in cn.pins.values() if re.fullmatch(pat, p.fn, re.I)}
                 if named and rnet not in named and rnet in pin_nets:
                     add("VIOLATION", name, "wiring-pin-role",
-                        f"{prim} {side}put pin is on {', '.join(sorted(short(x) for x in named))}, not {short(rnet)}")
+                        f"{prim} {side}put pin is on {', '.join(sorted(g.sheet_short(x) for x in named))}, not {g.sheet_short(rnet)}")
             # A MOSFET switch whose body diode points from input to output can never turn off
             if btype == "switch" and b.get("out") and (d := cn.pin_net(r"D\d?|DRAIN")) and (src := cn.pin_net(r"S\d?|SOURCE")):
                 try:
@@ -697,11 +740,11 @@ def check_c1_integrity(
                     ends = ("", "")
                 p_type = cn.kind == "mosfet_p" or (cn.kind != "mosfet_n" and bool(re.search(r"PMOS|P-?CH|_P\b|PFET", f"{cn.about} {cn.value} {cn.sym}", re.I)))
                 if (d, src) == (ends if p_type else ends[::-1]):
-                    add("VIOLATION", name, "body-diode-bypass", f"{prim}: its body diode conducts from {short(ends[0])} to {short(ends[1])}, so the switch never opens (swap drain and source)")
+                    add("VIOLATION", name, "body-diode-bypass", f"{prim}: its body diode conducts from {g.sheet_short(ends[0])} to {g.sheet_short(ends[1])}, so the switch never opens (swap drain and source)")
             # Active-high EN/SHDN tied directly to GND keeps the rail permanently off
             if btype in ("buck", "boost", "linear", "series"):
                 for p in cn.pins.values():
-                    if re.fullmatch(r"(EN|ENABLE|ON|SHDN|RUN|CE)\d?(/.*)?", p.fn, re.I) and is_ground(p.net):
+                    if re.fullmatch(r"(EN|ENABLE|ON|SHDN|RUN|CE)\d?(/.*)?", p.fn, re.I) and g.is_gnd_net(p.net):
                         add("VIOLATION", name, "enable-grounded",
                             f"{prim} pin {p.pin} ({p.fn}) is tied to GND: output stays disabled (prefix with ~{{}} if active-low)")
         # Buck/boost inductor must reach stated output net
@@ -787,7 +830,7 @@ def check_c1_integrity(
         active += [
             r for r in sorted(g.nodes)
             if RAIL_TOUCH_REF_RE.match(r) and r not in active
-            and any(p.net in rails and not is_ground(p.net) for p in g.nodes[r].pins.values())
+            and any(p.net in rails and not g.is_gnd_net(p.net) for p in g.nodes[r].pins.values())
         ]
         orphans = [r for r in active if r not in owners]
         if orphans:
@@ -812,7 +855,7 @@ def check_c1_integrity(
             idle_by_block[owners[r][0]].append(r)
         for name, refs in idle_by_block.items():
             why = reasoned(by_name[name].get("reason"))
-            on_rail = [r for r in refs if any(p.net in rails and not is_ground(p.net) for p in g.nodes[r].pins.values())]
+            on_rail = [r for r in refs if any(p.net in rails and not g.is_gnd_net(p.net) for p in g.nodes[r].pins.values())]
             signal = [r for r in refs if r not in on_rail]
             if on_rail:
                 add("REVIEW" if why else "MISSING", name, "uncalculated-parts",
@@ -826,8 +869,8 @@ def check_c1_integrity(
             if b.get("in"):
                 try:
                     rn = g.resolve_net(str(b["in"]))
-                    if rn not in makers and not is_ground(rn):
-                        unfed.add(short(rn))
+                    if rn not in makers and not g.is_gnd_net(rn):
+                        unfed.add(g.sheet_short(rn))
                 except Uncheckable:
                     pass
         if unfed:
@@ -850,12 +893,12 @@ def check_c1_integrity(
             if r in idle:
                 continue
             for p in g.nodes[r].pins.values():
-                if p.kicad_type.startswith("power_in") and p.net in rails and not is_ground(p.net):
+                if p.kicad_type.startswith("power_in") and p.net in rails and not g.is_gnd_net(p.net):
                     if (r, p.net) not in counted and r not in lost_by_rail[p.net]:
                         lost_by_rail[p.net].append(r)
         for rn, refs in sorted(lost_by_rail.items()):
             add("MISSING", "board", "uncounted-rail-load",
-                f"power_in of {', '.join(refs[:8])} on {short(rn)} is not owned by any block on that rail")
+                f"power_in of {', '.join(refs[:8])} on {g.sheet_short(rn)} is not owned by any block on that rail")
 
         cov = f"{len(active) - len(orphans)}/{len(active)} active/power parts owned across {len(g.blocks)} blocks"
     else:
@@ -923,12 +966,48 @@ def _blank_limits(role: str) -> dict[str, Any]:
     return {k: None for k in BLOCK_LIMIT_NEEDS[role]}
 
 
+def _draft_stackup_oz(board_path: str | None) -> list[float]:
+    """Read [outer_oz, inner_oz] from a .kicad_pcb stackup when supplied."""
+    if not board_path:
+        return [1.0, 0.5]
+    from pcb_audit import load_board
+    b = load_board(Path(board_path))
+    outer = [v for k, v in b.stackup.items() if k in ("F.Cu", "B.Cu")]
+    inner = [v for k, v in b.stackup.items() if k.startswith("In")]
+    def _oz(vals: list[float], default: float) -> float:
+        if not vals:
+            return default
+        raw = sum(vals) / len(vals) / 0.0348
+        # Snap common metric-rounded weights (0.035 mm -> 1.0 oz, 0.070 mm -> 2.0 oz, 0.0175 mm -> 0.5 oz)
+        for std in (0.5, 1.0, 1.5, 2.0, 3.0, 4.0):
+            if abs(raw - std) / std <= 0.05:
+                return std
+        return round(raw, 2)
+    return [_oz(outer, 1.0), _oz(inner, _oz(outer, 0.5) if not inner else 0.5)]
+
+
+def _candidate_hint(cn: ComponentNode) -> str:
+    """Hint possible block role from symbol/pin types/description first (never guess blocks)."""
+    txt = f"{cn.sym} {cn.about} {cn.value}".lower()
+    pins = {p.fn.upper() for p in cn.pins.values() if p.fn}
+    if re.search(r"boost|step-?up", txt) and any(re.fullmatch(r"(SW|LX|PH)\d?", f) for f in pins):
+        return "boost"
+    if re.search(r"mosfet|pmos|nmos|efuse|load.?switch", txt) or ({"G", "D", "S"} <= pins):
+        return "switch"
+    if re.search(r"\bled\b", txt) and cn.is_a("D"):
+        return "led"
+    if re.search(r"bridge|driver|half.?bridge", txt) or any("GH" in f or "GL" in f for f in pins):
+        return "bridge/driver"
+    return ""
+
+
 def cmd_draft(args: argparse.Namespace) -> int:
     net_path = Path(args.netlist)
     out_path = Path(args.out)
     if out_path.exists() and not args.force:
         raise Uncheckable(f"{out_path} exists; use --force to overwrite")
     g = BoardGraph(net_path)
+    draft_net = lambda full: full if len(g._short_index[g.nets[full].short_name]) > 1 else g.nets[full].short_name
     nodes_spec: dict[str, Any] = {}
     blocks: list[dict[str, Any]] = []
     nets_spec: dict[str, Any] = {}
@@ -942,8 +1021,8 @@ def cmd_draft(args: argparse.Namespace) -> int:
         vin = cn.pin_net(r"P?V?IN\d?|PVIN|VCC") or ""
         hit = g.coil_of({"type": "buck", "ic": ref})
         vout = cn.pin_net(r"V?OUT\d?|VO")
-        if hit and vin and not is_ground(hit[2]):
-            in_s, out_s = short(vin), short(hit[2])
+        if hit and vin and not g.is_gnd_net(hit[2]):
+            in_s, out_s = draft_net(vin), draft_net(hit[2])
             blocks.append({
                 "name": f"{ref} {cn.value}", "type": "buck", "stage": "schematic",
                 "ic": ref, "in": in_s, "out": out_s,
@@ -955,7 +1034,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
             nets_spec.setdefault(in_s, {"class": "power_rail", "v_range": None})
             nets_spec.setdefault(out_s, {"class": "power_rail", "v_range": None})
         elif vout and vin and vin != vout and re.search(r"regul|LDO|linear", cn.about, re.I):
-            in_s, out_s = short(vin), short(vout)
+            in_s, out_s = draft_net(vin), draft_net(vout)
             blocks.append({
                 "name": f"{ref} {cn.value}", "type": "linear", "stage": "schematic",
                 "ic": ref, "in": in_s, "out": out_s,
@@ -971,9 +1050,9 @@ def cmd_draft(args: argparse.Namespace) -> int:
         cn = g.nodes[ref]
         if cn.is_a("F") and len(cn.pins) == 2:
             a, b = (p.net for p in cn.pins.values())
-            if short(a) in {blk["in"] for blk in blocks if blk.get("type") != "series"}:
+            if draft_net(a) in {blk["in"] for blk in blocks if blk.get("type") != "series"}:
                 a, b = b, a
-            in_s, out_s = short(a), short(b)
+            in_s, out_s = draft_net(a), draft_net(b)
             blocks.append({"name": f"{ref} fuse", "type": "series", "stage": "schematic", "part": ref, "in": in_s, "out": out_s})
             nodes_spec[ref] = {"kind": "fuse", "source": "", "limits": {**_blank_limits("series"), "r_mohm": None, "p_max_w": None}, "pin_specs": {}}
             taken.add(ref)
@@ -985,9 +1064,9 @@ def cmd_draft(args: argparse.Namespace) -> int:
         cn = g.nodes[ref]
         if cn.is_a("D") and re.search(r"SMAJ|SMBJ|SMCJ|SMDJ|SMF|TVS|P6SMB|P4SMA", f"{cn.value} {cn.about}", re.I):
             pin_nets = [p.net for p in cn.pins.values()]
-            non_gnd = [n for n in pin_nets if not is_ground(n)]
+            non_gnd = [n for n in pin_nets if not g.is_gnd_net(n)]
             if len(non_gnd) == 1:
-                in_s = short(non_gnd[0])
+                in_s = draft_net(non_gnd[0])
                 blocks.append({"name": f"{ref} {cn.value}", "type": "clamp", "stage": "schematic", "part": ref, "in": in_s, "protects": []})
                 nodes_spec[ref] = {"kind": "tvs", "source": "", "limits": _blank_limits("clamp"), "pin_specs": {}}
                 taken.add(ref)
@@ -1007,14 +1086,17 @@ def cmd_draft(args: argparse.Namespace) -> int:
     # 5. Summarize remaining active parts grouped by KiCad sheet (if hierarchical)
     remaining = sorted(r for r in g.nodes if ACTIVE_REF_RE.match(r) and r not in taken)
     by_sheet: dict[str, list[str]] = defaultdict(list)
+    hints: list[str] = []
     for r in remaining:
         by_sheet[g.nodes[r].sheet].append(r)
+        if h := _candidate_hint(g.nodes[r]):
+            hints.append(f"{r} (looks like {h})")
 
     spec = {
         "schema_version": SCHEMA_VERSION,
         "board": net_path.stem,
         "ambient_c": None,
-        "copper_oz": [1.0, 0.5],
+        "copper_oz": _draft_stackup_oz(args.board),
         "supplies": {},
         "nets": nets_spec,
         "nodes": nodes_spec,
@@ -1025,11 +1107,14 @@ def cmd_draft(args: argparse.Namespace) -> int:
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"DRAFT: {len(g.nodes)} components, {len(g.nets)} nets -> {len(blocks)} blocks, {len(nodes_spec)} nodes to fill -> {out_path}")
+    dnp_note = f", {len(g.unfitted)} DNP excluded" if g.unfitted else ""
+    print(f"DRAFT: {len(g.nodes)} components{dnp_note}, {len(g.nets)} nets -> {len(blocks)} blocks, {len(nodes_spec)} nodes to fill -> {out_path}")
     if remaining:
         summary = ", ".join(f"{sh}: {len(rs)}" for sh, rs in sorted(by_sheet.items()))
         print(f"UNPLACED active parts ({len(remaining)}): {summary}")
         print(f"  sample: {', '.join(remaining[:18])}{' ...' if len(remaining) > 18 else ''}")
+        if hints:
+            print(f"  candidates (unplaced, not guessed): {', '.join(hints[:12])}{' ...' if len(hints) > 12 else ''}")
     print("Fill ambient_c, supplies, net v_range, node datasheet limits + source, and add blocks for unplaced parts before running check.")
     return 0
 
@@ -1265,6 +1350,7 @@ def main() -> int:
 
     p_d = sub.add_parser("draft", help="Generate a skeleton board-graph.json from a KiCad XML netlist")
     p_d.add_argument("netlist")
+    p_d.add_argument("--board", help="Optional .kicad_pcb to prefill copper_oz from stackup")
     p_d.add_argument("--out", required=True)
     p_d.add_argument("--force", action="store_true")
     p_d.set_defaults(func=cmd_draft)

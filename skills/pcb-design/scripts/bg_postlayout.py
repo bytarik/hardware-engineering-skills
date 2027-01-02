@@ -55,19 +55,19 @@ def _converter_loop(g: BoardGraph, board: Any, b: dict[str, Any]) -> tuple[float
     """Smallest hot loop of a buck (input capacitor) or boost (output capacitor): (nH, mm, capacitor)."""
     from board_graph import parse_si
     rail = g.resolve_net(str(b["in" if b["type"] == "buck" else "out"]))
-    at = lambda ref, want: [(p.wx, p.wy) for p in board.footprints[ref].pads if p.net and want(p.net.replace("{slash}", "/"))] if ref in board.footprints else []
+    at = lambda ref, want: [(p.wx, p.wy) for p in board.footprints[ref].pads if p.net and want(p.net)] if ref in board.footprints else []
     on_rail = lambda n: n == rail
     live = [[xy] for xy in at(b["ic"], on_rail)]
     if b["type"] == "boost" and (coil := g.coil_of(b)):  # a separate rectifier carries the current, whatever senses V_out
         sw = at(b["ic"], lambda n: n == coil[1])
         diode = [[min(sw, key=lambda q: math.dist(q, xy)), xy, k] for t in g.nets[coil[1]].terminals if g.nodes[t.ref].is_a("D") and sw for xy in at(t.ref, lambda n: n == coil[1]) for k in at(t.ref, on_rail)]
         live = diode or live
-    grounds = at(b["ic"], is_ground)
+    grounds = at(b["ic"], g.is_gnd_net)
     best = None
     for t in g.nets[rail].terminals:
         cn = g.nodes[t.ref]
         if cn.is_a("C") and (parse_si(cn.value, "F") or 0.0) >= 47e-9 and live and grounds:
-            hot, cold = at(t.ref, on_rail), at(t.ref, is_ground)
+            hot, cold = at(t.ref, on_rail), at(t.ref, g.is_gnd_net)
             for way in live:
                 for c1 in hot:
                     for c2 in cold:
@@ -78,8 +78,10 @@ def _converter_loop(g: BoardGraph, board: Any, b: dict[str, Any]) -> tuple[float
     return best
 
 
-# Spacing of bare component leads and soldered pads, IPC-2221 (row A6 in revision B, A7 in C), and of tracks under solder mask only
-# (B4 in revision C; revision B has one coated row, kept as the hard limit). Upper voltage -> mm; above 500 V add 0.00305 mm/V.
+# Spacing of bare component leads / soldered pads and of tracks under solder mask only.
+# NOTE: SOLDERED_MM and MASKED_MM (IPC-2221C rows A7 and B4) come from a third-party reference
+# (pcb-toolkit's spacing table), NOT the official IPC-2221C document. Verify against the official
+# standard before using these numbers for certification. Upper voltage -> mm; above 500 V add 0.00305 mm/V.
 SOLDERED_MM = ((50.0, 0.40), (100.0, 0.50), (300.0, 0.80), (500.0, 1.50))
 MASKED_MM = ((100.0, 0.30), (300.0, 0.80), (500.0, 1.60))
 
@@ -153,14 +155,14 @@ def _hv_nets(g: BoardGraph) -> dict[str, tuple[float, float, float | None]]:
         mid = re.compile(r"(SW|VSW|PH|PHASE|LX|S1|D2|S1/?D2|D2/?S1)\d*", re.I) if set(highs) & set(lows) else None
         nets_of = lambda refs: {p.net for r in refs if r in g.nodes for p in g.nodes[r].pins.values() if mid is None or mid.fullmatch(p.fn)}
         for net in nets_of(highs) & nets_of(lows):
-            if not is_ground(net) and net != g.resolve_net(rail):
+            if not g.is_gnd_net(net) and net != g.resolve_net(rail):
                 widen(net, 0.0, top)
     out = {}
     lowest, highest = min([0.0] + [v[0] for v in span.values()]), max([0.0] + [v[1] for v in span.values()])
     for net, (lo, hi) in span.items():
         cfg = (g.spec.get("nets") or {}).get(g.nets[net].short_name) or (g.spec.get("nets") or {}).get(net)
         own = float(cfg["clearance_min_mm"]) if isinstance(cfg, dict) and cfg.get("clearance_min_mm") is not None else None
-        if not is_ground(net) and (max(hi - lowest, highest - lo if lo < 0 else 0.0) >= 30.0 or own is not None):
+        if not g.is_gnd_net(net) and (max(hi - lowest, highest - lo if lo < 0 else 0.0) >= 30.0 or own is not None):
             out[net] = (lo, hi, own)
     return out
 
@@ -258,7 +260,7 @@ def _phase_jobs(g: BoardGraph, b: dict[str, Any], add) -> list[tuple[str, str, l
     highs, lows = b.get("high_fets") or [b.get("high")], b.get("low_fets") or [b.get("low")]
     power = lambda side: {p.net for r in side if r in g.nodes for p in g.nodes[r].pins.values() if not re.fullmatch(r"G\d?|GATE\d?|G[HL]\d?", p.fn, re.I)}
     mids = power(highs) & power(lows)
-    for net in sorted(n for n in mids if not is_ground(n) and n != g.resolve_net(str(b["in"]))):
+    for net in sorted(n for n in mids if not g.is_gnd_net(n) and n != g.resolve_net(str(b["in"]))):
         starts = [(tag, [q for r in side if r in g.nodes for q in g.nodes[r].pins_on(net)]) for tag, side in (("", highs), (" (low side)", lows))]
         seen = {net}
         while starts:
@@ -267,7 +269,7 @@ def _phase_jobs(g: BoardGraph, b: dict[str, Any], add) -> list[tuple[str, str, l
                 cn = g.nodes[t.ref]
                 if cn.is_a("J"):
                     ends += cn.pins_on(net)
-                elif len({p.net for p in cn.pins.values()}) == 2 and (cn.is_a("L") or cn.is_a("F") or (cn.is_a("R") and (rv := ohms(cn.value)) is not None and rv <= 0.1)) and (nxt := cn.other_nets(net)[0]) not in seen and not is_ground(nxt):
+                elif len({p.net for p in cn.pins.values()}) == 2 and (cn.is_a("L") or cn.is_a("F") or (cn.is_a("R") and (rv := ohms(cn.value)) is not None and rv <= 0.1)) and (nxt := cn.other_nets(net)[0]) not in seen and not g.is_gnd_net(nxt):
                     onward, after = cn, nxt
             ends = sorted(set(ends)) or (onward.pins_on(net) if onward else [])
             if not ends:
@@ -352,19 +354,56 @@ def _copper_jobs(g: BoardGraph, selected: list[dict[str, Any]], add) -> list[tup
 
 def _check_board_matches_netlist(g: BoardGraph, board: Any, add) -> None:
     """All copper results are about the wrong circuit when the board was not updated from this netlist."""
+    from pcb_audit import SKIP_BBOX_RE
+    all_parts = {**g.nodes, **getattr(g, "unfitted", {})}
     wrong = []
+    missing_pads = []
+    dnp_pcb_only = []
+    dnp_sch_only = []
     for ref, fp in board.footprints.items():
-        if ref in g.nodes:
+        if ref in all_parts:
+            cn = all_parts[ref]
+            fp_attrs = getattr(fp, "attrs", set()) or set()
+            pcb_dnp = "dnp" in fp_attrs
+            if cn.dnp and not pcb_dnp:
+                dnp_sch_only.append(ref)
+            elif not cn.dnp and pcb_dnp:
+                dnp_pcb_only.append(ref)
+            pad_nums = {p.num for p in fp.pads}
             for p in fp.pads:
-                pin = g.nodes[ref].pins.get(p.num)
-                plain = lambda n: n.replace("{slash}", "/")
-                if pin and plain(pin.net) != plain(p.net) and not (not p.net and pin.net.lower().startswith("unconnected")):
-                    wrong.append(f"{ref}.{p.num} ({short(p.net) or 'no net'} on the board, {short(pin.net)} in the schematic)")
-    absent = sorted(r for r, cn in g.nodes.items() if cn.pins and cn.footprint and r not in board.footprints)
+                pin = cn.pins.get(p.num)
+                if pin and pin.net != p.net and not (not p.net and pin.net.lower().startswith("unconnected")):
+                    wrong.append(f"{ref}.{p.num} ({g.sheet_short(p.net) or 'no net'} on the board, {g.sheet_short(pin.net)} in the schematic)")
+            for pnum, pin in cn.pins.items():
+                if not pin.net.lower().startswith("unconnected") and pin.kicad_type != "no_connect" and pnum not in pad_nums:
+                    missing_pads.append(f"{ref}.{pnum}")
+    absent = sorted(r for r, cn in g.nodes.items() if cn.pins and cn.footprint and not getattr(cn, "exclude_from_board", False) and r not in board.footprints)
+    extras = []
+    for ref, fp in sorted(board.footprints.items()):
+        if ref in all_parts or not fp.pads:
+            continue
+        fp_attrs = getattr(fp, "attrs", set()) or set()
+        if "board_only" in fp_attrs or SKIP_BBOX_RE.match(ref):
+            continue
+        if re.search(r"fiducial|mounting.?hole|logo|graphic", (fp.lib_id or "").lower()):
+            continue
+        extras.append(ref)
     if wrong:
         add("VIOLATION", "board", "board-netlist-mismatch", f"{len(wrong)} pad(s) differ: {', '.join(sorted(wrong)[:5])}")
+    if missing_pads:
+        add("VIOLATION", "board", "missing-pad", f"{len(missing_pads)} schematic pin(s) have no matching PCB pad: {', '.join(sorted(missing_pads)[:8])}")
     if absent:
         add("VIOLATION" if any(re.match(r"(U|Q|L|F|D|J)\d", r) for r in absent) else "REVIEW", "board", "missing-footprint", f"{len(absent)} schematic part(s) are not on the board: {', '.join(absent[:10])}")
+    if extras:
+        add("VIOLATION" if any(re.match(r"(U|Q|L|F|D|J)\d", r) for r in extras) else "REVIEW", "board", "extra-footprint", f"{len(extras)} PCB footprint(s) are not in the netlist: {', '.join(extras[:10])}")
+    if dnp_sch_only:
+        add("REVIEW", "board", "dnp-mismatch", f"schematic marks DNP, PCB does not: {', '.join(sorted(dnp_sch_only)[:10])}")
+    if dnp_pcb_only:
+        add("VIOLATION", "board", "dnp-mismatch", f"PCB marks DNP, schematic treats as fitted: {', '.join(sorted(dnp_pcb_only)[:10])}")
+    if getattr(board, "duplicate_refs", None):
+        add("REVIEW", "board", "duplicate-footprint", f"duplicate footprint reference(s) on PCB: {', '.join(board.duplicate_refs[:10])}")
+    if getattr(board, "graphic_copper_count", 0) > 0:
+        add("REVIEW", "board", "graphic-copper", f"{board.graphic_copper_count} graphic primitive(s) on copper layers are not modeled by copper or HV checks")
 
 
 def _solve_pour(task: tuple[dict[float, Any], list[float], list[float]]) -> tuple[Any, float] | str:
@@ -426,6 +465,21 @@ def _run_pcb_back_annotation(g: BoardGraph, board_path: str, target_block: str |
         return 0, 0, 0
 
     rise = float(g.spec.get("trace_rise_c") or 10.0)
+    stk = getattr(board, "stackup", None) or {}
+    if stk:
+        outer_mm = [v for k, v in stk.items() if k in ("F.Cu", "B.Cu")]
+        inner_mm = [v for k, v in stk.items() if k.startswith("In")]
+        diffs = []
+        if outer_mm:
+            pcb_out = (sum(outer_mm) / len(outer_mm)) / 0.0348
+            if abs(pcb_out - g.copper_oz[0]) / max(pcb_out, 1e-6) > 0.10:
+                diffs.append(f"outer spec {g.copper_oz[0]:g} oz vs PCB {sum(outer_mm) / len(outer_mm):.4f} mm ({pcb_out:.2f} oz)")
+        if inner_mm:
+            pcb_in = (sum(inner_mm) / len(inner_mm)) / 0.0348
+            if abs(pcb_in - g.copper_oz[1]) / max(pcb_in, 1e-6) > 0.10:
+                diffs.append(f"inner spec {g.copper_oz[1]:g} oz vs PCB {sum(inner_mm) / len(inner_mm):.4f} mm ({pcb_in:.2f} oz)")
+        if diffs:
+            add("REVIEW", "board", "pcb-stackup-mismatch", f"copper_oz differs from PCB stackup by >10%: {'; '.join(diffs)}")
     pours = {z.net for z in board.zones}
     selected = [b for b in g.blocks if target_block is None or b["name"] == target_block]
 
@@ -594,7 +648,7 @@ def _run_single_fault_fmea(g: BoardGraph, target_block: str | None, add) -> int:
         if not fb or fb == out_net:
             continue
         top_r = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and out_net in g.nodes[t.ref].other_nets(fb)]
-        low_r = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and any(is_ground(x) for x in g.nodes[t.ref].other_nets(fb))]
+        low_r = [t.ref for t in g.nets[fb].terminals if g.nodes[t.ref].is_a("R") and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(fb))]
         if top_r and low_r:
             faults_tested += 1
             if b["type"] == "boost":
@@ -654,8 +708,8 @@ def _run_single_fault_fmea(g: BoardGraph, target_block: str | None, add) -> int:
             if not cn.is_a("R") or len(cn.pins) != 2:
                 continue
             ends = [p.net for p in cn.pins.values()]
-            if any(is_ground(x) for x in ends):
-                other = [x for x in ends if not is_ground(x)]
+            if any(g.is_gnd_net(x) for x in ends):
+                other = [x for x in ends if not g.is_gnd_net(x)]
                 if len(other) == 1 and other[0] in base_mna_v and other[0] not in fixed_v:
                     cand_low_res.append((ref, other[0]))
 

@@ -155,8 +155,8 @@ def run_spice_ac_peak(netlist_text: str, vector: str) -> float:
 BULK_CAP_RE = re.compile(r"CP_|tant|elec|polymer|alum", re.I)
 
 
-def _spice_node(name: str, mapping: dict[str, str]) -> str:
-    if is_ground(name):
+def _spice_node(name: str, mapping: dict[str, str], g: BoardGraph | None = None) -> str:
+    if (g.is_gnd_net(name) if g is not None else is_ground(name)):
         return "0"
     if name not in mapping:
         mapping[name] = f"n{len(mapping) + 1}"
@@ -190,7 +190,7 @@ def _output_capacitance_f(g: BoardGraph, b: dict[str, Any], out_net: str, f_hz: 
         cn = g.nodes[t.ref]
         if not cn.is_a("C") or len(cn.pins) != 2:
             continue
-        if not any(is_ground(x) for x in cn.other_nets(out_net)):
+        if not any(g.is_gnd_net(x) for x in cn.other_nets(out_net)):
             continue
         nom, c = _marked_and_effective_f(g, cn)
         if c <= 0:
@@ -212,7 +212,7 @@ def _check_min_cout(g: BoardGraph, b: dict[str, Any], out_net: str, add) -> None
     need = g.nodes[b["ic"]].limits.get("c_out_min_uf")
     if need is None:
         return
-    caps = [_marked_and_effective_f(g, g.nodes[t.ref]) for t in g.nets[out_net].terminals if g.nodes[t.ref].is_a("C") and any(is_ground(x) for x in g.nodes[t.ref].other_nets(out_net))]
+    caps = [_marked_and_effective_f(g, g.nodes[t.ref]) for t in g.nets[out_net].terminals if g.nodes[t.ref].is_a("C") and any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(out_net))]
     marked, have = (1e6 * sum(c[k] for c in caps) for k in (0, 1))
     text = f"{short(out_net)} has {marked:.3g} uF marked and {have:.3g} uF effective, {b['ic']} needs at least {float(need):g} uF to stay stable"
     if marked < float(need):
@@ -249,13 +249,13 @@ def _check_crystals(g: BoardGraph, target_block: str | None, add) -> int:
         lack = [n for n, v in (("freq_mhz", f_hz), ("cl_pf", cl_target_pf), ("esr_ohm", lim.get("esr_ohm")), ("c0_pf", lim.get("c0_pf")), ("gm_ma_v", lim.get("gm_ma_v"))) if not v]
         if lack:
             add("MISSING", scope, "crystal-data", f"{ref} ({cn.value}): {', '.join(lack)} needed for load capacitance and start-up margin")
-        non_gnd_nets = list(dict.fromkeys(p.net for p in cn.pins.values() if not is_ground(p.net)))
+        non_gnd_nets = list(dict.fromkeys(p.net for p in cn.pins.values() if not g.is_gnd_net(p.net)))
         load_caps_pf: list[float] = []
         for xn in non_gnd_nets:
             c_pin = 0.0
             for t in g.nets[xn].terminals:
                 cc = g.nodes[t.ref]
-                if cc.is_a("C") and len(cc.pins) == 2 and any(is_ground(x) for x in cc.other_nets(xn)):
+                if cc.is_a("C") and len(cc.pins) == 2 and any(g.is_gnd_net(x) for x in cc.other_nets(xn)):
                     if cv := parse_si(cc.value, "F"):
                         c_pin += cv * 1e12
             if c_pin > 0:
@@ -369,8 +369,8 @@ def check_c5_dynamics_spice(
     for ref, cn in g.nodes.items():
         if cn.is_a("C") and len(cn.pins) == 2 and (cv := parse_si(cn.value, "F")):
             ends = [p.net for p in cn.pins.values()]
-            if any(is_ground(x) for x in ends):
-                non_gnd = [x for x in ends if not is_ground(x)]
+            if any(g.is_gnd_net(x) for x in ends):
+                non_gnd = [x for x in ends if not g.is_gnd_net(x)]
                 if len(non_gnd) == 1:
                     nom_cap_by_net[non_gnd[0]] += cv
 
@@ -544,15 +544,15 @@ def check_c5_dynamics_spice(
         mna_v = c1["mna_volts"]
         fixed_v = c1["volts"]
         # Find intermediate nets solved by MNA that were NOT fixed boundaries
-        inter_nets = [n for n in sorted(mna_v) if n not in fixed_v and not is_ground(n)]
+        inter_nets = [n for n in sorted(mna_v) if n not in fixed_v and not g.is_gnd_net(n)]
         if inter_nets:
             nmap: dict[str, str] = {}
             sp_lines: list[str] = []
             # Voltage sources for every fixed non-GND net
             for i, (fn, fv) in enumerate(sorted(fixed_v.items())):
-                if is_ground(fn):
+                if g.is_gnd_net(fn):
                     continue
-                sp_lines.append(f"vsrc{i} {_spice_node(fn, nmap)} 0 {fv:.9g}")
+                sp_lines.append(f"vsrc{i} {_spice_node(fn, nmap, g)} 0 {fv:.9g}")
             # Every resistor whose endpoints are in mna_v
             rcnt = 0
             for ref, cn in sorted(g.nodes.items()):
@@ -565,7 +565,7 @@ def check_c5_dynamics_spice(
                 ends = [p.net for p in cn.pins.values()]
                 if ends[0] in mna_v and ends[1] in mna_v and ends[0] != ends[1]:
                     rcnt += 1
-                    sp_lines.append(f"r{rcnt} {_spice_node(ends[0], nmap)} {_spice_node(ends[1], nmap)} {rv:.9g}")
+                    sp_lines.append(f"r{rcnt} {_spice_node(ends[0], nmap, g)} {_spice_node(ends[1], nmap, g)} {rv:.9g}")
             # Optional pin input resistances to GND
             from bg_checks import _pin_spec_for
             for u in inter_nets:
@@ -573,7 +573,7 @@ def check_c5_dynamics_spice(
                     ps = _pin_spec_for(g.nodes[t.ref], t)
                     if ps.get("r_in_ohm") and float(ps["r_in_ohm"]) > 0:
                         rcnt += 1
-                        sp_lines.append(f"rin{rcnt} {_spice_node(u, nmap)} 0 {float(ps['r_in_ohm']):.9g}")
+                        sp_lines.append(f"rin{rcnt} {_spice_node(u, nmap, g)} 0 {float(ps['r_in_ohm']):.9g}")
             if rcnt > 0:
                 sp_lines.append(".op")
                 vecs = [f"v({nmap[u]})" for u in inter_nets if u in nmap]
@@ -606,7 +606,7 @@ def check_c5_dynamics_spice(
             for idx, fnet in enumerate(sorted(sol["feeds"])):
                 vval = c1["volts"][fnet]
                 vname = f"vfeed{idx}"
-                sp_lines.append(f"{vname} {_spice_node(fnet, nmap)} 0 {vval:.9g}")
+                sp_lines.append(f"{vname} {_spice_node(fnet, nmap, g)} 0 {vval:.9g}")
                 feed_vsrcs.append((vname, fnet, vval))
             # Create voltage sources for regulated rails, series elements for fuses/diodes/switches, and current/B sinks for loads & converters
             bidx = 0
@@ -614,8 +614,8 @@ def check_c5_dynamics_spice(
                 if net in sol["feeds"]:
                     continue
                 bt = blk["type"]
-                in_n = _spice_node(g.resolve_net(str(blk["in"])), nmap)
-                out_n = _spice_node(net, nmap)
+                in_n = _spice_node(g.resolve_net(str(blk["in"])), nmap, g)
+                out_n = _spice_node(net, nmap, g)
                 if bt in ("buck", "boost", "linear"):
                     vreg = c1["volts"][net]
                     bidx += 1
@@ -655,7 +655,7 @@ def check_c5_dynamics_spice(
                 if bt == "led":
                     amps_val = led_amps(g, blk, _block_v_range(g, in_net)[1]) * float(blk.get("duty", 1.0))
                 if amps_val > 0:
-                    sp_lines.append(f"iload{idx} {_spice_node(in_net, nmap)} 0 {amps_val:.9g}")
+                    sp_lines.append(f"iload{idx} {_spice_node(in_net, nmap, g)} 0 {amps_val:.9g}")
             if feed_vsrcs:
                 sp_lines.append(".op")
                 vecs = [f"i({vn})" for vn, _, _ in feed_vsrcs]

@@ -100,6 +100,8 @@ def test_intent(d: Path) -> list[tuple[str, bool]]:
         ("intent: unnamed net rejected", k({"must_connect": [{"a": "U1.1", "b": "C1.1"}]}, 2, "unnamed", "unnamed.xml")),
         ("intent: flat map passes good and catches split",
          k({"U1.1": "a:3V3", "C1.1": "a:3V3", "U1.2": "G"}, 0, "0 violations") and k({"U1.1": "a:3V3", "C1.1": "G", "U1.2": "G"}, 1, "DISCONNECTED")),
+        ("intent: DNP part in must_connect emits REVIEW",
+         (lambda: ((d / "dnp_i.xml").write_text('<export><components><comp ref="U1"><value>IC</value></comp><comp ref="R1"><value>10k</value><property name="dnp"/></comp></components><nets><net name="+3V3"><node ref="U1" pin="1"/><node ref="R1" pin="1"/></net></nets></export>', encoding="utf-8") and k({"must_connect": [{"a": "U1.1", "b": "R1.1"}]}, 0, "REVIEW  DNP_PART", "dnp_i.xml")))()),
     ]
 
 
@@ -2079,7 +2081,7 @@ def test_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
         + '  (net 1 "VIN") (net 2 "VBUS") (net 3 "SW") (net 4 "+5V") (net 5 "GND")\n'
         + '  (footprint "X:J" (layer "F.Cu") (at 10 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net 1 "VIN")))\n'
         + '  (footprint "X:F" (layer "F.Cu") (at 20 10) (property "Reference" "F1") (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net 1 "VIN")) (pad "2" smd rect (at 4 0) (size 2 2) (layers "F.Cu") (net 2 "VBUS")))\n'
-        + '  (footprint "X:SO8" (layer "F.Cu") (at 20 30) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "VBUS")) (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 3 "SW")))\n'
+        + '  (footprint "X:SO8" (layer "F.Cu") (at 20 30) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "VBUS")) (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 3 "SW")) (pad "3" smd rect (at 0 3) (size 1 1) (layers "F.Cu") (net 5 "GND")))\n'
         + '  (footprint "X:L" (layer "F.Cu") (at 30 30) (property "Reference" "L1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "B.Cu") (net 3 "SW")) (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net 4 "+5V")))\n'
         + '  (footprint "X:C" (layer "F.Cu") (at 40 30) (property "Reference" "C1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 4 "+5V")) (pad "2" smd rect (at 0 3) (size 1 1) (layers "F.Cu") (net 5 "GND")))\n'
         + '  (footprint "X:U" (layer "F.Cu") (at 50 30) (property "Reference" "U2") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 4 "+5V")) (pad "2" smd rect (at 0 3) (size 1 1) (layers "F.Cu") (net 5 "GND")))\n'
@@ -3041,12 +3043,105 @@ def test_graph_copper(d: Path) -> list[tuple[str, bool]]:
         ("graph spacing: a switch node swings to the input rail; in a dual FET the pin name tells it from the gate",
          only(spacing({"VIN": [12, 48], "+5V": [5, 5], "B": [0, 0]}, two(0.3, "SW", "B"), nets=sw_nets, blocks=[buck]), "VIOLATION", "SW")
          and {"PH", "VB"} <= set(hv_of(graph(dual, {"VB": [400, 400]}, hb))) and "GL" not in hv_of(graph(dual, {"VB": [400, 400]}, hb))),
-        ("graph board: a pad on another sheet's net, or on no net, is the wrong circuit; escaped slashes are not",
+        ("graph board: a pad on another sheet's net, or on no net, is the wrong circuit; escaped slashes are decoded at load",
          "VIOLATION board-netlist-mismatch 1 pad" in mismatch([("J1", "1", 0, 0, "/CH2/GATE")], {"/CH1/GATE": "J1.1"})[0] and "no net" in mismatch([("J1", "1", 0, 0, "")], {"/24V": "J1.1"})[0]
-         and not mismatch([("J1", "1", 0, 0, "Net-(U1-EN{slash}UV)")], {"Net-(U1-EN/UV)": "J1.1"}) and not mismatch([("J1", "1", 0, 0, "")], {"unconnected-(J1-Pad1)": "J1.1"})),
+         and not mismatch([("J1", "1", 0, 0, "Net-(U1-EN/UV)")], {"Net-(U1-EN/UV)": "J1.1"}) and not mismatch([("J1", "1", 0, 0, "")], {"unconnected-(J1-Pad1)": "J1.1"})),
         ("graph board: a missing chip is a violation, a missing test point a question",
          mismatch([("J1", "1", 0, 0, "A")], {"A": "J1.1 U9.1"})[0].startswith("VIOLATION missing-footprint") and mismatch([("J1", "1", 0, 0, "A")], {"A": "J1.1 TP9.1"})[0].startswith("REVIEW missing-footprint")),
+        ("graph step2: sheet-aware short/is_gnd, DNP unfitted, exclude_from_board, draft, stackup, parity holes",
+         (lambda: _test_graph_step2(d))()),
     ]
+
+
+def _test_graph_step2(d: Path) -> bool:
+    import bg_postlayout as post
+    import board_graph as bg
+    import pcb_audit as pa
+    # 1. Sheet-aware short_name, is_gnd (/Main/AIN/GND is NOT ground), suggestion on /Main/SPI/CLK
+    xml_s = d / "s2_sheets.xml"
+    xml_s.write_text(
+        '<export><design><sheet number="1" name="/"/><sheet number="2" name="/Main/"/></design><components>'
+        '<comp ref="U1"><value>IC</value><footprint>F:U</footprint></comp>'
+        '<comp ref="R1"><value>10k</value><footprint>F:R</footprint><property name="dnp"/></comp>'
+        '<comp ref="R2"><value>1k</value><footprint>F:R</footprint><property name="exclude_from_bom"/></comp>'
+        '<comp ref="R3"><value>0R</value><footprint>F:R</footprint><property name="exclude_from_board"/></comp>'
+        '</components><nets>'
+        '<net name="/Main/AIN/GND"><node ref="U1" pin="1"/></net>'
+        '<net name="/Main/GND"><node ref="U1" pin="2"/><node ref="R2" pin="1"/></net>'
+        '<net name="/Main/SPI/CLK"><node ref="U1" pin="3"/><node ref="R3" pin="1"/></net>'
+        '<net name="/SNUB_MID"><node ref="R1" pin="1"/></net>'
+        '<net name="/Main/NET_A"><node ref="R1" pin="2"/><node ref="U1" pin="4"/></net>'
+        '<net name="/Other/NET_A"><node ref="R2" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    g = bg.BoardGraph(xml_s, spec={
+        "schema_version": 1, "ambient_c": 25, "copper_oz": [1.0, 0.5],
+        "supplies": {"/Main/NET_A": {}},
+        "nodes": {"R1": {"source": "DS", "limits": {}}},
+        "blocks": [{"name": "o", "type": "other", "parts": ["U1", "R2", "R3"], "reason": "test fixture"}],
+    })
+    ok_sh = (
+        g.nets["/Main/AIN/GND"].short_name == "AIN/GND" and not g.nets["/Main/AIN/GND"].is_gnd
+        and g.nets["/Main/GND"].short_name == "GND" and g.nets["/Main/GND"].is_gnd
+        and g.nets["/Main/SPI/CLK"].short_name == "SPI/CLK"
+    )
+    try:
+        g.resolve_net("CLK")
+        ok_sug = False
+    except bg.Uncheckable as exc:
+        ok_sug = "SPI/CLK" in str(exc) and "/Main/SPI/CLK" in str(exc)
+    # 2. DNP goes to g.unfitted; exclude_from_bom stays in g.nodes; exclude_from_board stays in g.nodes with flag
+    ok_dnp = "R1" in g.unfitted and "R1" not in g.nodes and "R2" in g.nodes and "R3" in g.nodes and g.nodes["R3"].exclude_from_board and g.nets["/SNUB_MID"].terminals == []
+    c1 = bg.check_c1_integrity(g)
+    ok_c1 = any(f.rule == "dnp-part" and "R1" in f.text for f in c1.findings)
+    # 3. Parity holes: extra PCB part U99, board_only FID1 exempted, U1 missing pin 4 pad, exclude_from_board R3 exempted,
+    #    R1 DNP in sch & NOT DNP in pcb -> REVIEW dnp-mismatch; R2 NOT DNP in sch & DNP in pcb -> VIOLATION dnp-mismatch
+    fps = {
+        "U1": pa.Footprint("U1", "F:U", "F.Cu", 0, 0, 0, pads=[
+            pa.Pad("U1", "1", 0, 0, 1, 1, 0, {"F.Cu"}, "/Main/AIN/GND", "smd"),
+            pa.Pad("U1", "2", 1, 0, 1, 1, 0, {"F.Cu"}, "/Main/GND", "smd"),
+            pa.Pad("U1", "3", 2, 0, 1, 1, 0, {"F.Cu"}, "/Main/SPI/CLK", "smd"),
+        ]),
+        "R1": pa.Footprint("R1", "F:R", "F.Cu", 5, 0, 0, pads=[
+            pa.Pad("R1", "1", 5, 0, 1, 1, 0, {"F.Cu"}, "/SNUB_MID", "smd"),
+            pa.Pad("R1", "2", 6, 0, 1, 1, 0, {"F.Cu"}, "/Main/NET_A", "smd"),
+        ], attrs={"smd"}),
+        "R2": pa.Footprint("R2", "F:R", "F.Cu", 7, 0, 0, pads=[
+            pa.Pad("R2", "1", 7, 0, 1, 1, 0, {"F.Cu"}, "/Main/GND", "smd"),
+            pa.Pad("R2", "2", 8, 0, 1, 1, 0, {"F.Cu"}, "/Other/NET_A", "smd"),
+        ], attrs={"smd", "dnp"}),
+        "U99": pa.Footprint("U99", "F:U", "F.Cu", 10, 0, 0, pads=[pa.Pad("U99", "1", 10, 0, 1, 1, 0, {"F.Cu"}, "", "smd")]),
+        "FID1": pa.Footprint("FID1", "Fiducial:F", "F.Cu", 12, 0, 0, pads=[pa.Pad("FID1", "1", 12, 0, 1, 1, 0, {"F.Cu"}, "", "smd")], attrs={"smd", "board_only"}),
+    }
+    b = pa.Board(["F.Cu", "In1.Cu", "B.Cu"], {}, fps, [], [], [], [], stackup={"F.Cu": 0.07, "In1.Cu": 0.035}, duplicate_refs=["U1"], graphic_copper_count=2)
+    got = []
+    post._check_board_matches_netlist(g, b, lambda lv, sc, rule, txt: got.append((lv, rule, txt)))
+    rules = {(lv, rule) for lv, rule, _ in got}
+    texts = "\n".join(t for _, _, t in got)
+    ok_par = (
+        ("VIOLATION", "extra-footprint") in rules and "U99" in texts and "FID1" not in texts
+        and ("VIOLATION", "missing-pad") in rules and "U1.4" in texts
+        and "R3" not in texts  # exclude_from_board must NOT trigger missing-footprint
+        and ("REVIEW", "dnp-mismatch") in rules and ("VIOLATION", "dnp-mismatch") in rules
+        and ("REVIEW", "duplicate-footprint") in rules and ("REVIEW", "graphic-copper") in rules
+    )
+    # 4. Stackup >10% mismatch warning & draft --board stackup prefill + ambiguous full net paths
+    pcb_s = d / "s2_stk.kicad_pcb"
+    pcb_s.write_text('(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "B.Cu" signal)) (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.07)) (layer "In1.Cu" (type "copper") (thickness 0.035)))))\n', encoding="utf-8")
+    out_draft = d / "s2_draft.json"
+    cd, od, _ = run("board_graph.py", "draft", str(xml_s), "--board", str(pcb_s), "--out", str(out_draft))
+    draft_data = json.loads(out_draft.read_text(encoding="utf-8")) if out_draft.is_file() else {}
+    ok_dr = cd == 0 and draft_data.get("copper_oz") == [2.0, 1.0]
+    got_st = []
+    real_lc = pa._load_checked
+    pa._load_checked = lambda *a, **k: b
+    try:
+        post._run_pcb_back_annotation(g, "x", None, lambda lv, sc, rule, txt: got_st.append((lv, rule, txt)))
+    finally:
+        pa._load_checked = real_lc
+    ok_stk = any(rule == "pcb-stackup-mismatch" for _, rule, _ in got_st)
+    return ok_sh and ok_sug and ok_dnp and ok_c1 and ok_par and ok_dr and ok_stk
 
 
 def mutate(script: str, limit: int) -> int:
