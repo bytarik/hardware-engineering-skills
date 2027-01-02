@@ -49,9 +49,11 @@ _NG_LOG: list[str] = []
 
 def find_libngspice() -> str | None:
     """Locate libngspice shared library (env override, KiCad bundle, or system paths)."""
-    env = os.environ.get("LIBNGSPICE_PATH")
-    if env and Path(env).is_file():
-        return env
+    if "LIBNGSPICE_PATH" in os.environ:
+        env = os.environ["LIBNGSPICE_PATH"].strip()
+        if not env or env.lower() == "none":
+            return None
+        return env if Path(env).is_file() else None
     candidates: list[str] = []
     if sys.platform == "darwin":
         candidates += [
@@ -60,8 +62,18 @@ def find_libngspice() -> str | None:
             "/usr/local/lib/libngspice.dylib",
         ]
     elif sys.platform.startswith("linux"):
-        candidates += glob.glob("/usr/lib/**/libngspice.so*", recursive=True)
-        candidates += glob.glob("/usr/local/lib/**/libngspice.so*", recursive=True)
+        bases = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+        bases += [
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/lib64",
+            "/usr/lib",
+            "/usr/local/lib",
+            "/usr/local/lib64",
+        ]
+        for base in bases:
+            candidates += sorted(glob.glob(f"{base}/libngspice.so*"))
+        candidates += sorted(glob.glob("/usr/lib/kicad*/libngspice.so*"))
     elif sys.platform == "win32":
         candidates += glob.glob(r"C:\Program Files\KiCad\*\bin\ngspice*.dll")
         candidates += glob.glob(r"C:\Program Files\KiCad\*\bin\libngspice*.dll")

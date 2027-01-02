@@ -1958,6 +1958,7 @@ def _test_board_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
     c_cp7, o_cp7, e_cp7 = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--board", str(cpcb), "--checks", "c3,c7")
     c_irms, o_irms, _ = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--checks", "c3,c4")
     c_blk, o_blk, _ = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--block", "5V buck", "--checks", "c2,c5,c7")
+    has_spice_blk = "[spice-unavailable]" not in o_blk
 
     return [
         ("graph deep: Q_rr=5W * dual-FET mult=2 * (rth_jc+cs+sa=10) -> exact T_J=150.0 C + r_source_ohm=1k limits back-feed to 3.00 mA",
@@ -1968,7 +1969,7 @@ def _test_board_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
          c_der == 1 and "Traceback" not in e_der and "[wiring-mismatch]" not in o_der and "[resistor-stress]" in o_der and "41 mW" in o_der),
         ("graph deep: clean PCB passes C3+C7 with F.Cu->B.Cu pour via share 100%, buck inductor-rms caught, standalone --block C2/C5/C7 runs",
          c_cp7 == 0 and "Traceback" not in e_cp7 and "max via share 100%" in o_cp7
-         and c_irms == 1 and "[inductor-rms]" in o_irms and c_blk == 0 and "standalone" not in e_cp7),
+         and c_irms == 1 and "[inductor-rms]" in o_irms and (c_blk == 0 if has_spice_blk else c_blk == 2) and "standalone" not in e_cp7),
     ]
 
 
@@ -2090,10 +2091,14 @@ def _test_board_graph_crystals(d: Path) -> list[tuple[str, bool]]:
         return run("board_graph.py", "check", str(sp), str(xml), "--checks", "c3,c5")
 
     c_ok, o_ok, e_ok = mk_crys("12pF", {}, "ok")
+    has_spice_ok = "[spice-unavailable]" not in o_ok
+    c_ok_ns, _, e_ok_ns = run("board_graph.py", "check", str(d / "crys_ok.json"), str(d / "crys_ok.xml"), "--checks", "c3,c5", "--allow-no-spice")
     c_bad, o_bad, e_bad = mk_crys("33pF", {"gm_ma_v": 0.5, "vpp": 3.3, "dl_max_uw": 50}, "bad")
     return [
         ("graph C5 crystal: 16MHz 9pF with 12pF/12pF + 3pF stray matches C_L=9.0pF and passes GM",
-         c_ok == 0 and "Traceback" not in e_ok and "[crystal-cl-ok]" in o_ok and "[crystal-gain-ok]" in o_ok),
+         (c_ok == 0 if has_spice_ok else c_ok == 2) and c_ok_ns == 0
+         and "Traceback" not in e_ok and "Traceback" not in e_ok_ns
+         and "[crystal-cl-ok]" in o_ok and "[crystal-gain-ok]" in o_ok),
         ("graph C5 crystal: 33pF caps + low gm + high vpp caught as C_L mismatch, gain margin & overdrive",
          c_bad == 1 and "Traceback" not in e_bad and "[crystal-cl-mismatch]" in o_bad
          and "[crystal-gain-margin]" in o_bad and "[crystal-overdrive]" in o_bad),
