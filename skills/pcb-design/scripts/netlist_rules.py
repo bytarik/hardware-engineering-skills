@@ -904,6 +904,12 @@ def read_bom(path: str) -> dict[str, str]:
     return out
 
 
+def all_rules(d: Netlist, mates: list, rails: dict, settled: set[str] = frozenset()) -> list[tuple[str, str, str, str]]:
+    """Every rule that needs the wiring only. This command and the board graph both run this list, so that no rule exists in one of them alone."""
+    return [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_fet_sides(d), *check_fet_pairs(d), *check_transistor_pins(d), *check_reset_levels(d, settled), *check_packs(d), *check_boot_pins(d, settled), *check_i2c(d, mates),
+            *check_mates(d, mates), *check_pin_types(d), *check_unfed(d), *check_usb(d), *check_usb_path(d), *check_power_parts(d, rails), *check_channels(d)]
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -928,7 +934,7 @@ def main() -> int:
         if args.rails and (not isinstance(rails, dict) or not rails or any(not isinstance(v, list) or len(v) not in (2, 3) for v in rails.values())):
             raise Uncheckable("rails.json must map a regex to [min, max] or [min, max, surge]")
         stat: Counter = Counter()
-        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_fet_sides(d), *check_fet_pairs(d), *check_transistor_pins(d), *check_reset_levels(d), *check_packs(d), *check_boot_pins(d), *check_i2c(d, mates), *check_mates(d, mates), *check_pin_types(d), *check_unfed(d), *check_usb(d), *check_usb_path(d), *check_power_parts(d, rails), *check_channels(d)]
+        found = all_rules(d, mates, rails)
         if rails:
             found += check_voltage(d, rails, read_bom(args.bom) if args.bom else {}, stat)
     except (Uncheckable, OSError, ValueError, re.error, ET.ParseError) as exc:

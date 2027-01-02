@@ -14,17 +14,7 @@ from netlist_rules import (
     PORT_PIN,
     Netlist,
     Uncheckable,
-    check_channels,
-    check_fets,
-    check_boot_pins,
-    check_packs,
-    check_reset_levels,
-    check_transistor_pins,
-    check_i2c,
-    check_power_parts,
-    check_single_pins,
-    check_supply_pins,
-    check_usb,
+    all_rules,
     is_ground,
     ohms,
     short,
@@ -353,20 +343,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
         nl = Netlist(str(g.netlist_path))
         rails_map = {re.escape(nn.short_name): list(nn.v_range) for nn in g.nets.values() if nn.v_range is not None}
         settled = {n.name for n in g.nets.values() if n.reset_given}  # C8 calculates these
-        raw_hits = [
-            *check_supply_pins(nl),
-            *check_single_pins(nl),
-            *check_fets(nl),
-            *check_transistor_pins(nl),
-            *check_reset_levels(nl, settled),
-            *check_packs(nl),
-            *check_boot_pins(nl, settled),
-            *check_i2c(nl, []),
-            *check_usb(nl),
-            *check_power_parts(nl, rails_map),
-            *check_channels(nl),
-        ]
-        for lv, rule, ref, txt in sorted(set(raw_hits)):
+        for lv, rule, ref, txt in sorted(set(all_rules(nl, [], rails_map, settled))):
             if allowed_refs is not None and ref not in allowed_refs and ref not in {short(n) for n in (allowed_nets or set())}:
                 continue
             add(lv, scope, f"sch-{rule}", f"{ref}: {txt}")
