@@ -89,7 +89,7 @@ Load only the references needed for the active phase. Copy [gate-report-template
 ## 5. Reference & Asset Map
 
 - **References (`references/`):** `01` physics/myth filter | `02` architecture/parts/schematic/sim | `03` stackup/placement/power/routing | `04` EMC/adversarial/fab/bring-up | `05` EDA pitfalls, tooling & cross-EDA map | `06` advanced tricks & failure analysis | `07` motherboard NPI/HDI/QA/CI-CD | `08` 4-region sourcing, canonical datasheets, search ladder & post-mortems.
-- **Templates (`assets/`):** `electrical-net-table.md`, `gate-report-template.md`, `netlist-intent-schema.md`, `proximity-resistance-schema.md`, `checks-schema.md`, `blocks-schema.md`, `bench-bringup-checklist.md`.
+- **Templates (`assets/`):** `electrical-net-table.md`, `gate-report-template.md`, `netlist-intent-schema.md`, `proximity-resistance-schema.md`, `checks-schema.md`, `blocks-schema.md`, `board-graph-schema.md`, `bench-bringup-checklist.md`.
 
 ## 6. Quick Commands (`<S>` = directory containing this `SKILL.md`)
 
@@ -120,6 +120,11 @@ python3 -B <S>/scripts/pcb_calc.py buck --vin 24 --vout 5 --iout 3 --fsw-khz 500
 python3 -B <S>/scripts/pcb_calc.py filter --mode lc --l-uh 4.7 --c-uf 22 --r-ohm 0.05 --vin 24 --pin-w 15
 python3 -B <S>/scripts/pcb_calc.py skew --dk-eff 3.8 --skew-ps 25
 python3 -B <S>/scripts/pcb_calc.py pdn --vdd 1.0 --ripple-pct 3.0 --i-trans 15 --f-max-mhz 100
+
+# Unified board graph: node/pin limits -> block contracts -> C1..C7 (MNA, back-feed, ngspice, electro-thermal, PCB back-annotation, FMEA; schema: assets/board-graph-schema.md)
+python3 -B <S>/scripts/board_graph.py draft design/gates/netlist.xml --out design/board-graph.json
+python3 -B <S>/scripts/board_graph.py import-blocks design/blocks.json design/gates/netlist.xml --out design/board-graph.json
+python3 -B <S>/scripts/board_graph.py check design/board-graph.json design/gates/netlist.xml --board board.kicad_pcb --strict
 
 # Block workbook: part limits -> blocks -> current tree -> calculations -> copper paths (schema: assets/blocks-schema.md)
 python3 -B <S>/scripts/block_check.py draft design/gates/netlist.xml --out design/blocks.json  # then fill every null from the datasheet

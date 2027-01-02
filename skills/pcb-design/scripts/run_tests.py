@@ -1166,11 +1166,12 @@ def test_empty_input(d: Path) -> list[tuple[str, bool]]:
         "gerber_audit.py": {"open-vias": [zipped]},
         "assembly_prep.py": {"cpl-fix": [cpl, "--out", str(d / "o.csv")], "lcsc-check": [bom, "--mock-json", w("mock.json", "{}")]},
         "block_check.py": {"draft": [w("e0.xml", "<export/>"), "--out", str(d / "b.json")], "check": [w("blocks.json", '{"ambient_c": 25, "blocks": []}'), net]},
+        "board_graph.py": {"draft": [w("e0g.xml", "<export/>"), "--out", str(d / "bg.json")], "import-blocks": [w("b0.json", "{}"), net, "--out", str(d / "bgi.json")], "check": [w("bg0.json", '{"schema_version": 1, "ambient_c": 25, "supplies": {}, "blocks": []}'), net]},
         "gate_state.py": {"verify-evidence": [str(project)], "verify-manifest": [str(project)], "manifest": [str(project), "--rev", "0.1", "--files", bom, "--strict"], "init": None, "status": None, "record": None, "invalidate": None},
         "netlist_rules.py": {"": [net]}, "intent_check.py": {"": [w("intent.json", '{"must_connect": [], "must_not_connect": [], "must_be_open": []}'), net]},
         "copper_solver.py": {"": [pcb, rules, "--outer-oz", "1", "--inner-oz", "1"]}, "run_checks.py": {"": [w("checks.json", '{"checks": []}')]},
     }
-    not_checks = {"pcb_calc.py", "datasheet_lookup.py", "validate_skill.py", "run_tests.py"}
+    not_checks = {"pcb_calc.py", "datasheet_lookup.py", "validate_skill.py", "run_tests.py", "bg_checks.py", "bg_physics.py", "bg_postlayout.py"}
     out = [("empty input: every script is either listed here or declared not to be a check", {p.name for p in S.glob("*.py")} == set(cases) | not_checks)]
     for script, commands in cases.items():
         found = set(re.findall(r'add_parser\(\s*"([^"]+)"', (S / script).read_text(encoding="utf-8"))) or {""}
@@ -1258,9 +1259,1041 @@ def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
     ]
 
 
+def test_board_graph(d: Path) -> list[tuple[str, bool]]:
+    net_xml = d / "buck.xml"
+    net_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>VIN_CONN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="U1"><value>LM5164</value><footprint>X:SO8</footprint><libsource part="LM5164" description="buck"/></comp>'
+        '<comp ref="L1"><value>68uH 2A</value><footprint>X:L</footprint></comp>'
+        '<comp ref="C1"><value>100nF 50V</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="U2"><value>MCU</value><footprint>X:QFN</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1" pinfunction="1" pintype="passive"/><node ref="U1" pin="1" pinfunction="VIN" pintype="power_in"/></net>'
+        '<net name="SW"><node ref="U1" pin="2" pinfunction="SW" pintype="power_out"/><node ref="L1" pin="1" pinfunction="1" pintype="passive"/></net>'
+        '<net name="+5V"><node ref="L1" pin="2" pinfunction="2" pintype="passive"/><node ref="C1" pin="1" pinfunction="1" pintype="passive"/><node ref="U2" pin="1" pinfunction="VDD" pintype="power_in"/></net>'
+        '<net name="GND"><node ref="U1" pin="3" pinfunction="GND" pintype="power_in"/><node ref="C1" pin="2" pinfunction="2" pintype="passive"/><node ref="U2" pin="2" pinfunction="GND" pintype="power_in"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    en_gnd_xml = d / "en_gnd.xml"
+    en_gnd_xml.write_text(net_xml.read_text(encoding="utf-8").replace(
+        '<node ref="U1" pin="3" pinfunction="GND" pintype="power_in"/>',
+        '<node ref="U1" pin="3" pinfunction="GND" pintype="power_in"/><node ref="U1" pin="4" pinfunction="EN" pintype="input"/>',
+    ), encoding="utf-8")
+
+    def base_spec() -> dict:
+        return {
+            "schema_version": 1,
+            "ambient_c": [-10, 50],
+            "copper_oz": [1.0, 0.5],
+            "supplies": {"VIN": {"connector": "J1", "v_range": [12.0, 24.0]}},
+            "nets": {"VIN": {"class": "supply", "v_range": [12.0, 24.0]}, "+5V": {"class": "power_rail", "v_range": [4.8, 5.2]}},
+            "nodes": {
+                "U1": {"kind": "regulator_buck", "source": "TI DS p.5", "limits": {"vin_min": 6, "vin_max": 100, "iout_max": 1, "ilim_min": 1.25, "fsw_khz": 400, "rds_hs_mohm": 725, "rds_ls_mohm": 330, "tj_max": 150, "rth_ja": 43.4}, "pin_specs": {"VIN": {"role": "power_in"}}},
+                "L1": {"kind": "inductor", "source": "TDK DS", "limits": {"isat_a": 2.0, "irms_a": 2.0, "dcr_mohm": 90}},
+            },
+            "blocks": [
+                {"name": "5V buck", "type": "buck", "stage": "schematic", "ic": "U1", "in": "VIN", "out": "+5V", "ports": [{"net": "VIN", "dir": "in", "v_range": [12, 24]}, {"net": "+5V", "dir": "out", "v_range": [4.8, 5.2]}]},
+                {"name": "MCU load", "type": "load", "stage": "schematic", "in": "+5V", "parts": ["U2"], "current_a": 0.1, "source": "MCU DS"},
+            ],
+        }
+
+    def chk(spec: dict, exp_rc: int, needle: str, *extra: str, xml: Path = net_xml) -> bool:
+        p = d / f"s_{abs(hash((json.dumps(spec, sort_keys=True), needle, extra, str(xml))))}.json"
+        p.write_text(json.dumps(spec), encoding="utf-8")
+        c, o, e = run("board_graph.py", "check", str(p), str(xml), "--checks", "c1", *extra)
+        return c == exp_rc and needle in o + e and "Traceback" not in e
+
+    s_ok = base_spec()
+    s_typo = {**base_spec(), "supples": {}}
+    s_ghost_node = base_spec(); s_ghost_node["nodes"]["U99"] = {"kind": "ic", "source": "x", "limits": {"tj_max": 125}}
+    s_no_src = base_spec(); s_no_src["nodes"]["U1"]["source"] = ""
+    s_zero_rth = base_spec(); s_zero_rth["nodes"]["U1"]["limits"]["rth_ja"] = 0
+    s_inv_vin = base_spec(); s_inv_vin["nodes"]["U1"]["limits"]["vin_min"] = 120
+    s_contra_l = base_spec(); s_contra_l["nodes"]["L1"]["limits"]["isat_a"] = 5.0
+    s_contra_c = base_spec(); s_contra_c["nodes"]["C1"] = {"kind": "capacitor", "source": "DS", "limits": {"c_eff_uf": 10.0}}
+    s_ghost_pin = base_spec(); s_ghost_pin["nodes"]["U1"]["pin_specs"]["NO_SUCH_PIN"] = {"role": "input"}
+    s_bad_conn = base_spec(); s_bad_conn["supplies"]["VIN"]["connector"] = "C1"
+    s_orphan_part = base_spec(); s_orphan_part["blocks"] = [s_orphan_part["blocks"][0]]
+    s_stage_noboard = base_spec(); s_stage_noboard["blocks"][0]["stage"] = "layout_locked"
+    s_dup_block = base_spec(); s_dup_block["blocks"].append(dict(s_dup_block["blocks"][0]))
+    s_bad_wire = base_spec(); s_bad_wire["blocks"][0]["in"] = "+5V"
+    s_rev_amb = base_spec(); s_rev_amb["ambient_c"] = [50, -10]
+    s_hi_amb = base_spec(); s_hi_amb["ambient_c"] = [0, 200]
+    s_neg_oz = base_spec(); s_neg_oz["copper_oz"] = [-1.0, 0.5]
+    s_dup_owner = base_spec(); s_dup_owner["blocks"].append({"name": "extra", "type": "other", "stage": "schematic", "parts": ["L1"]})
+
+    # Ambiguous short net name across two sheets + 4n7 capacitor + fuse + TVS for draft/resolve checks
+    ambig_xml = d / "ambig.xml"
+    ambig_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="F1"><value>2A 60V</value><footprint>X:F</footprint></comp>'
+        '<comp ref="D1"><value>SMBJ15A</value><footprint>X:D</footprint><libsource part="TVS" description="TVS"/></comp>'
+        '<comp ref="U1"><value>LM5164</value><footprint>X:SO8</footprint></comp>'
+        '<comp ref="L1"><value>68uH 2A</value><footprint>X:L</footprint></comp>'
+        '<comp ref="C1"><value>4n7 50V</value><footprint>X:0603</footprint></comp>'
+        '</components><nets>'
+        '<net name="/A/SIG"><node ref="J1" pin="1"/><node ref="F1" pin="1"/></net>'
+        '<net name="/B/SIG"><node ref="F1" pin="2"/><node ref="D1" pin="1"/><node ref="U1" pin="1" pinfunction="VIN" pintype="power_in"/></net>'
+        '<net name="SW"><node ref="U1" pin="2" pinfunction="SW"/><node ref="L1" pin="1"/></net>'
+        '<net name="+5V"><node ref="L1" pin="2"/><node ref="C1" pin="1"/></net>'
+        '<net name="GND"><node ref="U1" pin="3" pinfunction="GND"/><node ref="D1" pin="2"/><node ref="C1" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    s_ambig = base_spec()
+    s_ambig["supplies"] = {"SIG": {"connector": "J1", "v_range": [12, 24]}}
+    s_ambig["nets"] = {"SIG": {"class": "supply", "v_range": [12, 24]}}
+    s_ambig["blocks"] = [{"name": "5V buck", "type": "buck", "stage": "schematic", "ic": "U1", "in": "/B/SIG", "out": "+5V"}]
+    s_4n7_bad = base_spec()
+    s_4n7_bad["supplies"] = {"/A/SIG": {"connector": "J1", "v_range": [12, 24]}}
+    s_4n7_bad["nets"] = {"/A/SIG": {"class": "supply", "v_range": [12, 24]}, "/B/SIG": {"class": "power_rail", "v_range": [12, 24]}, "+5V": {"class": "power_rail", "v_range": [4.8, 5.2]}}
+    s_4n7_bad["nodes"]["C1"] = {"kind": "capacitor", "source": "DS", "limits": {"c_eff_uf": 0.01}}  # 10 nF > 1.2 * 4.7 nF
+    s_4n7_bad["blocks"] = [{"name": "5V buck", "type": "buck", "stage": "schematic", "ic": "U1", "in": "/B/SIG", "out": "+5V"}]
+
+    # draft must produce skeleton (with fuse & TVS) that fails check (rc 2) until filled, and refuse overwrite without --force
+    dr = d / "draft.json"
+    c_dr, o_dr, e_dr = run("board_graph.py", "draft", str(ambig_xml), "--out", str(dr))
+    c_dr_no_force, _, _ = run("board_graph.py", "draft", str(ambig_xml), "--out", str(dr))
+    c_dr_chk, o_dr_chk, _ = run("board_graph.py", "check", str(dr), str(ambig_xml))
+    dr_obj = json.loads(dr.read_text(encoding="utf-8")) if dr.is_file() else {}
+    dr_types = {b.get("type") for b in dr_obj.get("blocks", [])}
+
+    # import-blocks migrates a valid blocks.json cleanly and refuses overwrite without --force
+    old_blk = d / "old_blocks.json"
+    old_blk.write_text(json.dumps({
+        "ambient_c": [-10, 50], "copper_oz": [1, 0.5], "supplies": {"VIN": "J1"},
+        "nets": {"VIN": [12, 24], "+5V": [4.8, 5.2]},
+        "parts": {
+            "U1": {"source": "TI DS", "vin_min": 6, "vin_max": 100, "iout_max": 1, "ilim_min": 1.25, "fsw_khz": 400, "rds_hs_mohm": 725, "rds_ls_mohm": 330, "tj_max": 150, "rth_ja": 43.4},
+            "L1": {"source": "TDK", "isat_a": 2.0, "irms_a": 2.0, "dcr_mohm": 90},
+        },
+        "blocks": [
+            {"name": "5V buck", "type": "buck", "ic": "U1", "in": "VIN", "out": "+5V"},
+            {"name": "MCU", "type": "load", "in": "+5V", "parts": ["U2"], "current_a": 0.1, "source": "DS"},
+        ],
+    }), encoding="utf-8")
+    imp_out = d / "imp.json"
+    c_imp, o_imp, e_imp = run("board_graph.py", "import-blocks", str(old_blk), str(net_xml), "--out", str(imp_out))
+    c_imp_nf, _, _ = run("board_graph.py", "import-blocks", str(old_blk), str(net_xml), "--out", str(imp_out))
+    c_imp_chk, o_imp_chk, _ = run("board_graph.py", "check", str(imp_out), str(net_xml), "--checks", "c1")
+
+    return [
+        ("graph C1: clean schematic passes (rc 0)", chk(s_ok, 0, "GRAPH VERDICT (rc=0)")),
+        ("graph C1: standalone --block passes even when rest is missing", chk(s_orphan_part, 0, "standalone block '5V buck'", "--block", "5V buck")),
+        ("graph C1: unknown top-level typo rejected (rc 2)", chk(s_typo, 2, "unknown top-level")),
+        ("graph C1: ghost node caught (rc 1)", chk(s_ghost_node, 1, "[ghost-node]")),
+        ("graph C1: missing datasheet source is UNCHECKABLE (rc 2)", chk(s_no_src, 2, "[missing-source]")),
+        ("graph C1: zero R_thJA rejected (rc 2)", chk(s_zero_rth, 2, "[nonpositive-limit]")),
+        ("graph C1: vin_min > vin_max rejected (rc 2)", chk(s_inv_vin, 2, "[inverted-limits]")),
+        ("graph C1: reversed ambient_c rejected (rc 2)", chk(s_rev_amb, 2, "reversed")),
+        ("graph C1: unphysical ambient_c > 175 rejected (rc 2)", chk(s_hi_amb, 2, "physical range")),
+        ("graph C1: negative copper_oz rejected (rc 2)", chk(s_neg_oz, 2, "negative")),
+        ("graph C1: duplicate non-IC owner gives REVIEW and rc 2 under --strict", chk(s_dup_owner, 0, "[duplicate-owner]") and chk(s_dup_owner, 2, "[duplicate-owner]", "--strict")),
+        ("graph C1: ambiguous short net name rejected (rc 1)", chk(s_ambig, 1, "ambiguous", xml=ambig_xml)),
+        ("graph C1: 4n7 SI parsing catches bogus 0.01 uF c_eff (rc 1)", chk(s_4n7_bad, 1, "[value-contradiction]", "--block", "5V buck", xml=ambig_xml)),
+        ("graph C1: inductor limit contradicting schematic value caught (rc 1)", chk(s_contra_l, 1, "[value-contradiction]")),
+        ("graph C1: capacitor c_eff > nominal caught (rc 1)", chk(s_contra_c, 1, "[value-contradiction]")),
+        ("graph C1: unknown pin_spec caught (rc 1)", chk(s_ghost_pin, 1, "[ghost-pin]")),
+        ("graph C1: supply connector on wrong net caught (rc 1)", chk(s_bad_conn, 1, "[supply-wiring]")),
+        ("graph C1: unowned active part blocks whole-board pass (rc 2)", chk(s_orphan_part, 2, "[unowned-parts]")),
+        ("graph C1: layout_locked without --board is UNCHECKABLE (rc 2)", chk(s_stage_noboard, 2, "[stage-board]")),
+        ("graph C1: duplicate block name caught (rc 1)", chk(s_dup_block, 1, "[duplicate-block]")),
+        ("graph C1: block wiring mismatch caught (rc 1)", chk(s_bad_wire, 1, "[wiring-mismatch]")),
+        ("graph C1: grounded active-high EN pin caught (rc 1)", chk(s_ok, 1, "[enable-grounded]", xml=en_gnd_xml)),
+        ("graph C1: draft detects buck+fuse+TVS, blocks overwrite, never passes unfilled",
+         c_dr == 0 and c_dr_no_force == 2 and {"buck", "series", "clamp"} <= dr_types and "Traceback" not in e_dr and c_dr_chk == 2),
+        ("graph C1: import-blocks migrates cleanly, blocks overwrite, passes check",
+         c_imp == 0 and c_imp_nf == 2 and "IMPORTED" in o_imp and "Traceback" not in e_imp and c_imp_chk == 0 and "GRAPH VERDICT (rc=0)" in o_imp_chk),
+    ] + _test_board_graph_c2(d)
+
+
+def _test_board_graph_c2(d: Path) -> list[tuple[str, bool]]:
+    # Build a small mixed-voltage MCU + 5V sensor + switched-rail netlist
+    c2_xml = d / "iface.xml"
+    c2_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>PWR</value><footprint>X:J</footprint></comp>'
+        '<comp ref="U1"><value>MCU_3V3</value><footprint>X:QFN</footprint></comp>'
+        '<comp ref="U2"><value>MOD_5V</value><footprint>X:SO8</footprint></comp>'
+        '<comp ref="R1"><value>10k</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="R2"><value>100</value><footprint>X:0603</footprint></comp>'
+        '</components><nets>'
+        '<net name="+5V"><node ref="J1" pin="1" pintype="passive"/><node ref="U2" pin="1" pinfunction="VCC" pintype="power_in"/></net>'
+        '<net name="+3V3"><node ref="J1" pin="2" pintype="passive"/><node ref="U1" pin="1" pinfunction="VDD" pintype="power_in"/></net>'
+        '<net name="GND"><node ref="J1" pin="3" pintype="passive"/><node ref="U1" pin="2" pinfunction="GND" pintype="power_in"/><node ref="U2" pin="2" pinfunction="GND" pintype="power_in"/></net>'
+        '<net name="SIG_DIRECT"><node ref="U1" pin="3" pinfunction="PA0" pintype="bidirectional"/><node ref="U2" pin="3" pinfunction="TX" pintype="output"/></net>'
+        '<net name="SIG_R10K_SRC"><node ref="U2" pin="4" pinfunction="OUT2" pintype="output"/><node ref="R1" pin="1" pintype="passive"/></net>'
+        '<net name="SIG_R10K_RX"><node ref="R1" pin="2" pintype="passive"/><node ref="U1" pin="4" pinfunction="PA1" pintype="input"/></net>'
+        '<net name="SIG_R100_SRC"><node ref="U2" pin="5" pinfunction="OUT3" pintype="output"/><node ref="R2" pin="1" pintype="passive"/></net>'
+        '<net name="SIG_R100_RX"><node ref="R2" pin="2" pintype="passive"/><node ref="U1" pin="5" pinfunction="PA2" pintype="input"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+
+    def make_iface_spec(u1_pins: dict, u2_pins: dict, nets_extra: dict | None = None, blocks_extra: list | None = None) -> dict:
+        nets = {
+            "+5V": {"class": "supply", "v_range": [4.75, 5.25], "powered_when": "always"},
+            "+3V3": {"class": "supply", "v_range": [3.23, 3.37], "powered_when": "always"},
+        }
+        if nets_extra:
+            nets.update(nets_extra)
+        blocks = blocks_extra if blocks_extra is not None else [
+            {"name": "MCU", "type": "mcu", "stage": "schematic", "parts": ["U1", "R1", "R2"],
+             "ports": [{"net": "+3V3", "dir": "in", "v_range": [3.0, 3.6], "i_max_a": 0.2}]},
+            {"name": "MOD", "type": "sensor", "stage": "schematic", "parts": ["U2"],
+             "ports": [{"net": "+5V", "dir": "in", "v_range": [4.5, 5.5], "i_max_a": 0.1}]},
+        ]
+        return {
+            "schema_version": 1, "ambient_c": [0, 50],
+            "supplies": {"+5V": {"connector": "J1", "v_range": [4.75, 5.25]}, "+3V3": {"connector": "J1", "v_range": [3.23, 3.37]}},
+            "nets": nets,
+            "nodes": {
+                "U1": {"kind": "ic", "source": "MCU DS", "limits": {"tj_max": 125}, "pin_specs": u1_pins},
+                "U2": {"kind": "sensor", "source": "MOD DS", "limits": {"tj_max": 125}, "pin_specs": u2_pins},
+            },
+            "blocks": blocks,
+        }
+
+    def run_c2(spec: dict, exp_rc: int, needle: str, *extra: str) -> bool:
+        p = d / f"c2_{abs(hash((json.dumps(spec, sort_keys=True), needle, extra)))}.json"
+        p.write_text(json.dumps(spec), encoding="utf-8")
+        c, o, e = run("board_graph.py", "check", str(p), str(c2_xml), "--checks", "c2", *extra)
+        return c == exp_rc and needle in o + e and "Traceback" not in e
+
+    # 1. Clean 3.3V -> 3.3V interface passes
+    s_clean = make_iface_spec(
+        {"PA0": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3"}},
+        {"TX": {"role": "cmos_out", "domain": "+3V3", "logic": "CMOS_3V3"}},
+    )
+    # 2. 3.3V CMOS output -> 5V CMOS input fails HIGH margin (2.90 V < 3.50 V)
+    s_logic_bad = make_iface_spec(
+        {"PA0": {"role": "cmos_out", "domain": "+3V3", "logic": "CMOS_3V3"}},
+        {"TX": {"role": "cmos_in", "domain": "+5V", "logic": "CMOS_5V"}},
+    )
+    # 3. 3.3V CMOS output -> 5V TTL input passes HIGH margin (2.90 V >= 2.00 V)
+    s_ttl_ok = make_iface_spec(
+        {"PA0": {"role": "cmos_out", "domain": "+3V3", "logic": "CMOS_3V3"}},
+        {"TX": {"role": "cmos_in", "domain": "+5V", "logic": "TTL_5V"}},
+    )
+    # 4. Direct 5V output into non-5V-tolerant 3.3V pin -> back-feed VIOLATION
+    s_5v_direct = make_iface_spec(
+        {"PA0": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3"}},
+        {"TX": {"role": "cmos_out", "domain": "+5V", "logic": "CMOS_5V"}},
+    )
+    # 5. Same 5V output into 5V-tolerant 3.3V pin -> clean!
+    s_5v_tol = make_iface_spec(
+        {"PA0": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3", "five_v_tolerant": True, "v_abs_max": 5.5}},
+        {"TX": {"role": "cmos_out", "domain": "+5V", "logic": "CMOS_5V"}},
+    )
+    # 6. 5V -> 10k series resistor -> 3.3V pin: (5.25 - 3.53)/10k = 0.17 mA <= 2 mA -> REVIEW (rc 0 normal, rc 2 --strict)
+    s_r10k = make_iface_spec(
+        {"PA1": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3"}},
+        {"OUT2": {"role": "cmos_out", "domain": "+5V", "logic": "CMOS_5V"}},
+    )
+    # 7. 5V -> 100 ohm series resistor -> 3.3V pin: (5.25 - 3.53)/100 = 17.2 mA > 2 mA -> VIOLATION
+    s_r100 = make_iface_spec(
+        {"PA2": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3"}},
+        {"OUT3": {"role": "cmos_out", "domain": "+5V", "logic": "CMOS_5V"}},
+    )
+    # 8. Powered-off rail back-feed: +3V3 is switched, always-on 3.3V signal drives PA0 -> VIOLATION [back-feed-power-off]
+    s_pwroff = make_iface_spec(
+        {"PA0": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3", "five_v_tolerant": True, "v_abs_max": 5.5}},
+        {"TX": {"role": "cmos_out", "logic": "CMOS_3V3"}},
+        nets_extra={"+3V3": {"class": "supply", "v_range": [3.23, 3.37], "powered_when": "switched"},
+                    "SIG_DIRECT": {"class": "signal_digital", "v_range": [0.0, 3.3], "powered_when": "always"}},
+    )
+    # 9. Multi-driver push-pull contention on SIG_DIRECT
+    s_multidrv = make_iface_spec(
+        {"PA0": {"role": "cmos_out", "domain": "+3V3", "logic": "CMOS_3V3"}},
+        {"TX": {"role": "cmos_out", "domain": "+3V3", "logic": "CMOS_3V3"}},
+    )
+    # 10. Block port contract violations: voltage mismatch, current overload, ripple mismatch
+    s_port_v = make_iface_spec({}, {}, blocks_extra=[
+        {"name": "SRC", "type": "other", "parts": ["U2"], "ports": [{"net": "+5V", "dir": "out", "v_range": [4.5, 5.6], "i_max_a": 0.5, "ripple_max_mv": 80}]},
+        {"name": "DST1", "type": "other", "parts": ["U1"], "ports": [{"net": "+5V", "dir": "in", "v_range": [4.75, 5.25], "i_max_a": 0.4, "ripple_max_mv": 50}]},
+        {"name": "DST2", "type": "other", "parts": ["R1"], "ports": [{"net": "+5V", "dir": "in", "v_range": [4.5, 5.6], "i_max_a": 0.3}]},
+    ])
+
+    return [
+        ("graph C2: matched 3.3V CMOS interface passes", run_c2(s_clean, 0, "GRAPH VERDICT (rc=0)")),
+        ("graph C2: 3.3V CMOS -> 5V CMOS fails HIGH margin (2.90 < 3.50 V)", run_c2(s_logic_bad, 1, "[logic-high-margin]")),
+        ("graph C2: 3.3V CMOS -> 5V TTL passes HIGH margin (2.90 >= 2.00 V)", run_c2(s_ttl_ok, 0, "GRAPH VERDICT (rc=0)")),
+        ("graph C2: direct 5V -> 3.3V pin caught as back-feed VIOLATION", run_c2(s_5v_direct, 1, "[back-feed]")),
+        ("graph C2: 5V -> 5V-tolerant 3.3V pin passes when powered", run_c2(s_5v_tol, 0, "GRAPH VERDICT (rc=0)")),
+        ("graph C2: 5V -> 10k -> 3.3V pin gives REVIEW (0.17 mA) and rc 2 under --strict", run_c2(s_r10k, 0, "0.17 mA") and run_c2(s_r10k, 2, "[clamped-current-limited]", "--strict")),
+        ("graph C2: 5V -> 100R -> 3.3V pin fails (17.2 mA > 2 mA)", run_c2(s_r100, 1, "17.2 mA")),
+        ("graph C2: always-on signal into switched-off 3.3V rail caught as back-feed-power-off", run_c2(s_pwroff, 1, "[back-feed-power-off]")),
+        ("graph C2: two push-pull drivers on same net caught as multi-driver", run_c2(s_multidrv, 1, "[multi-driver]")),
+        ("graph C2: port contract catches voltage, ripple, and summed current overload",
+         run_c2(s_port_v, 1, "[port-voltage-mismatch]") and run_c2(s_port_v, 1, "[port-ripple-mismatch]") and run_c2(s_port_v, 1, "[port-current-overload]")),
+    ] + _test_board_graph_c2_extra(d) + _test_board_graph_c3_c4(d)
+
+
+def _test_board_graph_c2_extra(d: Path) -> list[tuple[str, bool]]:
+    # Open-drain pull-up, LOW margin, undervoltage, undriven input, RC rise time, multi-producer port & port LOW mismatch
+    ex_xml = d / "c2_ex.xml"
+    ex_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>PWR</value><footprint>X:J</footprint></comp>'
+        '<comp ref="U1"><value>MCU</value><footprint>X:U</footprint></comp>'
+        '<comp ref="U2"><value>SENS</value><footprint>X:U</footprint></comp>'
+        '<comp ref="R1"><value>47k</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="R2"><value>10k</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="C1"><value>100pF</value><footprint>X:0603</footprint></comp>'
+        '</components><nets>'
+        '<net name="+1V8"><node ref="J1" pin="1"/><node ref="R1" pin="1"/></net>'
+        '<net name="-5V"><node ref="J1" pin="2"/><node ref="U1" pin="5" pinfunction="NEG" pintype="input"/></net>'
+        '<net name="+3V3"><node ref="J1" pin="3"/><node ref="U1" pin="1" pinfunction="VDD" pintype="power_in"/><node ref="U2" pin="1" pinfunction="VDD" pintype="power_in"/></net>'
+        '<net name="GND"><node ref="J1" pin="4"/><node ref="U1" pin="2"/><node ref="U2" pin="2"/><node ref="C1" pin="2"/></net>'
+        '<net name="OD_BUS"><node ref="U1" pin="3" pinfunction="OD_TX" pintype="open_collector"/><node ref="U2" pin="3" pinfunction="OD_RX" pintype="input"/><node ref="R1" pin="2"/><node ref="C1" pin="1"/></net>'
+        '<net name="RC_SRC"><node ref="U2" pin="4" pinfunction="DRV" pintype="output"/><node ref="R2" pin="1"/></net>'
+        '<net name="RC_DST"><node ref="R2" pin="2"/><node ref="U1" pin="4" pinfunction="IN1" pintype="input"/></net>'
+        '<net name="FLOAT_IN"><node ref="U2" pin="5" pinfunction="DIN" pintype="input"/><node ref="U1" pin="6" pinfunction="DIN2" pintype="input"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    spec = {
+        "schema_version": 1, "ambient_c": [0, 50],
+        "supplies": {"+3V3": {"connector": "J1", "v_range": [3.3, 3.3]}, "+1V8": {"connector": "J1", "v_range": [1.8, 1.8]}, "-5V": {"connector": "J1", "v_range": [-5.0, -5.0]}},
+        "nets": {"+3V3": {"class": "supply", "v_range": [3.3, 3.3]}, "+1V8": {"class": "supply", "v_range": [1.8, 1.8]}, "-5V": {"class": "supply", "v_range": [-5.0, -5.0]}},
+        "logic_families": {"BAD_LOW": {"vdd": 3.3, "vil_max": 0.99, "vih_min": 2.31, "vol_max": 1.2, "voh_min": 2.9}},
+        "nodes": {
+            "U1": {"kind": "ic", "source": "DS", "limits": {"tj_max": 125}, "pin_specs": {
+                "OD_TX": {"role": "open_drain", "domain": "+3V3", "logic": "I2C_3V3"},
+                "IN1": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3", "c_in_pf": 10.0, "max_rise_ns": 100.0},
+                "NEG": {"role": "analog_in", "v_abs_min": -0.3, "v_abs_max": 3.6},
+            }},
+            "U2": {"kind": "sensor", "source": "DS", "limits": {"tj_max": 125}, "pin_specs": {
+                "OD_RX": {"role": "open_drain", "domain": "+3V3", "logic": "I2C_3V3", "c_in_pf": 10.0, "max_rise_ns": 300.0},
+                "DRV": {"role": "cmos_out", "domain": "+3V3", "logic": "BAD_LOW"},
+            }},
+        },
+        "blocks": [
+            {"name": "B1", "type": "mcu", "parts": ["U1", "R1", "R2", "C1"],
+             "ports": [{"net": "+3V3", "dir": "out", "v_range": [3.2, 3.4], "logic": "BAD_LOW"}]},
+            {"name": "B2", "type": "sensor", "parts": ["U2"],
+             "ports": [{"net": "+3V3", "dir": "out", "v_range": [3.2, 3.4]}, {"net": "+3V3", "dir": "in", "v_range": [3.2, 3.4], "logic": "CMOS_3V3"}]},
+        ],
+    }
+    p = d / "c2_ex.json"
+    p.write_text(json.dumps(spec), encoding="utf-8")
+    c, o, e = run("board_graph.py", "check", str(p), str(ex_xml), "--checks", "c2")
+    return [
+        ("graph C2 extra: open-drain 1.8V pull-up fails 3.3V HIGH margin + RC rise time (47k*120pF & 10k*20pF)",
+         c == 1 and "Traceback" not in e and "[logic-high-margin]" in o and o.count("[rc-rise-time]") >= 2),
+        ("graph C2 extra: LOW margin, pin-undervoltage (-5V < -0.3V), undriven-input, port-multi-producer & port-logic-mismatch",
+         c == 1 and "[logic-low-margin]" in o and "[pin-undervoltage]" in o and "[undriven-input]" in o
+         and "[port-multi-producer]" in o and "[port-logic-mismatch]" in o),
+    ]
+
+
+def _test_board_graph_c3_c4(d: Path) -> list[tuple[str, bool]]:
+    # 1. 3-resistor ladder MNA test: 24V -> R1(1k) -> MID1 -> R2(1k) -> MID2 -> R3(1k) -> GND
+    # Hand calc: V(MID1) = 16.0 V, V(MID2) = 8.0 V; each R drops 8 V -> P = 64 mW (> 62.5 mW for 0402!); C_MID rated 10 V sees 16 V!
+    mna_xml = d / "mna.xml"
+    mna_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="R1"><value>1k</value><footprint>Resistor_SMD:R_0402_1005Metric</footprint></comp>'
+        '<comp ref="R2"><value>1k</value><footprint>Resistor_SMD:R_0603_1608Metric</footprint></comp>'
+        '<comp ref="R3"><value>1k</value><footprint>Resistor_SMD:R_0603_1608Metric</footprint></comp>'
+        '<comp ref="C1"><value>100nF 10V</value><footprint>Capacitor_SMD:C_0603</footprint></comp>'
+        '<comp ref="F1"><value>2A</value><footprint>X:F</footprint></comp>'
+        '<comp ref="D1"><value>SMBJ26A</value><footprint>X:D</footprint></comp>'
+        '<comp ref="U1"><value>LOAD</value><footprint>X:U</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="F1" pin="1"/></net>'
+        '<net name="VBUS"><node ref="F1" pin="2"/><node ref="D1" pin="1"/><node ref="R1" pin="1"/><node ref="U1" pin="1" pintype="power_in"/></net>'
+        '<net name="MID1"><node ref="R1" pin="2"/><node ref="R2" pin="1"/><node ref="C1" pin="1"/></net>'
+        '<net name="MID2"><node ref="R2" pin="2"/><node ref="R3" pin="1"/></net>'
+        '<net name="GND"><node ref="R3" pin="2"/><node ref="C1" pin="2"/><node ref="D1" pin="2"/><node ref="U1" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    mna_spec = {
+        "schema_version": 1, "ambient_c": [0, 50],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [24.0, 24.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [24.0, 24.0]}, "VBUS": {"class": "power_rail", "v_range": [23.5, 24.1]}},
+        "nodes": {
+            "F1": {"kind": "fuse", "source": "Fuse DS", "limits": {"i_max_a": 2.0, "r_mohm": 50.0, "p_max_w": 0.5, "i2t_a2s": 5.0}},
+            "D1": {"kind": "tvs", "source": "TVS DS", "limits": {"vrwm": 26.0, "vc_max": 42.1}},
+            "U1": {"kind": "ic", "source": "U1 DS", "limits": {"v_abs_max": 30.0, "i2t_max_a2s": 2.0}},
+        },
+        "blocks": [
+            {"name": "fuse", "type": "series", "part": "F1", "in": "VIN", "out": "VBUS", "protects": ["U1"]},
+            {"name": "tvs", "type": "clamp", "part": "D1", "in": "VBUS", "protects": ["U1"]},
+            {"name": "load", "type": "load", "in": "VBUS", "parts": ["U1", "R1", "R2", "R3", "C1"], "current_a": 0.5, "source": "DS"},
+        ],
+    }
+    p_mna = d / "mna_spec.json"
+    p_mna.write_text(json.dumps(mna_spec), encoding="utf-8")
+    c_mna, o_mna, e_mna = run("board_graph.py", "check", str(p_mna), str(mna_xml), "--checks", "c3,c4")
+
+    # 2. Boost converter worst-case at V_in,min = 6V -> 24V @ 1A: I_L_avg = 4.0 A, peak = 4.32 A > I_sat = 3.5 A
+    boost_xml = d / "boost.xml"
+    boost_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="U1"><value>LM3481</value><footprint>X:SO</footprint></comp>'
+        '<comp ref="L1"><value>22uH 3.5A</value><footprint>X:L</footprint></comp>'
+        '<comp ref="U2"><value>LOAD</value><footprint>X:U</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="U1" pin="1" pinfunction="VIN" pintype="power_in"/><node ref="L1" pin="1"/></net>'
+        '<net name="SW"><node ref="U1" pin="2" pinfunction="SW" pintype="power_out"/><node ref="L1" pin="2"/></net>'
+        '<net name="+24V"><node ref="U1" pin="3" pinfunction="VOUT" pintype="power_out"/><node ref="U2" pin="1" pintype="power_in"/></net>'
+        '<net name="GND"><node ref="U1" pin="4" pinfunction="GND"/><node ref="U2" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    boost_spec = {
+        "schema_version": 1, "ambient_c": [0, 50],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [6.0, 12.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [6.0, 12.0]}, "+24V": {"class": "power_rail", "v_range": [23.5, 24.5]}},
+        "nodes": {
+            "U1": {"kind": "regulator_boost", "source": "TI DS", "limits": {"vin_min": 4.5, "vin_max": 20, "iout_max": 2.0, "ilim_min": 6.0, "fsw_khz": 400, "rds_ls_mohm": 50, "tj_max": 150, "rth_ja": 50}},
+            "L1": {"kind": "inductor", "source": "Coil DS", "limits": {"isat_a": 3.5, "irms_a": 5.0, "dcr_mohm": 30}},
+        },
+        "blocks": [
+            {"name": "24V boost", "type": "boost", "ic": "U1", "in": "VIN", "out": "+24V"},
+            {"name": "load", "type": "load", "in": "+24V", "parts": ["U2"], "current_a": 1.0, "source": "DS"},
+        ],
+    }
+    p_bst = d / "boost_spec.json"
+    p_bst.write_text(json.dumps(boost_spec), encoding="utf-8")
+    c_bst, o_bst, e_bst = run("board_graph.py", "check", str(p_bst), str(boost_xml), "--checks", "c3,c4")
+
+    # 3. Power loop detection (rail A -> rail B -> rail A) must fail C3
+    loop_spec = {
+        "schema_version": 1, "ambient_c": [0, 50],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [24.0, 24.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [24.0, 24.0]}, "VBUS": {"class": "power_rail", "v_range": [23.0, 24.0]}},
+        "nodes": {"F1": {"kind": "fuse", "source": "DS", "limits": {"i_max_a": 2.0, "r_mohm": 50.0, "p_max_w": 0.5}}},
+        "blocks": [
+            {"name": "fwd", "type": "series", "part": "F1", "in": "VIN", "out": "VBUS"},
+            {"name": "rev", "type": "series", "part": "F1", "in": "VBUS", "out": "VIN"},
+        ],
+    }
+    p_lp = d / "loop_spec.json"
+    p_lp.write_text(json.dumps(loop_spec), encoding="utf-8")
+    c_lp, o_lp, _ = run("board_graph.py", "check", str(p_lp), str(mna_xml), "--checks", "c3")
+
+    return [
+        ("graph C3+C4: 3-resistor MNA catches 15.98V across 10V cap, 63.9mW on 0402 R1, TVS clamp > 30V, and fuse I^2t",
+         c_mna == 1 and "Traceback" not in e_mna and "[energy-balance]" in o_mna
+         and "[cap-overvoltage]" in o_mna and "15.98 V" in o_mna
+         and "[resistor-stress]" in o_mna and "R1" in o_mna
+         and "[tvs-clamp-too-high]" in o_mna and "[tvs-standoff]" not in o_mna and "[fuse-i2t-too-slow]" in o_mna),
+        ("graph C3+C4: boost inductor saturation caught at V_in,min (4.41 A > 3.5 A)",
+         c_bst == 1 and "Traceback" not in e_bst and "[inductor-sat]" in o_bst and "4.41 A" in o_bst and "P_in=26.79 W" in o_bst),
+        ("graph C3: power feedback loop caught as VIOLATION", c_lp == 1 and "power loop" in o_lp),
+    ] + _test_board_graph_c3_c4_physics(d) + _test_board_graph_c5_c6(d)
+
+
+def _test_board_graph_c3_c4_physics(d: Path) -> list[tuple[str, bool]]:
+    # Full buck + series diode + LDO + 3-phase bridge + MNA r_tol corner + cap RMS + Arrhenius life + V_GS/gate-drive
+    xml = d / "full_phys.xml"
+    xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>BAT</value><footprint>X:J</footprint></comp>'
+        '<comp ref="U1"><value>BUCK</value><footprint>X:SO8</footprint></comp>'
+        '<comp ref="L1"><value>10uH 3A</value><footprint>X:L</footprint></comp>'
+        '<comp ref="C1"><value>22uF 50V</value><footprint>X:C</footprint></comp>'
+        '<comp ref="C2"><value>22uF 10V</value><footprint>X:C</footprint></comp>'
+        '<comp ref="R1"><value>100k</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="R2"><value>10k</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="R3"><value>100k</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="R4"><value>10k</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="D1"><value>SS14</value><footprint>X:D</footprint></comp>'
+        '<comp ref="U2"><value>LDO</value><footprint>X:SOT</footprint></comp>'
+        '<comp ref="R5"><value>6k7</value><footprint>Resistor_SMD:R_0603</footprint></comp>'
+        '<comp ref="R6"><value>3k3</value><footprint>Resistor_SMD:R_0603</footprint></comp>'
+        '<comp ref="C3"><value>100nF 1.7V</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="Q1"><value>FET</value><footprint>X:Q</footprint></comp>'
+        '<comp ref="Q2"><value>FET</value><footprint>X:Q</footprint></comp>'
+        '<comp ref="Q3"><value>FET</value><footprint>X:Q</footprint></comp>'
+        '<comp ref="Q4"><value>FET</value><footprint>X:Q</footprint></comp>'
+        '<comp ref="Q5"><value>FET</value><footprint>X:Q</footprint></comp>'
+        '<comp ref="Q6"><value>FET</value><footprint>X:Q</footprint></comp>'
+        '<comp ref="U3"><value>MCU</value><footprint>X:QFN</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="C1" pin="1"/><node ref="U1" pin="1" pinfunction="VIN" pintype="power_in"/><node ref="R3" pin="1"/><node ref="Q1" pin="1"/><node ref="Q2" pin="1"/><node ref="Q3" pin="1"/></net>'
+        '<net name="SW"><node ref="U1" pin="2" pinfunction="SW" pintype="power_out"/><node ref="L1" pin="1"/></net>'
+        '<net name="FB"><node ref="U1" pin="3" pinfunction="FB" pintype="input"/><node ref="R1" pin="2"/><node ref="R2" pin="1"/></net>'
+        '<net name="EN"><node ref="U1" pin="4" pinfunction="EN" pintype="input"/><node ref="R3" pin="2"/><node ref="R4" pin="1"/></net>'
+        '<net name="+5V"><node ref="L1" pin="2"/><node ref="C2" pin="1"/><node ref="R1" pin="1"/><node ref="D1" pin="1"/><node ref="R5" pin="1"/></net>'
+        '<net name="VD"><node ref="D1" pin="2"/><node ref="U2" pin="1" pinfunction="VIN" pintype="power_in"/></net>'
+        '<net name="+3V3"><node ref="U2" pin="2" pinfunction="VOUT" pintype="power_out"/><node ref="U3" pin="1" pintype="power_in"/></net>'
+        '<net name="DIV_MID"><node ref="R5" pin="2"/><node ref="R6" pin="1"/><node ref="C3" pin="1"/></net>'
+        '<net name="GND"><node ref="C1" pin="2"/><node ref="C2" pin="2"/><node ref="U1" pin="5" pinfunction="GND"/><node ref="R2" pin="2"/><node ref="R4" pin="2"/><node ref="U2" pin="3" pinfunction="GND"/><node ref="R6" pin="2"/><node ref="C3" pin="2"/><node ref="U3" pin="2"/><node ref="Q4" pin="2"/><node ref="Q5" pin="2"/><node ref="Q6" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    fet_lim = {"vds_max": 100, "vgs_max": 20, "rds_hot_mohm": 5.0, "rds_is_hot": False, "t_on_ns": 30, "t_off_ns": 40, "qg_nc": 100, "qrr_nc": 80, "t_dead_ns": 200, "vsd_v": 1.0, "coss_pf": 1000, "tj_max": 150, "rth_jc": 1.5, "rth_cs": 0.5, "rth_sa": 40.0}
+    spec = {
+        "schema_version": 1, "ambient_c": [0, 80], "r_tol": 0.05,
+        "supplies": {"VIN": {"connector": "J1", "v_range": [12.0, 24.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [12.0, 24.0]}, "+5V": {"class": "power_rail", "v_range": [4.8, 5.2]}, "VD": {"class": "power_rail", "v_range": [4.0, 4.7]}, "+3V3": {"class": "power_rail", "v_range": [3.2, 3.4]}},
+        "nodes": {
+            "U1": {"kind": "regulator_buck", "source": "DS", "limits": {"vin_min": 6, "vin_max": 36, "iout_max": 2.0, "ilim_min": 3.0, "fsw_khz": 400, "rds_hs_mohm": 200, "rds_ls_mohm": 150, "tj_max": 150, "rth_ja": 50, "vref": 0.8, "ven_rise_v": 1.5, "toff_min_ns": 100, "t_ss_ms": 0.05}},
+            "L1": {"kind": "inductor", "source": "DS", "limits": {"isat_a": 3.0, "irms_a": 3.0, "dcr_mohm": 40}},
+            "C1": {"kind": "capacitor", "source": "DS", "limits": {"i_rms_max_a": 0.3, "life_hours": 1000, "t_rated_c": 85}},
+            "C2": {"kind": "capacitor", "source": "DS", "limits": {"c_eff_uf": 15.0, "esr_mohm": 200.0, "life_hours": 1000, "t_rated_c": 70}},
+            "D1": {"kind": "diode", "source": "DS", "limits": {"i_max_a": 2.0, "vf_v": 0.5, "r_mohm": 50, "p_max_w": 0.5}},
+            "U2": {"kind": "regulator_linear", "source": "DS", "limits": {"vin_max": 4.2, "vdo_v": 1.0, "iout_max": 1.0, "tj_max": 125, "rth_ja": 100, "iq_ma": 5.0}},
+            **{f"Q{k}": {"kind": "mosfet_n", "source": "FET DS", "limits": dict(fet_lim)} for k in range(1, 7)},
+        },
+        "blocks": [
+            {"name": "5V buck", "type": "buck", "ic": "U1", "in": "VIN", "out": "+5V", "ripple_max_mv": 50, "startup_load_a": 1.5, "parts": ["C1", "C2", "R1", "R2", "R3", "R4"]},
+            {"name": "diode", "type": "series", "part": "D1", "in": "+5V", "out": "VD"},
+            {"name": "3v3 ldo", "type": "linear", "ic": "U2", "in": "VD", "out": "+3V3"},
+            {"name": "mcu", "type": "load", "in": "+3V3", "parts": ["U3", "R5", "R6", "C3"], "current_a": 1.0, "source": "DS"},
+            {"name": "motor", "type": "three_phase_bridge", "in": "VIN", "high_fets": ["Q1", "Q2", "Q3"], "low_fets": ["Q4", "Q5", "Q6"],
+             "current_a": 15.0, "bus_current_a": 10.0, "fsw_khz": 25.0, "vgs_drive_v": 22.0, "gate_supply_max_ma": 10.0,
+             "thermal_group_rth_c_per_w": 8.0, "overshoot_v": 10.0, "source": "Motor DS"},
+        ],
+    }
+    p = d / "full_phys.json"
+    p.write_text(json.dumps(spec), encoding="utf-8")
+    c, o, e = run("board_graph.py", "check", str(p), str(xml), "--checks", "c3,c4,c5,c6")
+    has_spice = "[spice-unavailable]" not in o
+    return [
+        ("graph C3+C4 physics: buck FB/UVLO, LDO vin_max+dropout, cap RMS, MNA r_tol, Arrhenius life+overtemp, 3-phase Vgs+gate-drive",
+         c == 1 and "Traceback" not in e and "[fb-divider]" in o and "[uvlo-too-high]" in o and "losses 7.28 W" in o
+         and "[vin-range]" in o and "[ldo-dropout]" in o and "[cap-ripple-current]" in o and "0.574 A" in o and "[cap-overvoltage]" in o
+         and "[series-power]" in o and "[cap-short-life]" in o and "[cap-overtemp]" in o and "[vgs-overvoltage]" in o and "[gate-drive-current]" in o),
+        ("graph C5+C6 physics: buck ESR ripple + startup-inrush + switching ngspice .tran + shared-heatsink 3-phase thermal",
+         c == 1 and "[ripple-exceeded]" in o and "336.2 mV" in o and "[startup-inrush]" in o
+         and (not has_spice or ("[spice-buck-verified]" in o and "[spice-power-verified]" in o and "I_rms=1.0" in o))
+         and ("[over-temperature]" in o or "[thermal-runaway]" in o)),
+    ] + _test_board_graph_numeric_guards(d)
+
+
+def _test_board_graph_numeric_guards(d: Path) -> list[tuple[str, bool]]:
+    # Hand-computed guards: buck efficiency=0.80 (P_in=6.25 W exact), ton_min violation, CMOS LDO scaling,
+    # dual-FET half_bridge + overshoot_v > vds_max, hotplug > 0.1 J, 100nF excluded from buck C_out.
+    xml = d / "num.xml"
+    xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="C0"><value>1000uF 63V</value><footprint>X:C</footprint></comp>'
+        '<comp ref="U1"><value>BUCK</value><footprint>X:U</footprint></comp>'
+        '<comp ref="L1"><value>10uH 3A</value><footprint>X:L</footprint></comp>'
+        '<comp ref="C1"><value>100nF 16V</value><footprint>X:C</footprint></comp>'
+        '<comp ref="U2"><value>LDO</value><footprint>X:U</footprint></comp>'
+        '<comp ref="Q1"><value>DUALFET</value><footprint>X:Q</footprint></comp>'
+        '<comp ref="U3"><value>LOAD</value><footprint>X:U</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="C0" pin="1"/><node ref="U1" pin="1" pinfunction="VIN" pintype="power_in"/><node ref="Q1" pin="1"/></net>'
+        '<net name="SW"><node ref="U1" pin="2" pinfunction="SW" pintype="power_out"/><node ref="L1" pin="1"/></net>'
+        '<net name="+5V"><node ref="L1" pin="2"/><node ref="C1" pin="1"/><node ref="U2" pin="1" pinfunction="VIN" pintype="power_in"/></net>'
+        '<net name="+3V3"><node ref="U2" pin="2" pinfunction="VOUT" pintype="power_out"/><node ref="U3" pin="1" pintype="power_in"/></net>'
+        '<net name="GND"><node ref="C0" pin="2"/><node ref="U1" pin="3" pinfunction="GND"/><node ref="C1" pin="2"/><node ref="U2" pin="3" pinfunction="GND"/><node ref="Q1" pin="2"/><node ref="U3" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    # 50V -> 5V @ 1A with efficiency=0.80 -> buck P_in = 5/0.80 = 6.25 W exact! (half_bridge draws 50V*0.5A=25W -> total P_in=31.25 W)
+    # ton = 5 / 50 / 1MHz = 100 ns < ton_min 150 ns -> [ton-min]!
+    # LDO: 5V->3.3V headroom 1.7V, vdo=2.0V @ 2A, cmos_pass=True at 1A -> need 1.0V <= 1.7V (PASS!); with cmos_pass=False -> 2.0V > 1.7V (FAIL!).
+    # Dual FET half_bridge (high=Q1, low=Q1): V_in=50V + overshoot=60V = 110V > vds_max 100V -> [vds-max]!
+    # Hot-plug: 1000uF @ 50V = 1.25 J > 0.1 J -> [hotplug-inrush]!
+    spec = {
+        "schema_version": 1, "ambient_c": [0, 50],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [50.0, 50.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [50.0, 50.0]}, "+5V": {"class": "power_rail", "v_range": [5.0, 5.0]}, "+3V3": {"class": "power_rail", "v_range": [3.3, 3.3]}},
+        "nodes": {
+            "U1": {"kind": "regulator_buck", "source": "DS", "limits": {"vin_min": 6, "vin_max": 60, "iout_max": 2.0, "ilim_min": 3.0, "fsw_khz": 1000, "rds_hs_mohm": 100, "rds_ls_mohm": 100, "tj_max": 150, "rth_ja": 50, "efficiency": 0.80, "ton_min_ns": 150}},
+            "L1": {"kind": "inductor", "source": "DS", "limits": {"isat_a": 3.0, "irms_a": 3.0, "dcr_mohm": 50}},
+            "U2": {"kind": "regulator_linear", "source": "DS", "limits": {"vin_max": 6.0, "vdo_v": 2.0, "iout_max": 2.0, "tj_max": 125, "rth_ja": 40, "cmos_pass": True}},
+            "Q1": {"kind": "mosfet_n", "source": "DS", "limits": {"vds_max": 100, "rds_hot_mohm": 100, "rds_is_hot": False, "t_on_ns": 50, "t_off_ns": 50, "qg_nc": 50, "tj_max": 150, "rth_ja": 60}},
+        },
+        "blocks": [
+            {"name": "5V buck", "type": "buck", "ic": "U1", "in": "VIN", "out": "+5V", "parts": ["C0", "C1"]},
+            {"name": "3v3 ldo", "type": "linear", "ic": "U2", "in": "+5V", "out": "+3V3"},
+            {"name": "load", "type": "load", "in": "+3V3", "parts": ["U3"], "current_a": 1.0, "source": "DS"},
+            {"name": "hb", "type": "half_bridge", "in": "VIN", "high": "Q1", "low": "Q1", "current_a": 2.0, "bus_current_a": 0.5, "fsw_khz": 50.0, "overshoot_v": 60.0, "source": "DS"},
+        ],
+    }
+    p1 = d / "num1.json"
+    p1.write_text(json.dumps(spec), encoding="utf-8")
+    c1, o1, e1 = run("board_graph.py", "check", str(p1), str(xml), "--checks", "c3,c4,c5,c6")
+
+    spec_bjt = json.loads(json.dumps(spec))
+    spec_bjt["nodes"]["U2"]["limits"]["cmos_pass"] = False
+    p2 = d / "num2.json"
+    p2.write_text(json.dumps(spec_bjt), encoding="utf-8")
+    c2, o2, _ = run("board_graph.py", "check", str(p2), str(xml), "--checks", "c3,c4")
+
+    return [
+        ("graph numeric: buck efficiency=0.80 exact P_in=31.25 W, ton_min, dual-FET overshoot+thermal, 100nF excluded, hotplug 1.25 J",
+         c1 == 1 and "Traceback" not in e1 and "P_in=31.25 W" in o1 and "[ton-min]" in o1
+         and "[vds-max]" in o1 and "[ldo-dropout]" not in o1 and "[no-output-cap]" in o1
+         and "[hotplug-inrush]" in o1 and "1.25 J" in o1 and "Q1: coupled T_J=" in o1),
+        ("graph numeric: bipolar LDO (cmos_pass=False) does NOT scale dropout with current",
+         c2 == 1 and "[ldo-dropout]" in o2),
+    ] + _test_board_graph_deep_physics(d)
+
+
+def _test_board_graph_deep_physics(d: Path) -> list[tuple[str, bool]]:
+    # Targets surviving physics mutants directly with exact hand-computed values:
+    # 1) Q_rr loss + heatsink chain (rth_jc+rth_cs+rth_sa) + dual-FET mult=2 + shared thermal_group_rth exact T_J
+    # 2) Resistor high-temperature derating at T_A = 120 C (0603: 100 mW * (155-120)/85 = 41.2 mW < 50 mW -> VIOLATION)
+    # 3) Buck inductor RMS limit violation, boost V_in >= V_out rejection, connector r_source_ohm & low_side switch
+    # 4) Clean PCB pass (kills lo-0.02 <= v <= hi+0.02 mutant) + 2D KCL pour with real via (kills top_via[0] > 0 mutant)
+    # 5) Standalone --block across C2, C5, C7 (kills target_block selected filter mutants)
+    xml = d / "deep.xml"
+    xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="Q1"><value>FET</value><footprint>X:Q</footprint></comp>'
+        '<comp ref="R1"><value>2k</value><footprint>Resistor_SMD:R_0603_1608Metric</footprint></comp>'
+        '<comp ref="U1"><value>RX</value><footprint>X:U</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="R1" pin="1"/><node ref="Q1" pin="3" pinfunction="D"/></net>'
+        '<net name="SIG"><node ref="J1" pin="2" pinfunction="SIG_IN"/><node ref="U1" pin="1" pinfunction="IN" pintype="input"/></net>'
+        '<net name="+3V3"><node ref="J1" pin="3"/><node ref="U1" pin="2" pinfunction="VDD" pintype="power_in"/></net>'
+        '<net name="GND"><node ref="R1" pin="2"/><node ref="Q1" pin="2" pinfunction="S"/><node ref="U1" pin="3" pinfunction="GND"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    # 1a. Q_rr = 2000 nC @ 50 V, 50 kHz -> P_qrr = 2000e-9 * 50 * 50e3 = 5.0 W alone!
+    #     With rds=0.1mOhm (negligible), t_on=t_off=0, rth_jc=2, rth_cs=1, rth_sa=7 -> R_th = 10 C/W, T_A = 50 C.
+    #     Dual-FET (high=Q1, low=Q1): mult=2 -> P_pkg = 10.0 W -> T_J = 50 + 10*10 = 150.0 C exact!
+    #     (If qrr_w * -> / or rth_cs + -> - or mult 2 -> 1, T_J changes dramatically!)
+    spec_qrr = {
+        "schema_version": 1, "ambient_c": [0, 50],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [50.0, 50.0]}, "+3V3": {"connector": "J1", "v_range": [3.3, 3.3]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [50.0, 50.0]}, "+3V3": {"class": "supply", "v_range": [3.3, 3.3], "powered_when": "sw_off"}},
+        "nodes": {
+            "Q1": {"kind": "mosfet_n", "source": "DS", "limits": {
+                "vds_max": 100, "rds_hot_mohm": 0.1, "rds_is_hot": True, "t_on_ns": 0.001, "t_off_ns": 0.001,
+                "qg_nc": 10, "qrr_nc": 2000, "tj_max": 140, "rth_jc": 2.0, "rth_cs": 1.0, "rth_sa": 7.0,
+            }},
+            "J1": {"kind": "connector", "source": "DS", "limits": {"v_abs_max": 5.5},
+                   "pin_specs": {"SIG_IN": {"role": "cmos_out", "logic": "CMOS_3V3", "r_source_ohm": 1000.0}}},
+            "U1": {"kind": "ic", "source": "DS", "limits": {"tj_max": 125},
+                   "pin_specs": {"IN": {"role": "cmos_in", "domain": "+3V3", "logic": "CMOS_3V3", "clamp_max_ma": 5.0}}},
+        },
+        "blocks": [
+            {"name": "hb_qrr", "type": "half_bridge", "in": "VIN", "high": "Q1", "low": "Q1",
+             "current_a": 1.0, "bus_current_a": 0.5, "fsw_khz": 50.0, "overshoot_v": 5.0, "source": "DS"},
+            {"name": "rx", "type": "load", "in": "+3V3", "parts": ["U1", "R1"], "current_a": 0.01, "source": "DS"},
+        ],
+    }
+    p_qrr = d / "qrr.json"
+    p_qrr.write_text(json.dumps(spec_qrr), encoding="utf-8")
+    c_qrr, o_qrr, e_qrr = run("board_graph.py", "check", str(p_qrr), str(xml), "--checks", "c2,c3,c6")
+
+    # 1b. Shared thermal group exact check: group_rth=5.0 C/W, local=rth_jc+rth_cs=3.0 C/W, P_pkg=10W -> T_island=50+50=100, T_J=100+30=130.0 C!
+    spec_grp = json.loads(json.dumps(spec_qrr))
+    spec_grp["blocks"][0]["thermal_group_rth_c_per_w"] = 5.0
+    p_grp = d / "grp.json"
+    p_grp.write_text(json.dumps(spec_grp), encoding="utf-8")
+    c_grp, o_grp, e_grp = run("board_graph.py", "check", str(p_grp), str(xml), "--checks", "c6")
+
+    # 2. Resistor high-temperature derating: 10V across 2k 0603 = 50 mW; at T_A=120C, 0603 limit = 100*(155-120)/85 = 41.2 mW -> VIOLATION!
+    spec_der = json.loads(json.dumps(spec_qrr))
+    spec_der["ambient_c"] = [0, 120]
+    spec_der["supplies"]["VIN"]["v_range"] = [10.0, 10.0]
+    spec_der["nets"]["VIN"]["v_range"] = [10.0, 10.0]
+    spec_der["blocks"] = [{"name": "low_sw", "type": "switch", "low_side": True, "part": "Q1", "in": "VIN", "current_a": 1.0, "overshoot_v": 2.0, "source": "DS"},
+                          {"name": "rx", "type": "load", "in": "+3V3", "parts": ["U1", "R1"], "current_a": 0.01, "source": "DS"}]
+    p_der = d / "der.json"
+    p_der.write_text(json.dumps(spec_der), encoding="utf-8")
+    c_der, o_der, e_der = run("board_graph.py", "check", str(p_der), str(xml), "--checks", "c1,c3,c4")
+
+    # 3. Clean PCB with wide trace + 2D KCL pour WITH a stitching via between F.Cu and B.Cu -> rc=0, max via share reported!
+    cpcb_xml = d / "clean_pcb.xml"
+    cpcb_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="F1"><value>5A</value><footprint>X:F</footprint></comp>'
+        '<comp ref="U1"><value>BUCK</value><footprint>X:SO8</footprint></comp>'
+        '<comp ref="L1"><value>22uH 5A</value><footprint>X:L</footprint></comp>'
+        '<comp ref="C1"><value>22uF 50V</value><footprint>X:C</footprint></comp>'
+        '<comp ref="U2"><value>LOAD</value><footprint>X:U</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="F1" pin="1"/></net>'
+        '<net name="VBUS"><node ref="F1" pin="2"/><node ref="U1" pin="1" pinfunction="VIN" pintype="power_in"/></net>'
+        '<net name="SW"><node ref="U1" pin="2" pinfunction="SW" pintype="power_out"/><node ref="L1" pin="1"/></net>'
+        '<net name="+5V"><node ref="L1" pin="2"/><node ref="C1" pin="1"/><node ref="U2" pin="1" pintype="power_in"/></net>'
+        '<net name="GND"><node ref="U1" pin="3" pinfunction="GND"/><node ref="C1" pin="2"/><node ref="U2" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    cpcb = d / "clean_pcb.kicad_pcb"
+    cpcb.write_text(
+        BOARD4 % (100, 100)
+        + '  (net 1 "VIN") (net 2 "VBUS") (net 3 "SW") (net 4 "+5V") (net 5 "GND")\n'
+        + '  (footprint "X:J" (layer "F.Cu") (at 10 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net 1 "VIN")))\n'
+        + '  (footprint "X:F" (layer "F.Cu") (at 20 10) (property "Reference" "F1") (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net 1 "VIN")) (pad "2" smd rect (at 4 0) (size 2 2) (layers "F.Cu") (net 2 "VBUS")))\n'
+        + '  (footprint "X:SO8" (layer "F.Cu") (at 20 30) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "VBUS")) (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 3 "SW")))\n'
+        + '  (footprint "X:L" (layer "F.Cu") (at 30 30) (property "Reference" "L1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "B.Cu") (net 3 "SW")) (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net 4 "+5V")))\n'
+        + '  (segment (start 10 10) (end 20 10) (width 2.0) (layer "F.Cu") (net 1))\n'
+        + '  (via (at 26 30) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 3))\n'
+        + '  (zone (net 3) (net_name "SW") (layer "F.Cu") (filled_polygon (layer "F.Cu") (pts (xy 21 28) (xy 28 28) (xy 28 32) (xy 21 32))))\n'
+        + '  (zone (net 3) (net_name "SW") (layer "B.Cu") (filled_polygon (layer "B.Cu") (pts (xy 24 28) (xy 32 28) (xy 32 32) (xy 24 32))))\n'
+        + ')\n',
+        encoding="utf-8",
+    )
+    cspec = {
+        "schema_version": 1, "ambient_c": [0, 50], "copper_oz": [2.0, 1.0],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [12.0, 12.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [12.0, 12.0]}, "VBUS": {"class": "power_rail", "v_range": [11.8, 12.1]}, "+5V": {"class": "power_rail", "v_range": [4.9, 5.1]}},
+        "nodes": {
+            "F1": {"kind": "fuse", "source": "DS", "limits": {"i_max_a": 5.0, "r_mohm": 10.0, "p_max_w": 1.0}},
+            "U1": {"kind": "regulator_buck", "source": "DS", "limits": {"vin_min": 6, "vin_max": 30, "iout_max": 3.0, "ilim_min": 4.0, "fsw_khz": 400, "rds_hs_mohm": 80, "rds_ls_mohm": 60, "tj_max": 150, "rth_ja": 40}},
+            "L1": {"kind": "inductor", "source": "DS", "limits": {"isat_a": 5.0, "irms_a": 0.4, "dcr_mohm": 30}},
+        },
+        "blocks": [
+            {"name": "fuse", "type": "series", "part": "F1", "in": "VIN", "out": "VBUS"},
+            {"name": "5V buck", "type": "buck", "ic": "U1", "in": "VBUS", "out": "+5V", "parts": ["C1"]},
+            {"name": "load", "type": "load", "in": "+5V", "parts": ["U2"], "current_a": 0.5, "source": "DS"},
+        ],
+    }
+    p_cp = d / "clean_pcb.json"
+    p_cp.write_text(json.dumps(cspec), encoding="utf-8")
+    c_cp7, o_cp7, e_cp7 = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--board", str(cpcb), "--checks", "c3,c7")
+    c_irms, o_irms, _ = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--checks", "c3,c4")
+    c_blk, o_blk, _ = run("board_graph.py", "check", str(p_cp), str(cpcb_xml), "--block", "5V buck", "--checks", "c2,c5,c7")
+
+    return [
+        ("graph deep: Q_rr=5W * dual-FET mult=2 * (rth_jc+cs+sa=10) -> exact T_J=150.0 C + r_source_ohm=1k limits back-feed to 3.00 mA",
+         c_qrr == 1 and "Traceback" not in e_qrr and "T_J=150.0 C" in o_qrr and "3.00 mA" in o_qrr and "[clamped-current-limited]" in o_qrr),
+        ("graph deep: shared thermal_group_rth=5.0 C/W -> exact T_J=130.0 C",
+         c_grp == 0 and "Traceback" not in e_grp and "T_J=130.0 C" in o_grp),
+        ("graph deep: low_side switch passes C1 + 120C ambient derates 0603 R1 to 41 mW (< 50 mW VIOLATION)",
+         c_der == 1 and "Traceback" not in e_der and "[wiring-mismatch]" not in o_der and "[resistor-stress]" in o_der and "41 mW" in o_der),
+        ("graph deep: clean PCB passes C3+C7 with F.Cu->B.Cu pour via share 100%, buck inductor-rms caught, standalone --block C2/C5/C7 runs",
+         c_cp7 == 0 and "Traceback" not in e_cp7 and "max via share 100%" in o_cp7
+         and c_irms == 1 and "[inductor-rms]" in o_irms and c_blk == 0 and "standalone" not in e_cp7),
+    ]
+
+
+def _test_board_graph_c5_c6(d: Path) -> list[tuple[str, bool]]:
+    # 1. C5: LC filter Middlebrook + live ngspice AC & DC/MNA cross-verification
+    flt_xml = d / "flt.xml"
+    flt_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="L1"><value>10uH 5A</value><footprint>X:L</footprint></comp>'
+        '<comp ref="C1"><value>10uF 50V</value><footprint>X:C</footprint></comp>'
+        '<comp ref="R1"><value>10k</value><footprint>Resistor_SMD:R_0603</footprint></comp>'
+        '<comp ref="R2"><value>10k</value><footprint>Resistor_SMD:R_0603</footprint></comp>'
+        '<comp ref="U1"><value>LOAD</value><footprint>X:U</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="L1" pin="1"/></net>'
+        '<net name="VF"><node ref="L1" pin="2"/><node ref="C1" pin="1"/><node ref="R1" pin="1"/><node ref="U1" pin="1" pintype="power_in"/></net>'
+        '<net name="MID"><node ref="R1" pin="2"/><node ref="R2" pin="1"/></net>'
+        '<net name="GND"><node ref="C1" pin="2"/><node ref="R2" pin="2"/><node ref="U1" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    # Undamped 10uH + 10uF (c_eff=10uF) with DCR=50mOhm -> Q=20, |Z_out| peak ~ 20 ohm >> Z_in = 12V/2A = 6 ohm -> VIOLATION + ngspice AC verified
+    flt_bad = {
+        "schema_version": 1, "ambient_c": [0, 50],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [12.0, 12.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [12.0, 12.0]}, "VF": {"class": "power_rail", "v_range": [11.5, 12.1]}},
+        "nodes": {
+            "L1": {"kind": "inductor", "source": "L DS", "limits": {"dcr_mohm": 50, "isat_a": 5.0, "irms_a": 5.0}},
+            "C1": {"kind": "capacitor", "source": "C DS", "limits": {"c_eff_uf": 10.0}},
+        },
+        "blocks": [
+            {"name": "lc_in", "type": "filter", "l": "L1", "in": "VIN", "out": "VF"},
+            {"name": "load", "type": "load", "in": "VF", "parts": ["U1", "R1", "R2"], "current_a": 2.0, "source": "DS"},
+        ],
+    }
+    flt_ok = json.loads(json.dumps(flt_bad))
+    flt_ok["blocks"][0].update({"damping_ohm": 1.0, "damping_c_uf": 47.0})  # damped |Z_out| ~ 1.4 ohm <= 3 ohm (50% of 6 ohm)
+
+    pf_bad, pf_ok = d / "flt_bad.json", d / "flt_ok.json"
+    pf_bad.write_text(json.dumps(flt_bad), encoding="utf-8")
+    pf_ok.write_text(json.dumps(flt_ok), encoding="utf-8")
+    c_fb, o_fb, e_fb = run("board_graph.py", "check", str(pf_bad), str(flt_xml), "--checks", "c3,c5")
+    c_fo, o_fo, e_fo = run("board_graph.py", "check", str(pf_ok), str(flt_xml), "--checks", "c3,c5")
+
+    # 2. C6: Coupled electro-thermal fixed point vs thermal runaway
+    sw_xml = d / "sw.xml"
+    sw_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="Q1"><value>FET</value><footprint>X:Q</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="Q1" pin="1" pinfunction="D"/></net>'
+        '<net name="GND"><node ref="Q1" pin="2" pinfunction="S"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    # Converging coupled over-temp: T_A=50, R_thJA=100, I=1A, R_DS(25)=500mOhm, alpha=0.006 -> exact closed form T_J = 132.14 C > 125 C!
+    th_over = {
+        "schema_version": 1, "ambient_c": [0, 50],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [12.0, 12.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [12.0, 12.0]}},
+        "nodes": {"Q1": {"kind": "mosfet_n", "source": "FET DS", "limits": {"vds_max": 30, "rds_hot_mohm": 500, "rds_is_hot": False, "rds_alpha": 0.006, "tj_max": 125, "rth_ja": 100}}},
+        "blocks": [{"name": "sw", "type": "switch", "part": "Q1", "in": "VIN", "current_a": 1.0, "source": "DS"}],
+    }
+    # Diverging thermal runaway: I=4A, R_DS(25)=200mOhm, R_thJA=80, alpha=0.008 -> loop gain 2.048 > 1 -> thermal-runaway!
+    th_run = json.loads(json.dumps(th_over))
+    th_run["nodes"]["Q1"]["limits"].update({"rds_hot_mohm": 200, "rds_alpha": 0.008, "rth_ja": 80})
+    th_run["blocks"][0]["current_a"] = 4.0
+
+    pt_ov, pt_rn = d / "th_ov.json", d / "th_rn.json"
+    pt_ov.write_text(json.dumps(th_over), encoding="utf-8")
+    pt_rn.write_text(json.dumps(th_run), encoding="utf-8")
+    c_tov, o_tov, e_tov = run("board_graph.py", "check", str(pt_ov), str(sw_xml), "--checks", "c6")
+    c_trn, o_trn, e_trn = run("board_graph.py", "check", str(pt_rn), str(sw_xml), "--checks", "c6")
+
+    has_spice = "[spice-unavailable]" not in o_fo
+    return [
+        ("graph C5: undamped LC filter caught as Middlebrook violation + ngspice AC/MNA/power verified",
+         c_fb == 1 and "Traceback" not in e_fb and "[filter-unstable]" in o_fb
+         and (not has_spice or ("[spice-filter-verified]" in o_fb and "[spice-mna-verified]" in o_fb and "[spice-power-verified]" in o_fb))),
+        ("graph C5: damped LC filter passes Middlebrook + ngspice AC verification",
+         (c_fo == 0 if has_spice else c_fo == 2) and "Traceback" not in e_fo and "[filter-damping]" in o_fo),
+        ("graph C6: coupled R_DS(T_J) catches T_J=132.1 C > 125 C (where uncoupled 100 C would pass)",
+         c_tov == 1 and "Traceback" not in e_tov and "[over-temperature]" in o_tov and "132.1 C" in o_tov),
+        ("graph C6: positive-feedback thermal runaway detected explicitly",
+         c_trn == 1 and "Traceback" not in e_trn and "[thermal-runaway]" in o_trn),
+    ] + _test_board_graph_crystals(d) + _test_board_graph_c7(d)
+
+
+def _test_board_graph_crystals(d: Path) -> list[tuple[str, bool]]:
+    # ST AN2867 crystal tests: good 16 MHz 9 pF (C1=C2=12pF -> CL=9pF) vs bad C_L (33pF -> 19.5pF), bad GM, overdrive
+    def mk_crys(cval: str, extra_lim: dict, tag: str):
+        xml = d / f"crys_{tag}.xml"
+        xml.write_text(
+            f'<export><components>'
+            f'<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+            f'<comp ref="Y1"><value>16MHz 9pF</value><footprint>X:Y</footprint></comp>'
+            f'<comp ref="C1"><value>{cval}</value><footprint>X:0603</footprint></comp>'
+            f'<comp ref="C2"><value>{cval}</value><footprint>X:0603</footprint></comp>'
+            f'<comp ref="U1"><value>MCU</value><footprint>X:U</footprint></comp>'
+            f'</components><nets>'
+            f'<net name="+3V3"><node ref="J1" pin="1"/><node ref="U1" pin="1" pintype="power_in"/></net>'
+            f'<net name="XIN"><node ref="Y1" pin="1"/><node ref="C1" pin="1"/><node ref="U1" pin="2"/></net>'
+            f'<net name="XOUT"><node ref="Y1" pin="3"/><node ref="C2" pin="1"/><node ref="U1" pin="3"/></net>'
+            f'<net name="GND"><node ref="C1" pin="2"/><node ref="C2" pin="2"/><node ref="Y1" pin="2"/><node ref="U1" pin="4"/></net>'
+            f'</nets></export>',
+            encoding="utf-8",
+        )
+        spec = {
+            "schema_version": 1, "ambient_c": [0, 50],
+            "supplies": {"+3V3": {"connector": "J1", "v_range": [3.3, 3.3]}},
+            "nets": {"+3V3": {"class": "supply", "v_range": [3.3, 3.3]}},
+            "nodes": {"Y1": {"kind": "crystal", "source": "XTAL DS", "limits": {"esr_ohm": 60, "c0_pf": 3, "gm_ma_v": 10, **extra_lim}}},
+            "blocks": [{"name": "mcu", "type": "load", "in": "+3V3", "parts": ["U1", "Y1", "C1", "C2"], "current_a": 0.05, "source": "DS"}],
+        }
+        sp = d / f"crys_{tag}.json"
+        sp.write_text(json.dumps(spec), encoding="utf-8")
+        return run("board_graph.py", "check", str(sp), str(xml), "--checks", "c3,c5")
+
+    c_ok, o_ok, e_ok = mk_crys("12pF", {}, "ok")
+    c_bad, o_bad, e_bad = mk_crys("33pF", {"gm_ma_v": 0.5, "vpp": 3.3, "dl_max_uw": 50}, "bad")
+    return [
+        ("graph C5 crystal: 16MHz 9pF with 12pF/12pF + 3pF stray matches C_L=9.0pF and passes GM",
+         c_ok == 0 and "Traceback" not in e_ok and "[crystal-cl-ok]" in o_ok and "[crystal-gain-ok]" in o_ok),
+        ("graph C5 crystal: 33pF caps + low gm + high vpp caught as C_L mismatch, gain margin & overdrive",
+         c_bad == 1 and "Traceback" not in e_bad and "[crystal-cl-mismatch]" in o_bad
+         and "[crystal-gain-margin]" in o_bad and "[crystal-overdrive]" in o_bad),
+    ]
+
+
+def _test_board_graph_c7(d: Path) -> list[tuple[str, bool]]:
+    # 1. Single-fault FMEA: 56V battery sense divider -> MCU 3.3V ADC pin
+    #    Case A: R_top=10k, R_bot=560 -> if R_bot opens, I_clamp = (56 - 3.6)/10k = 5.24 mA > 2 mA -> VIOLATION!
+    #    Case B: R_top=100k, R_bot=5.6k -> if R_bot opens, I_clamp = (56 - 3.6)/100k = 0.52 mA <= 2 mA -> SAFE!
+    def make_sense(r_top: str, r_bot: str, tag: str):
+        xml = d / f"fmea_{tag}.xml"
+        xml.write_text(
+            f'<export><components>'
+            f'<comp ref="J1"><value>BAT</value><footprint>X:J</footprint></comp>'
+            f'<comp ref="R1"><value>{r_top}</value><footprint>Resistor_SMD:R_0603</footprint></comp>'
+            f'<comp ref="R2"><value>{r_bot}</value><footprint>Resistor_SMD:R_0603</footprint></comp>'
+            f'<comp ref="U1"><value>MCU</value><footprint>X:QFN</footprint></comp>'
+            f'</components><nets>'
+            f'<net name="VBAT"><node ref="J1" pin="1"/><node ref="R1" pin="1"/></net>'
+            f'<net name="+3V3"><node ref="J1" pin="2"/><node ref="U1" pin="1" pinfunction="VDD" pintype="power_in"/></net>'
+            f'<net name="SENSE"><node ref="R1" pin="2"/><node ref="R2" pin="1"/><node ref="U1" pin="2" pinfunction="ADC0" pintype="input"/></net>'
+            f'<net name="GND"><node ref="R2" pin="2"/><node ref="U1" pin="3" pinfunction="GND"/></net>'
+            f'</nets></export>',
+            encoding="utf-8",
+        )
+        spec = {
+            "schema_version": 1, "ambient_c": [0, 50],
+            "supplies": {"VBAT": {"connector": "J1", "v_range": [56.0, 56.0]}, "+3V3": {"connector": "J1", "v_range": [3.3, 3.3]}},
+            "nets": {"VBAT": {"class": "supply", "v_range": [56.0, 56.0]}, "+3V3": {"class": "supply", "v_range": [3.3, 3.3]}},
+            "nodes": {"U1": {"kind": "ic", "source": "MCU DS", "limits": {"tj_max": 125},
+                             "pin_specs": {"ADC0": {"role": "analog_in", "domain": "+3V3", "clamp_max_ma": 2.0}}}},
+            "blocks": [{"name": "mcu", "type": "load", "in": "+3V3", "parts": ["U1", "R1", "R2"], "current_a": 0.05, "source": "DS"}],
+        }
+        sp = d / f"fmea_{tag}.json"
+        sp.write_text(json.dumps(spec), encoding="utf-8")
+        return run("board_graph.py", "check", str(sp), str(xml), "--checks", "c3,c7")
+
+    c_fa, o_fa, e_fa = make_sense("10k", "560", "bad")
+    c_fb, o_fb, e_fb = make_sense("100k", "5k6", "safe")
+
+    # 2. PCB back-annotation + loop L*di/dt ringing overvoltage test
+    #    4-layer board: 100 mm perimeter hot loop -> ~50 nH; at di/dt = 1.0 A/ns -> 50 V spike; V_in=60 V -> 110 V > 100 V limit!
+    #    And a thin 0.1 mm track carrying 3 A -> IPC-2221 copper capacity VIOLATION + resistance back-annotated!
+    pcb_xml = d / "pcb_c7.xml"
+    pcb_xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="U1"><value>BUCK</value><footprint>X:SO8</footprint></comp>'
+        '<comp ref="L1"><value>22uH 5A</value><footprint>X:L</footprint></comp>'
+        '<comp ref="C1"><value>10uF 100V</value><footprint>X:C</footprint></comp>'
+        '<comp ref="U2"><value>LOAD</value><footprint>X:U</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="U1" pin="1" pinfunction="VIN" pintype="power_in"/><node ref="C1" pin="1"/></net>'
+        '<net name="SW"><node ref="U1" pin="2" pinfunction="SW" pintype="power_out"/><node ref="L1" pin="1"/></net>'
+        '<net name="+15V"><node ref="L1" pin="2"/><node ref="U2" pin="1" pintype="power_in"/></net>'
+        '<net name="GND"><node ref="U1" pin="3" pinfunction="GND"/><node ref="C1" pin="2"/><node ref="U2" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    pcb_file = d / "c7.kicad_pcb"
+    pcb_file.write_text(
+        BOARD4 % (120, 120)
+        + '  (net 1 "VIN") (net 2 "SW") (net 3 "+15V") (net 4 "GND")\n'
+        + '  (footprint "X:SO8" (layer "F.Cu") (at 10 10)\n'
+        + '    (property "Reference" "U1")\n'
+        + '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VIN"))\n'
+        + '    (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 2 "SW"))\n'
+        + '    (pad "3" smd rect (at 0 2) (size 1 1) (layers "F.Cu") (net 4 "GND")))\n'
+        + '  (footprint "X:L" (layer "F.Cu") (at 40 10)\n'
+        + '    (property "Reference" "L1")\n'
+        + '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "SW"))\n'
+        + '    (pad "2" smd rect (at 5 0) (size 1 1) (layers "F.Cu") (net 3 "+15V")))\n'
+        + '  (footprint "X:C" (layer "F.Cu") (at 60 10)\n'
+        + '    (property "Reference" "C1")\n'
+        + '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VIN"))\n'
+        + '    (pad "2" smd rect (at 0 2) (size 1 1) (layers "F.Cu") (net 4 "GND")))\n'
+        + '  (segment (start 12 10) (end 40 10) (width 0.1) (layer "F.Cu") (net 2))\n'
+        + ')\n',
+        encoding="utf-8",
+    )
+    pcb_spec = {
+        "schema_version": 1, "ambient_c": [0, 50], "copper_oz": [1.0, 0.5],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [60.0, 60.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [60.0, 60.0]}, "+15V": {"class": "power_rail", "v_range": [14.5, 15.5]}},
+        "nodes": {
+            "U1": {"kind": "regulator_buck", "source": "TI DS", "limits": {"vin_min": 6, "vin_max": 100, "iout_max": 5, "ilim_min": 6, "fsw_khz": 400, "rds_hs_mohm": 100, "rds_ls_mohm": 100, "tj_max": 150, "rth_ja": 40}},
+            "L1": {"kind": "inductor", "source": "L DS", "limits": {"isat_a": 5, "irms_a": 5, "dcr_mohm": 30}},
+        },
+        "blocks": [
+            {"name": "15V buck", "type": "buck", "stage": "layout_locked", "ic": "U1", "in": "VIN", "out": "+15V",
+             "critical_loops": [{"name": "hot", "pins": ["C1.1", "U1.1", "U1.2", "C1.2"], "max_l_nh": 20.0, "di_dt_a_ns": 1.0}]},
+            {"name": "load", "type": "load", "in": "+15V", "parts": ["U2"], "current_a": 3.0, "source": "DS"},
+        ],
+    }
+    p_pcb = d / "pcb_c7.json"
+    p_pcb.write_text(json.dumps(pcb_spec), encoding="utf-8")
+    c_p7, o_p7, e_p7 = run("board_graph.py", "check", str(p_pcb), str(pcb_xml), "--board", str(pcb_file), "--checks", "c3,c7")
+
+    return [
+        ("graph C7 FMEA: 56V divider R_bot open with 10k R_top kills MCU clamp (5.24 mA > 2 mA)",
+         c_fa == 1 and "Traceback" not in e_fa and "[fmea-divider-open-clamp]" in o_fa and "5.24 mA" in o_fa),
+        ("graph C7 FMEA: 56V divider R_bot open with 100k R_top is single-fault safe (0.52 mA <= 2 mA)",
+         c_fb == 0 and "Traceback" not in e_fb and "[fmea-divider-open-safe]" in o_fb and "0.52 mA" in o_fb),
+        ("graph C7 PCB: thin SW track capacity + back-annotated R + hot-loop L*di/dt overvoltage caught",
+         c_p7 == 1 and "Traceback" not in e_p7 and "[pcb-copper-capacity]" in o_p7
+         and "[pcb-copper-backannotate]" in o_p7 and "[loop-inductance]" in o_p7 and "~51.0 nH" in o_p7 and "[pcb-ringing-overvoltage]" in o_p7),
+    ] + _test_board_graph_c7_extra(d)
+
+
+def _test_board_graph_c7_extra(d: Path) -> list[tuple[str, bool]]:
+    # 1. HV clearance (< 0.5 mm for 60 V) + multi-segment via path + copper R causing rail-drift + 2D pour back-annotation + buck FB FMEA
+    xml = d / "c7_ex.xml"
+    xml.write_text(
+        '<export><components>'
+        '<comp ref="J1"><value>IN</value><footprint>X:J</footprint></comp>'
+        '<comp ref="F1"><value>5A</value><footprint>X:F</footprint></comp>'
+        '<comp ref="U1"><value>BUCK</value><footprint>X:SO8</footprint></comp>'
+        '<comp ref="L1"><value>22uH 5A</value><footprint>X:L</footprint></comp>'
+        '<comp ref="R1"><value>100k</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="R2"><value>10k</value><footprint>X:0603</footprint></comp>'
+        '<comp ref="C1"><value>10uF 25V</value><footprint>X:C</footprint></comp>'
+        '<comp ref="U2"><value>LOAD</value><footprint>X:U</footprint></comp>'
+        '</components><nets>'
+        '<net name="VIN"><node ref="J1" pin="1"/><node ref="F1" pin="1"/></net>'
+        '<net name="VBUS"><node ref="F1" pin="2"/><node ref="U1" pin="1" pinfunction="VIN" pintype="power_in"/></net>'
+        '<net name="SW"><node ref="U1" pin="2" pinfunction="SW" pintype="power_out"/><node ref="L1" pin="1"/></net>'
+        '<net name="FB"><node ref="U1" pin="3" pinfunction="FB" pintype="input"/><node ref="R1" pin="2"/><node ref="R2" pin="1"/></net>'
+        '<net name="+15V"><node ref="L1" pin="2"/><node ref="R1" pin="1"/><node ref="C1" pin="1"/><node ref="U2" pin="1" pintype="power_in"/></net>'
+        '<net name="GND"><node ref="U1" pin="4" pinfunction="GND"/><node ref="R2" pin="2"/><node ref="C1" pin="2"/><node ref="U2" pin="2"/></net>'
+        '</nets></export>',
+        encoding="utf-8",
+    )
+    # VIN: 160V segment passes 0.90 mm edge-to-edge from U2.2 (GND) pad -> hv-clearance VIOLATION (< 1.25 mm for >=150 V)!
+    # VIN also runs 100 mm on 0.1 mm F.Cu + via to B.Cu -> R_cu ~ 556.6 mOhm drops > 500 mV and triggers pcb-rail-drift-after-copper!
+    # SW uses a filled copper zone pour -> 2D KCL pour solver runs live!
+    pcb = d / "c7_ex.kicad_pcb"
+    pcb.write_text(
+        BOARD4 % (150, 120)
+        + '  (net 1 "VIN") (net 2 "VBUS") (net 3 "SW") (net 4 "+15V") (net 5 "GND")\n'
+        + '  (footprint "X:J" (layer "F.Cu") (at 10 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net 1 "VIN")))\n'
+        + '  (footprint "X:F" (layer "F.Cu") (at 110 10) (property "Reference" "F1") (pad "1" smd rect (at 0 0) (size 2 2) (layers "B.Cu") (net 1 "VIN")) (pad "2" smd rect (at 4 0) (size 2 2) (layers "F.Cu") (net 2 "VBUS")))\n'
+        + '  (footprint "X:SO8" (layer "F.Cu") (at 20 40) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "VBUS")) (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 3 "SW")))\n'
+        + '  (footprint "X:L" (layer "F.Cu") (at 30 40) (property "Reference" "L1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 3 "SW")) (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net 4 "+15V")))\n'
+        + '  (footprint "X:U" (layer "F.Cu") (at 50 11.45) (property "Reference" "U2") (pad "2" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 5 "GND")))\n'
+        + '  (segment (start 10 10) (end 60 10) (width 0.1) (layer "F.Cu") (net 1))\n'
+        + '  (via (at 60 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))\n'
+        + '  (segment (start 60 10) (end 110 10) (width 0.1) (layer "B.Cu") (net 1))\n'
+        + '  (zone (net 3) (net_name "SW") (layer "F.Cu") (filled_polygon (layer "F.Cu") (pts (xy 21 38) (xy 32 38) (xy 32 42) (xy 21 42))))\n'
+        + ')\n',
+        encoding="utf-8",
+    )
+    spec = {
+        "schema_version": 1, "ambient_c": [0, 50], "copper_oz": [1.0, 0.5],
+        "supplies": {"VIN": {"connector": "J1", "v_range": [160.0, 160.0]}},
+        "nets": {"VIN": {"class": "supply", "v_range": [160.0, 160.0]}, "VBUS": {"class": "power_rail", "v_range": [159.95, 160.0]}, "+15V": {"class": "power_rail", "v_range": [14.5, 15.5]}},
+        "nodes": {
+            "F1": {"kind": "fuse", "source": "DS", "limits": {"i_max_a": 5.0, "r_mohm": 10.0, "p_max_w": 1.0}},
+            "U1": {"kind": "regulator_buck", "source": "DS", "limits": {"vin_min": 6, "vin_max": 200, "iout_max": 5, "ilim_min": 6, "fsw_khz": 400, "rds_hs_mohm": 100, "rds_ls_mohm": 100, "tj_max": 150, "rth_ja": 40, "vref": 1.2}},
+            "L1": {"kind": "inductor", "source": "DS", "limits": {"isat_a": 5, "irms_a": 5, "dcr_mohm": 30}},
+        },
+        "blocks": [
+            {"name": "fuse", "type": "series", "part": "F1", "in": "VIN", "out": "VBUS"},
+            {"name": "15V buck", "type": "buck", "ic": "U1", "in": "VBUS", "out": "+15V", "parts": ["R1", "R2", "C1"]},
+            {"name": "load", "type": "load", "in": "+15V", "parts": ["U2"], "current_a": 4.0, "source": "DS"},
+        ],
+        "fmea_targets": ["R1"],
+    }
+    sp = d / "c7_ex.json"
+    sp.write_text(json.dumps(spec), encoding="utf-8")
+    c, o, e = run("board_graph.py", "check", str(sp), str(xml), "--board", str(pcb), "--checks", "c3,c7")
+
+    # Clamped output protects C1 (25V) when TVS V_C = 18 V < 25 V
+    xml_cl = d / "c7_cl.xml"
+    xml_cl.write_text(xml.read_text(encoding="utf-8").replace(
+        '<comp ref="U2">', '<comp ref="D1"><value>TVS18</value><footprint>X:D</footprint></comp><comp ref="U2">'
+    ).replace(
+        '<net name="+15V">', '<net name="+15V"><node ref="D1" pin="1"/>'
+    ).replace(
+        '<net name="GND">', '<net name="GND"><node ref="D1" pin="2"/>'
+    ), encoding="utf-8")
+    spec_cl = json.loads(json.dumps(spec))
+    spec_cl["nodes"]["D1"] = {"kind": "tvs", "source": "DS", "limits": {"vrwm": 16.0, "vc_max": 18.0}}
+    spec_cl["blocks"].append({"name": "tvs15", "type": "clamp", "part": "D1", "in": "+15V", "protects": ["U1"]})
+    sp_cl = d / "c7_cl.json"
+    sp_cl.write_text(json.dumps(spec_cl), encoding="utf-8")
+    c_cl, o_cl, _ = run("board_graph.py", "check", str(sp_cl), str(xml_cl), "--checks", "c3,c7")
+
+    return [
+        ("graph C7 extra: 160V HV clearance (0.90 mm < 1.25 mm), exact R_cu=556.6 mOhm via path, rail-drift after copper, 2D KCL pour & FB open FMEA",
+         c == 1 and "Traceback" not in e and "VIOLATION   [hv-clearance]" in o and "1.25 mm" in o
+         and "[pcb-pour-backannotate]" in o and "R_cu=556." in o and "[pcb-rail-drift-after-copper]" in o and "[fmea-fb-open-overvoltage]" in o),
+        ("graph C7 FMEA: 18V clamp on +15V prevents 25V cap destruction on FB open",
+         c_cl == 0 and "[fmea-fb-open-overvoltage]" not in o_cl),
+    ]
+
+
 def mutate(script: str, limit: int) -> int:
     """Break one line at a time in a copy of the scripts and see whether the tests notice."""
-    groups = {"block_check.py": "test_block_check", "netlist_rules.py": "test_netlist_rules", "pcb_audit.py": "test_pcb_audit,test_field_checks", "gerber_audit.py": "test_gerber_audit",
+    groups = {"block_check.py": "test_block_check", "board_graph.py": "test_board_graph", "bg_checks.py": "test_board_graph", "bg_physics.py": "test_board_graph", "bg_postlayout.py": "test_board_graph", "netlist_rules.py": "test_netlist_rules", "pcb_audit.py": "test_pcb_audit,test_field_checks", "gerber_audit.py": "test_gerber_audit",
               "copper_solver.py": "test_field_checks", "run_checks.py": "test_field_checks", "drc_audit.py": "test_drc_audit", "assembly_prep.py": "test_assembly_prep", "gate_state.py": "test_gates", "intent_check.py": "test_intent"}
     if script not in groups:
         print(f"UNCHECKABLE: no test group for {script}; use {', '.join(groups)}")
@@ -1323,7 +2356,7 @@ def main() -> int:
         return mutate(args.mutate, args.limit)
     with tempfile.TemporaryDirectory() as t, ThreadPoolExecutor(8) as pool:
         groups = (test_intent, test_gates, test_drc_audit, test_pcb_audit, test_assembly_prep, test_datasheet_lookup,
-                  test_gerber_audit, test_field_checks, test_netlist_rules, test_block_check, test_empty_input, test_validator)
+                  test_gerber_audit, test_field_checks, test_netlist_rules, test_block_check, test_board_graph, test_empty_input, test_validator)
         if args.only:
             groups = tuple(fn for fn in groups if fn.__name__ in args.only.split(","))
         jobs = []
