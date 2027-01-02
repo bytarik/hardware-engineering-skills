@@ -28,8 +28,8 @@ SMALL_FET = re.compile(r"SOT-?(?:23|323|363|523|723)|SC-?70", re.I)
 SUPPLY_PIN = re.compile(r"V\+|\+VS|VCC\w?|VDD\w*|VIN|VBAT|AVDD|AVCC")
 GROUND_PIN = re.compile(r"[ADP]?GND|VSS\w?|V-|-VS")
 MINUS = r"(?:^|[_/ ])-\d+(?:\.\d+)?V"  # -12V and AMP_-5V, but not LOAD-1 or CH_-1
-LIVE_NAME = re.compile(r"^(?!.*(?:SENS|DET|MON|GOOD|(?<!VDD_)(?<!VCC_)ADC|(?:^|_)(?:OK|EN|PG|FB|INT|ALERT|GND|VSS|RTN|COM|FLT|FAULT|SHDN)(?:$|_)))"
-                       r"(?:\+|-(?!B)|V(?:BUS|MOT|IN|BAT|CC|DD|M|SYS|PP|S)(?![A-Z])|\d+V|.*(?:NEG|VEE|" + MINUS + r"|\d+V\d*$|BAT\+))", re.I)  # a supply, positive or negative, by its name
+LIVE_NAME = re.compile(r"^(?!.*(?:SENS|DET|MON|GOOD|(?<!VDD_)(?<!VCC_)(?<!VDDA_)(?<!VCCA_)(?<!\dV\d_)(?<!\dV_)ADC|(?:^|[/_ -])(?:OK|EN|PG|FB|INT|ALERT|[ADPS]?GND[ADPS\d]*|[ADPS]?VSS[ADPS\d]*|RTN|COM|FLT|FAULT|SHDN)(?:$|[/_ -])))"
+                       r"(?:\+|-(?!B)|V(?:BUS|MOT|IN|BAT|CC|DD|M|SYS|PP|S)(?![A-Z])|V(?:DD|CC)A|\d+V|.*(?:NEG|VEE|" + MINUS + r"|\d+V\d*$|BAT\+))", re.I)  # a supply, positive or negative, by its name
 BOOT_PIN = re.compile(r"V?B(?:OO)?ST\d?|BOOST\d?|V?BST_(?:BK|[A-D1-4])|BOOT_?[A-D0-4]?|CB(?:OOT)?|BS")
 SWITCH_NODE = re.compile(r"(?:SW|LX|PH|PHASE|VSW)(?:_?[A-D1-4])?|SH_?[A-D1-4]")
 TVS = re.compile(r"(?:SMAJ|SMBJ|SMCJ|SMDJ|P6SMB|P4SMA|SMF)(\d+(?:\.\d+)?)C?A", re.I)
@@ -252,7 +252,7 @@ class Netlist:
         self.far_ground = {n for n, rows in self.net.items() if far(n, rows)}
         # Many makers deliver symbols whose pins are all "passive": there the names of the pins must tell which net is a supply.
         self.fed_by_name = {n for r in self.pins if self.is_a(r, "U") and not any(t.startswith("power") for *_, t in self.pins[r].values())
-                            for n, fn, _ in self.pins[r].values() if re.fullmatch(r"[ADP]?VCC\w?|[ADP]?VDD\w*|VCCIO|VIN_\d\w*|VBAT" + (r"|VIN|VOUT" if {"VIN", "VOUT"} <= {f for _, f, _ in self.pins[r].values()} and len(self.pins[r]) <= 8 or re.search(r"regulator|\bLDO\b|DC-?DC|converter|\bbuck|\bboost", self.about[r], re.I) and not re.search(r"\bADC\b|\bDAC\b|analog-to-|-to-analog", self.about[r], re.I) else ""), fn) and not n.startswith("unconnected") and not any(t.startswith("power") for *_, t in self.net[n])}
+                            for n, fn, _ in self.pins[r].values() if re.fullmatch(r"[ADP]?VCC\w?|[ADP]?VDD\w*|VCCIO|VIN_\d\w*|VBAT" + (r"|VIN|VOUT" if {"VIN", "VOUT"} <= {f for _, f, _ in self.pins[r].values()} and len(self.pins[r]) <= 8 or re.search(r"regulator|\bLDO\b|DC-?DC|converter|\bbuck|\bboost", self.about[r], re.I) and not re.search(r"\bADC\b|\bDAC\b|analog[- ]to[- ]|[- ]to[- ]analog", self.about[r], re.I) else ""), fn) and not n.startswith("unconnected") and not any(t.startswith("power") for *_, t in self.net[n])}
         if not self.raw_net or not self.all_value:
             raise Uncheckable(f"no components/pins in {path} (is this a KiCad XML netlist?)")
 
@@ -374,7 +374,7 @@ def check_fet_sides(d: Netlist):
             continue
         kind = fet_type(d, ref)
         minus = any(re.search(r"^-|NEG|VEE|" + MINUS, d.sheet_short(x), re.I) for x in (s, dr))  # below ground the sides change
-        series = any(d.is_a(r, "Q") and r != ref and f.startswith(("S", "D")) for r, _, f, _ in d.net[s])  # two in a row: the other one blocks
+        series = any(d.is_a(r, "Q") and r != ref and f.upper().startswith(("S", "D")) and {d.by_function(r, "S"), d.by_function(r, "D")} != {s, dr} for r, _, f, _ in d.net[s])  # two in a row: the other one blocks
         if minus:
             pass
         elif d.true_gnd(dr) and not d.is_gnd(s) and kind != "P":
@@ -385,7 +385,7 @@ def check_fet_sides(d: Netlist):
             pulled = lambda net: {x for r, *_ in d.net[net] if d.is_a(r, "R") for x in d.others(r, net) if d.is_supply(x)}
             if g in pulled(dr) and pulled(s) and g not in pulled(s):
                 yield "VIOLATION", "fet-reversed", ref, f"level shifter with its gate on {d.sheet_short(g)}: the source must be on the line that is pulled up to {d.sheet_short(g)}, and that is the drain ({d.sheet_short(dr)})"
-        series = series or any(d.is_a(r, "Q") and r != ref and f.startswith("D") and d.by_function(r, "G") == g for r, _, f, _ in d.net[dr])  # or drain to drain with one gate signal
+        series = series or any(d.is_a(r, "Q") and r != ref and f.upper().startswith("D") and d.by_function(r, "G") == g and d.by_function(r, "S") != s for r, _, f, _ in d.net[dr])  # or drain to drain with one gate signal
         near = [g] + [x for r, *_ in d.net[g] if d.is_a(r, "R") and (v := ohms(d.value[r])) is not None and v < 1000 and len(d.pins[r]) == 2 for x in d.others(r, g) if x not in (s, dr) and not d.is_gnd(x) and not d.is_supply(x)]
         ties = {(x, d.letter(r)) for n in near for r, *_ in d.net[n] if d.is_a(r, "(R|D)") and len(d.pins[r]) == 2 for x in d.others(r, n) if x in (s, dr)}
         tied = {x: {letter for y, letter in ties if y == x} for x, _ in ties}

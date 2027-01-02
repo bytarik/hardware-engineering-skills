@@ -212,7 +212,7 @@ class ComponentNode:
         for text in (self.value, *told):
             if m := re.search(r"(?<![\w.])(\d+(?:\.\d+)?)\s*V(?:DC)?(?![A-Za-z])", text.replace(",", "."), re.I):
                 return float(m[1])
-        if self.is_a("C") and (m := re.search(r"(?<![\w.])\d+(?:[.,]\d+)?\s*[pnuµμ]F?\s*[,;/ ]\s*(\d+(?:\.\d+)?)\s*V(?:DC)?\b", self.about, re.I)):
+        if self.is_a("C") and (m := re.search(r"(?<![\w.])\d+(?:[.,]\d+)?\s*[pnuµμ]F?\s*[,;/ ]\s*(\d+(?:\.\d+)?)\s*V(?:DC)?(?![A-Za-z])", self.about, re.I)):
             return float(m[1])  # many write "22u,50V" into the description and only "22u" into the value
         for k, v in self.fields.items():
             if re.fullmatch(r"\s*(rated\s*)?volt(age|s)?(\s*(rating|rated|max))?\s*", k, re.I) and re.fullmatch(r"\s*\d+(\.\d+)?\s*", v):
@@ -618,7 +618,7 @@ class BoardGraph:
         """The diode from ground to the switch node of a buck, whichever way it is drawn."""
         hit = self.coil_of(b) if b.get("type") == "buck" else None
         return next((t.ref for t in self.nets[hit[1]].terminals if self.nodes[t.ref].is_a("D") and any(self.is_gnd_net(n) for n in self.nodes[t.ref].other_nets(hit[1]))
-                     and not re.search(r"TVS|SM[ABCDF]J|SMF\d|zener|BZT|ESD", f"{self.nodes[t.ref].value} {self.nodes[t.ref].about}", re.I)), None) if hit else None
+                     and not re.search(r"\bTVS\b|SM[ABCDF]J|SMF\d|P[46]SM|1\.5KE|zener|BZ[TXV]|MMSZ|MMBZ|1N47|PESD|USBLC|SRV05|ESD[- ]?(diode|array|suppress|protection (diode|array))", f"{self.nodes[t.ref].value} {self.nodes[t.ref].about}", re.I)), None) if hit else None
 
     def pin_feeds(self) -> set[str]:
         """Nets on which a chip pin, no supply, feeds an LED."""
@@ -634,7 +634,8 @@ class BoardGraph:
         def drives(t: Any) -> bool:
             cn = self.nodes[t.ref]
             kind = t.kicad_type.split("+")[0]
-            return cn.is_a("U") and (kind in ("output", "bidirectional", "tri_state", "open_collector", "open_emitter") or kind in ("passive", "unspecified", "") and not re.search(r"ESD|TVS|USBLC|V(DD|CC|IN)", f"{cn.value} {cn.about} {t.fn}", re.I))
+            return cn.is_a("U") and (kind in ("output", "bidirectional", "tri_state", "open_collector", "open_emitter") or kind in ("passive", "unspecified", "") and not re.search(r"\b(ESD|TVS)\b|USBLC", f"{cn.value} {cn.about}", re.I)
+                                       and not re.search(r"(?:^|_)(?:[ADP]?V(?:DD|CC)|P?VIN|VBUS|VBAT)(?:$|\d|_)", t.fn, re.I))
 
         nets = find([str(b["in"]) for b in self.blocks if b.get("type") == "led" and b.get("in")]) - find([str(n) for n in [*self.supplies, *(b["out"] for b in self.blocks if b.get("out"))]])
         others = find([str(b["in"]) for b in self.blocks if b.get("type") != "led" and b.get("in")])
@@ -1459,7 +1460,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
             if len(non_gnd) == 1:
                 in_s = draft_net(non_gnd[0])
                 behind = {non_gnd[0]} | {g.resolve_net(x["out"]) for x in blocks if x.get("type") in ("series", "filter") and x["in"] == in_s}
-                guard = sorted({t.ref for n in behind for t in g.nets[n].terminals if g.nodes[t.ref].is_a("Q") or (g.nodes[t.ref].is_a("U") and (t.kicad_type.startswith("power_in") or re.fullmatch(r"(?!.*SENS)([ADP]?V(DD|CC)|P?V(M|IN|DRAIN|BAT|SUP|PP|BUS))\w*|VS(\+|[12AB])?", t.fn, re.I)))})
+                guard = sorted({t.ref for n in behind for t in g.nets[n].terminals if g.nodes[t.ref].is_a("Q") or (g.nodes[t.ref].is_a("U") and (t.kicad_type.startswith("power_in") or re.fullmatch(r"(?!.*(?:SENS|MON|MODE|_PG|_OK|_EN))([ADP]?V(DD|CC)|P?V(M|IN|DRAIN|BAT|SUP|PP|BUS))\w*|VS(\+|[12AB])?", t.fn, re.I)))})
                 blocks.append({"name": f"{ref} {cn.value}", "type": "clamp", "stage": "schematic", "part": ref, "in": in_s, "protects": guard})
                 nodes_spec[ref] = {"kind": "tvs", "source": "", "limits": _blank_limits("clamp"), "pin_specs": {}}
                 taken.add(ref)

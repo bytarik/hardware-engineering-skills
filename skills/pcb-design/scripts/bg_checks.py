@@ -1029,7 +1029,7 @@ def _buck_loss_w(
     free = g.freewheel(b) if p.get("rds_ls_mohm") is None else None
     if p.get("rds_ls_mohm") is None and not free:
         raise Uncheckable(f"{ic}: missing rds_ls_mohm")
-    vf = float(p.get("diode_vf_v") or g.nodes[free].limits.get("vf_v") or 0.5) if free else 0.0
+    vf = float(g.nodes[free].limits.get("vf_v") or p.get("diode_vf_v") or 0.5) if free else 0.0
     if free and not p.get("diode_vf_v") and not g.nodes[free].limits.get("vf_v"):
         g.assume(f"{free}:diode-0.5v", f"{free}: drops 0.5 V (vf_v)")
     diode_w = vf * i_out * (1.0 - duty)
@@ -1562,7 +1562,7 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 _limit_check(add, name, "inductor-sat", f"{coil_ref} peak vs I_sat", pk_total, float(q["isat_a"]), "A")
                 _limit_check(add, name, "inductor-rms", f"{coil_ref} RMS", math.sqrt(i_c * i_c + ripple * ripple / 12.0), float(q["irms_a"]), "A")
                 free = g.freewheel(b)
-                if free and (g.is_gnd_net(g.nodes[free].pin_net(r"K\d?|C") or "") or g.nodes[free].pin_net(r"A\d?") == coil_hit[1]):
+                if free and len(g.nodes[free].pins) == 2 and any(re.fullmatch(r"K|C|CATHODE", q.fn, re.I) and g.is_gnd_net(q.net) for q in g.nodes[free].pins.values()):
                     add("VIOLATION", name, "freewheel-reversed", f"{free} has its cathode on ground: it shorts the switch node each time the switch closes")
                 if p.get("rds_ls_mohm") is None and free:
                     fl = g.nodes[free].limits
@@ -1811,17 +1811,36 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
     in_series = {r for b in g.blocks if b.get("type") == "series" for r in g.twins(b)}
     is_gate = lambda t: g.nodes[t.ref].is_a("Q") and bool(re.fullmatch(r"G\d?|GATE\d?", t.fn, re.I))
 
-    def only_gate(net: str, ref: str, rv: float) -> bool:
-        """Behind this resistor lie gates, capacitors, clamps, a turn-off path, and pull resistors so large that no steady current matters."""
-        def harmless(t: Any) -> bool:
+    def gate_path(net: str, ref: str) -> float | None:
+        """Ohms of everything that pulls at a gate net beside this resistor (inf: nothing does), or None when the net is no gate net.
+
+        A gate takes no steady current, so the two voltage ranges at the ends of its resistor say nothing; a pull resistor behind it does."""
+        pulls = 0.0
+        if not any(is_gate(t) for t in g.nets[net].terminals):
+            return None
+        for t in g.nets[net].terminals:
             cn = g.nodes[t.ref]
             if t.ref == ref or cn.is_a("(C|D|TP)") or is_gate(t):
-                return True
-            if not cn.is_a("R"):
-                return False
-            behind = [q for x in cn.other_nets(net) for q in g.nets[x].terminals if q.ref != t.ref]
-            return (ohms(cn.value) or 0.0) >= 20 * rv or bool(behind) and all(g.nodes[q.ref].is_a("D") for q in behind)
-        return any(is_gate(t) for t in g.nets[net].terminals) and all(harmless(t) for t in g.nets[net].terminals)
+                continue
+            if not cn.is_a("R") or not (v := ohms(cn.value)):
+                return None
+            if not any(only_diodes(x, t.ref) for x in cn.other_nets(net)):
+                pulls += 1.0 / v
+        return 1.0 / pulls if pulls else math.inf
+
+    def only_diodes(net: str, ref: str) -> bool:
+        rest = [g.nodes[t.ref] for t in g.nets[net].terminals if t.ref != ref]
+        return any(cn.is_a("D") for cn in rest) and all(cn.is_a("(D|TP)") for cn in rest)
+
+    def turn_off_path(ref: str, ends: list[str]) -> bool:
+        """A resistor in series with a diode, side by side with the gate resistor: it carries the turn-off pulse and nothing else."""
+        linked = lambda a, b: any(g.nodes[t.ref].is_a("R") and t.ref != ref and b in g.nodes[t.ref].other_nets(a) for t in g.nets[a].terminals)
+        for mid, other in (ends, ends[::-1]):
+            if only_diodes(mid, ref):
+                far = {x for t in g.nets[mid].terminals if g.nodes[t.ref].is_a("D") for x in g.nodes[t.ref].other_nets(mid)}
+                if any(linked(other, x) and any(is_gate(t) for n in (other, x) for t in g.nets[n].terminals) for x in far):
+                    return True
+        return False
 
     for ref, cn in sorted(g.nodes.items()):
         if allowed_refs is not None and ref not in allowed_refs:
@@ -1835,7 +1854,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
             ends = cn.ends
             if not rv:
                 continue
-            if any(only_gate(e, ref, rv) for e in ends):
+            behind = next((v for e in ends if (v := gate_path(e, ref)) is not None), None)
+            if behind == math.inf or turn_off_path(ref, ends):
                 res_checked += 1
                 continue  # in series with a gate: only charging pulses flow, two voltage ranges say nothing about them
             if cn.limits.get("i_rms_a") is not None and (size_m or cn.limits.get("p_max_w")):
@@ -1855,7 +1875,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
             if ends[0] == ends[1] or ends[0] not in v_hi_map or ends[1] not in v_hi_map:
                 continue
             if not size_m and not cn.limits.get("p_max_w"):
-                if (v_hi_map[ends[0]] - v_lo_map[ends[1]]) ** 2 / rv > 0.05 or (v_hi_map[ends[1]] - v_lo_map[ends[0]]) ** 2 / rv > 0.05:
+                share = 1.0 if behind is None else rv / (rv + behind)
+                if max(abs(v_hi_map[ends[0]] - v_lo_map[ends[1]]), abs(v_hi_map[ends[1]] - v_lo_map[ends[0]])) ** 2 * share ** 2 / rv > 0.05:
                     bare_res.append(f"{ref} ({cn.value})")
                 continue
             res_checked += 1
@@ -1868,6 +1889,8 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                 dv = max(abs(v_hi_map[ends[0]] - v_lo_map[ends[1]]), abs(v_hi_map[ends[1]] - v_lo_map[ends[0]]))
                 if not any(g.is_gnd_net(x) for x in ends) and (ridden := g.ride_dv(*ends)) is not None:
                     dv = ridden  # gate and source of an upper transistor move together
+            if behind is not None:
+                dv *= rv / (rv + behind)
             size = size_m[1] if size_m else "no chip size"
             p_max, v_max = CHIP_RESISTOR[size] if size_m else (0.0, math.inf)
             if "@" in ref:  # one element of a pack: a 4 x 0603 pack is rated 62.5 mW each, its neighbours heat it
