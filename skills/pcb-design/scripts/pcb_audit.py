@@ -874,11 +874,25 @@ def cmd_proximity(args: argparse.Namespace) -> int:
     return 1 if fails else (2 if missing else 0)
 
 
+WASHER_OD = {2.0: 5.0, 2.5: 6.0, 3.0: 7.0, 4.0: 9.0, 5.0: 10.0, 6.0: 12.0, 8.0: 16.0}  # ISO 7089, mm
+
+
+def _washer_radius(hole: Footprint) -> float:
+    """Radius under a plain washer plus 0.5 mm for play, from the screw size in the footprint name; 5 mm (M4) when it does not tell."""
+    if m := re.search(r"(?<![A-Za-z0-9])M(\d(?:\.\d)?)(?![\d.]*mm)", hole.lib_id):
+        size = float(m[1])
+    elif m := re.search(r"(\d+(?:\.\d+)?)mm", hole.lib_id):
+        size = max((k for k in WASHER_OD if k < float(m[1])), default=2.0)
+    else:
+        return 5.0
+    return WASHER_OD[min(WASHER_OD, key=lambda k: abs(k - size))] / 2.0 + 0.5
+
+
 def cmd_mounting_holes(args: argparse.Namespace) -> int:
     pcb_p = Path(args.board)
     if not pcb_p.is_file():
         return _err(f"PCB not found: {pcb_p}")
-    if args.radius_mm <= 0:
+    if args.radius_mm is not None and args.radius_mm <= 0:
         return _err("--radius-mm must be > 0.")
     try:
         board = load_board(pcb_p, load_outer_zones=True)
@@ -909,23 +923,25 @@ def cmd_mounting_holes(args: argparse.Namespace) -> int:
 
     outer = ("F.Cu", "B.Cu")
     violations: dict[tuple[str, str, str], float] = {}
+    keep: dict[str, float] = {}
 
     for h in holes:
         hx, hy = h.fx, h.fy
+        radius = keep[h.ref] = args.radius_mm if args.radius_mm is not None else _washer_radius(h)
         hole_net = next((p.net for p in h.pads if p.net), "")
         for s in board.segments:
             if s.layer not in outer or not _is_foreign_net(s.net, hole_net):
                 continue
             d, _ = _pt_seg_dist(hx, hy, s.x1, s.y1, s.x2, s.y2)
             clearance = d - s.width * 0.5
-            if clearance < args.radius_mm:
+            if clearance < radius:
                 key = (h.ref, s.layer, s.net)
                 violations[key] = min(violations.get(key, 1e9), max(0.0, clearance))
         for v in board.vias:
             if not _is_foreign_net(v.net, hole_net):
                 continue
             clearance = math.hypot(hx - v.x, hy - v.y) - v.size * 0.5
-            if clearance < args.radius_mm:
+            if clearance < radius:
                 for lyr in outer:
                     key = (h.ref, lyr, v.net)
                     violations[key] = min(violations.get(key, 1e9), max(0.0, clearance))
@@ -939,7 +955,7 @@ def cmd_mounting_holes(args: argparse.Namespace) -> int:
                 if not hit_outer:
                     continue
                 clearance = _pt_rot_rect_dist(hx, hy, p)
-                if clearance < args.radius_mm:
+                if clearance < radius:
                     for lyr in hit_outer:
                         key = (h.ref, lyr, p.net)
                         violations[key] = min(violations.get(key, 1e9), max(0.0, clearance))
@@ -960,15 +976,20 @@ def cmd_mounting_holes(args: argparse.Namespace) -> int:
                         d, _ = _pt_seg_dist(hx, hy, p1[0], p1[1], p2[0], p2[1])
                         if d < clearance:
                             clearance = d
-                if clearance < args.radius_mm:
+                if clearance < radius:
                     key = (h.ref, lyr, z.net)
                     violations[key] = min(violations.get(key, 1e9), max(0.0, clearance))
 
+    near = 0
     for (href, lyr, net), mm_val in sorted(violations.items()):
         side = "top" if lyr == "F.Cu" else "bottom"
-        print(f"UNDER-WASHER {href} {side} {net} {mm_val:.2f} mm (< {args.radius_mm:.2f} mm)")
-    print(f"MOUNTING HOLES: {len(holes)} holes | radius {args.radius_mm:.2f} mm | copper violations: {len(violations)}")
-    return 1 if violations else 0
+        if args.radius_mm is None and (mm_val >= keep[href] - 0.5 or _is_ground(net, board)):  # play of the screw, or ground under the head
+            near += 1
+            print(f"REVIEW {href} {side} {net} {mm_val:.2f} mm " + ("lies under the washer: fine only if the screw may be grounded" if mm_val < keep[href] - 0.5 else "is beside the washer, which can sit 0.5 mm off centre"))
+            continue
+        print(f"UNDER-WASHER {href} {side} {net} {mm_val:.2f} mm (< {keep[href]:.2f} mm)")
+    print(f"MOUNTING HOLES: {len(holes)} holes | radius {"/".join(f"{r:.2f}" for r in sorted(set(keep.values())))} mm | copper violations: {len(violations) - near}")
+    return 1 if len(violations) > near else 0
 
 
 def cmd_density(args: argparse.Namespace) -> int:
@@ -1872,7 +1893,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_v = sub.add_parser("mounting-holes", help="Check outer-layer foreign copper under mounting holes/washers.")
     p_v.add_argument("board", help=".kicad_pcb")
-    p_v.add_argument("--radius-mm", type=float, default=5.0, help="Copper-free radius (default 5.0 mm)")
+    p_v.add_argument("--radius-mm", type=float, help="Copper-free radius (default: washer of the screw size in the footprint name + 0.5 mm, else 5 mm)")
     p_v.add_argument("--hole-prefix", default="H", help="Mounting hole ref prefix (default H)")
     p_v.add_argument("--allow-no-holes", action="store_true", help="Warn instead of failing if no holes exist")
     p_v.set_defaults(func=cmd_mounting_holes)

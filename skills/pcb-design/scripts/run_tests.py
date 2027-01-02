@@ -448,6 +448,13 @@ def test_pcb_audit(d: Path) -> list[tuple[str, bool]]:
 """,
         encoding="utf-8",
     )
+    def screw(lib: str) -> tuple[int, bool]:
+        text = pcb_hole_f.read_text(encoding="utf-8")
+        f = d / f"screw_{lib}.kicad_pcb"
+        f.write_text(re.sub(r'\(footprint "[^"]*"', f'(footprint "X:{lib}"', text), encoding="utf-8")
+        c, o, _ = run("pcb_audit.py", "mounting-holes", str(f))
+        return c, "SIG 4.20 mm" in o
+
     y_pf = jw("y_pf.json", {"rules": [{"a": "C1.1", "b": "U1.VDD", "max_mm": 2.0}]})
     r_in = jw("r_in.json", [{"net": "+3V3", "a": "U1.3", "b": "L1.2", "current_a": 1.0, "max_drop_mv": 50.0}])
 
@@ -463,6 +470,8 @@ def test_pcb_audit(d: Path) -> list[tuple[str, bool]]:
         ("pcb_audit: mounting-holes unfilled outer zone rc=2", chk(2, "Unfilled outer-layer zone", "mounting-holes", str(pcb_zone_unfilled), "--radius-mm", "5.0")),
         ("pcb_audit: mounting-holes arc track under washer caught", chk(1, "UNDER-WASHER H1 top SIG", "mounting-holes", str(pcb_arc_trace), "--radius-mm", "5.0")),
         ("pcb_audit: mounting-holes B.Cu foreign pad", chk(1, "UNDER-WASHER H1 bottom GND", "mounting-holes", str(pcb_hole_b), "--radius-mm", "5.0")),
+        ("pcb_audit: mounting-holes takes the washer of the screw: a track 4.2 mm from the centre is under none of M3 (3.5 + 0.5), beside M4 (4.5 + 0.5), under M6 (6 + 0.5)",
+         [screw(x) for x in ("MountingHole_3.2mm_M3", "MountingHole_4.3mm_M4", "MountingHole_6.4mm_M6", "MountingHole_3.2mm", "MyHole")] == [(0, False), (1, True), (1, True), (0, False), (1, True)]),
         ("pcb_audit: mounting-holes same net allowed", chk(0, "copper violations: 0", "mounting-holes", str(pcb_hole_same), "--radius-mm", "5.0")),
         ("pcb_audit: density clean board", chk(0, "out-of-board: 0", "density", str(pcb_main))),
         ("pcb_audit: density ignores unfilled outer zone", chk(0, "out-of-board: 0", "density", str(pcb_zone_unfilled))),
@@ -1269,6 +1278,8 @@ def test_empty_input(d: Path) -> list[tuple[str, bool]]:
         "gate_state.py": {"verify-evidence": [str(project)], "verify-manifest": [str(project)], "manifest": [str(project), "--rev", "0.1", "--files", bom, "--strict"], "init": None, "status": None, "record": None, "invalidate": None},
         "netlist_rules.py": {"": [net]}, "intent_check.py": {"": [w("intent.json", '{"must_connect": [], "must_not_connect": [], "must_be_open": []}'), net]},
         "copper_solver.py": {"": [pcb, rules, "--outer-oz", "1", "--inner-oz", "1"]}, "run_checks.py": {"": [w("checks.json", '{"checks": []}')]},
+        "project_scan.py": {"": [str(project)]},
+        "ledger.py": {"draft": [w("e0l.xml", "<export/>"), "--out", str(d / "l.json")], "check": [w("l0.json", '{"parts": {}}'), net], "diff": [w("e1l.xml", "<export/>"), net]},
     }
     not_checks = {"pcb_calc.py", "datasheet_lookup.py", "validate_skill.py", "run_tests.py", "bg_checks.py", "bg_physics.py", "bg_postlayout.py"}
     out = [("empty input: every script is either listed here or declared not to be a check", {p.name for p in S.glob("*.py")} == set(cases) | not_checks)]
@@ -1280,6 +1291,151 @@ def test_empty_input(d: Path) -> list[tuple[str, bool]]:
                 c, o, e = run(script, *([name] if name else []), *a)
                 out.append((f"empty input is not clean: {script} {name}".rstrip(), c in (1, 2) and "Traceback" not in e and "usage:" not in e))
     return out
+
+
+def test_project_scan(d: Path) -> list[tuple[str, bool]]:
+    """Whole project folders, written here: reused, missing, looping, and orphaned sheets, two boards, switched-off rules."""
+    prop = lambda k, v: f'(property "{k}" "{v}" (at 0 0 0))'
+
+    def sym(ref: str, value: str, uid: str, paths: dict[str, str] | None = None, fp: str = "L:F", dnp: str = "no", sheet: str = "http://x/a.pdf", unit: int = 1) -> str:
+        inst = "(instances (project \"p\" " + " ".join(f'(path "{p}" (reference "{n}") (unit {unit}))' for p, n in (paths or {"/r": ref}).items()) + "))"
+        return f'(symbol (lib_id "L:{ref[0]}") (at 1 1 0) (unit {unit}) (in_bom yes) (on_board yes) (dnp {dnp}) (uuid "{uid}") {prop("Reference", ref)} {prop("Value", value)} {prop("Footprint", fp)} {prop("Datasheet", sheet)} {inst})'
+
+    sub = lambda name, file, uid: f'(sheet (at 1 1) (size 9 9) (uuid "{uid}") {prop("Sheetname", name)} {prop("Sheetfile", file)})'
+    sch = lambda *body, uid="r": f'(kicad_sch (version 20250114) (generator "eeschema") (uuid "{uid}") (paper "A4") ' + " ".join(body) + ")"
+    part = lambda ref, value, fp="L:F", attr="": f'(footprint "{fp}" (layer "F.Cu") (at 9 9) {prop("Reference", ref)} {prop("Value", value)} {f"(attr {attr})" if attr else ""} (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))'
+    stack = '(setup (stackup (layer "F.Cu" (type "copper") (thickness 0.07)) (layer "B.Cu" (type "copper") (thickness 0.07))))'
+    pcb = lambda *body, setup=stack: '(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) ' + setup + " " + " ".join(body) + ")"
+
+    def pro(hole: float = 0.25, ignored: tuple = (), exclusions: int = 0) -> str:
+        return json.dumps({"board": {"design_settings": {"rules": {"min_hole_clearance": hole, "min_copper_edge_clearance": 0.3}, "rule_severities": {k: "ignore" for k in ignored}, "drc_exclusions": ["x"] * exclusions}},
+                           "net_settings": {"classes": [{"name": "Default", "clearance": 0.2}]}, "erc": {"rule_severities": {}, "erc_exclusions": []}})
+
+    def folder(name: str, files: dict[str, str]) -> str:
+        for f, text in files.items():
+            (d / name / f).parent.mkdir(parents=True, exist_ok=True)
+            (d / name / f).write_text(text, encoding="utf-8")
+        return str(d / name)
+
+    def scan(name: str, files: dict[str, str], *a: str) -> tuple[int, str]:
+        c, o, e = run("project_scan.py", folder(name, files), *a)
+        return (c, o) if "Traceback" not in e else (99, e)
+
+    def strict(name: str, project: str) -> tuple | None:
+        from run_checks import strict_copy
+        src = Path(folder(name, {"m.kicad_pro": project, "m.kicad_pcb": "x"}))
+        got = strict_copy(src / "m.kicad_pcb", src / "copy")
+        if got is None:
+            return None
+        ds = json.loads(got.with_suffix(".kicad_pro").read_text(encoding="utf-8"))["board"]["design_settings"]
+        return ds["rules"]["min_hole_clearance"], ds["rule_severities"]["shorting_items"], ds["rule_severities"]["silk_overlap"], len(ds["drc_exclusions"]), (src / "m.kicad_pro").read_text(encoding="utf-8") == project
+
+    leaf = sch(sym("R1", "10k", "u1", {"/r/s1": "R101", "/r/s2": "R201"}), uid="leaf")
+    top = sch(sub("A", "sub/ch.kicad_sch", "s1"), sub("B", "sub/ch.kicad_sch", "s2"), sym("U1", "CHIP", "u9"), '(text "Copper 70um" (at 1 1 0))')
+    good = {"m.kicad_sch": top, "sub/ch.kicad_sch": leaf, "m.kicad_pro": pro(), "m.kicad_pcb": pcb(part("R101", "10k"), part("R201", "10k"), part("U1", "CHIP"))}
+    clean = scan("clean", good, "--out", str(d / "in.json"), "--md", str(d / "in.md"))
+    report = json.loads((d / "in.json").read_text(encoding="utf-8"))
+    for e in report["reading_list"]:
+        e.update(read=True, notes="seen")
+    (d / "in.json").write_text(json.dumps(report), encoding="utf-8")
+    all_read = scan("clean", {}, "--out", str(d / "in.json"), "--require-read")
+    again = scan("clean", {"sub/ch.kicad_sch": leaf.replace("10k", "12k"), "m.kicad_pcb": good["m.kicad_pcb"].replace("10k", "12k")}, "--out", str(d / "in.json"), "--require-read")
+    kept = {e["path"]: e for e in json.loads((d / "in.json").read_text(encoding="utf-8"))["reading_list"]}
+    (d / "other.json").write_text('{"mine": 1}', encoding="utf-8")
+    swap = lambda **k: {**good, **{{"sch": "m.kicad_sch", "pcb": "m.kicad_pcb", "pro": "m.kicad_pro"}[x]: v for x, v in k.items()}}
+    xml = '<export><components><comp ref="R101"><value>10k</value><footprint>L:F</footprint></comp><comp ref="R201"><value>VAL</value><footprint>L:F</footprint></comp><comp ref="U1"><value>CHIP</value><footprint>L:F</footprint></comp></components><nets/></export>'
+    two = {**{f"a/{k}": v for k, v in good.items()}, **{f"b/{k}": v for k, v in good.items()}}
+    v6 = sch(sub("A", "sub/ch.kicad_sch", "s1"), '(symbol_instances (path "/s1/u1" (reference "R7") (unit 1) (value "10k") (footprint "")))')
+    flat = re.sub(r"\(instances .*?\)\)\)\)", "", leaf)
+    has = lambda got, rc, *needles: got[0] == rc and all(n in got[1] for n in needles)
+    return [
+        ("project scan: one sheet used twice gives two parts with their own numbers, and a folder that fits together is clean", has(clean, 0, "2 layers, 3 parts", "/A  sub/ch.kicad_sch  1 parts", "/B  sub/ch.kicad_sch", "0 contradiction(s), 0 gap(s), 0 to review")),
+        ("project scan: every sheet, board, and note is on the reading list; read marks survive until the file changes", all_read[0] == 0 and again[0] == 2 and "changed since it was read" in again[1]
+         and kept["m.kicad_sch"]["read"] and not kept["sub/ch.kicad_sch"]["read"] and kept["sub/ch.kicad_sch"]["notes"] == "seen" and "- [ ]" in (d / "in.md").read_text(encoding="utf-8")),
+        ("project scan: a file that is not its own report is not overwritten", scan("clean", {}, "--out", str(d / "other.json"))[0] == 2 and (d / "other.json").read_text(encoding="utf-8") == '{"mine": 1}'),
+        ("project scan: a missing sheet and a sheet inside itself are contradictions, an orphaned one is a question",
+         has(scan("gone", {**good, "m.kicad_sch": sch(sub("A", "nope.kicad_sch", "s1")), "m.kicad_pcb": pcb()}), 1, "[sheet-missing]", "[sheet-unused] sub/ch.kicad_sch")
+         and has(scan("loop", {**good, "m.kicad_sch": sch(sub("A", "m.kicad_sch", "s1")), "m.kicad_pcb": pcb()}), 1, "[sheet-loop]")),
+        ("project scan: a part missing on the board, one too many, another value, another footprint, and another do-not-fit mark",
+         has(scan("par1", swap(pcb=pcb(part("R101", "10k"), part("U1", "CHIP"), part("C5", "1u")))), 1, "[parts-missing]", "R201", "[parts-extra]", "C5")
+         and has(scan("par2", swap(pcb=pcb(part("R101", "47"), part("R201", "10k", "L:G"), part("U1", "CHIP", attr="smd dnp")))), 1, "R101 (10k / 47)", "R201 (L:F / L:G)", "[dnp-differs]")),
+        ("project scan: 47uF and 47u are the same value, 47 and 51 are not", (lambda m: m.same_value("47µF", "47u") and m.same_value("100 nF", "100n") and m.same_value("4k7", "4K7") and not m.same_value("47", "51") and not m.same_value("10p", "10u"))(__import__("project_scan"))),
+        ("project scan: copper-to-hole test at 0 or at an odd 0.191 mm, hidden findings, and an ignored short are named, a silk rule is not",
+         has(scan("r0", swap(pro=pro(0.0))), 0, "min_hole_clearance) is 0, so DRC does not test it") and has(scan("r1", swap(pro=pro(0.191, ("shorting_items", "silk_overlap"), 2))), 0, "0.191 mm", "lowered until DRC is quiet", "DRC ignores shorting_items", "2 DRC finding(s) are hidden")
+         and "silk_overlap" not in scan("r1", {})[1] and "weak-rule" not in clean[1]),
+        ("project scan: copper thickness written on the board is compared with the stackup (70 um fits, 35 um does not)",
+         "copper-note" not in clean[1] and has(scan("cu", swap(pcb=good["m.kicad_pcb"][:-1] + '(gr_text "inner layers 35um" (at 1 1)))')), 0, "[copper-note]", "says 35 um") and has(scan("ns", swap(pcb=good["m.kicad_pcb"].replace(stack, ""))), 2, "[no-stackup]")),
+        ("project scan: two boards must be chosen, a backup is not a board to review", has(scan("two", two), 2, "[which-board]", "2 boards could be meant") and has(scan("two", {}, "--board", "a/m.kicad_pcb"), 0, "REVIEWED a/m.kicad_pcb")
+         and has(scan("two", {}, "--all-boards"), 0, "REVIEWED b/m.kicad_pcb") and has(scan("bak", {**good, **{f"old/{k}": v for k, v in good.items()}}), 0, "old/m.kicad_pcb: archive") and scan("two", {}, "--board", "a/x.kicad_pcb")[0] == 2),
+        ("project scan: a netlist and a parts list from another day are noticed", has(scan("xml1", {**good, "net.xml": xml.replace("VAL", "22k")}), 1, "[value-differs] net.xml") and "net.xml:" not in scan("xml2", {**good, "net.xml": xml.replace("VAL", "10k")})[1]
+         and has(scan("bom", {**good, "bom.csv": "Designator,Comment\nR101,10k\nU1,CHIP\nR9,1k\n"}), 0, "[table-differs] bom.csv", "R201", "R9")),
+        ("project scan: unnumbered and doubled parts, a broken file, and a lock", has(scan("q", swap(sch=sch(sym("R?", "1k", "a1"), sym("U1", "A", "a2"), sym("U1", "B", "a3")), pcb=pcb(part("U1", "A")))), 1, "[unannotated]", "[duplicate-reference]")
+         and "duplicate-reference" not in scan("units", swap(sch=sch(sym("U1", "A", "a2"), sym("U1", "A", "a3", unit=2)), pcb=pcb(part("U1", "A"))))[1]
+         and has(scan("cut", swap(sch=top[: len(top) // 2])), 2, "[unreadable]") and has(scan("lck", {**good, "~m.kicad_pcb.lck": "{}"}), 0, "[open-in-kicad]")),
+        ("project scan: numbers of a KiCad 6 project come from its root sheet", "R7" in json.dumps(json.loads((scan("v6", {"m.kicad_sch": v6, "sub/ch.kicad_sch": flat, "m.kicad_pro": pro(), "m.kicad_pcb": pcb(part("R7", "10k"))}, "--out", str(d / "v6.json")), (d / "v6.json").read_text(encoding="utf-8"))[1])["boards"][0]["part_list"])),
+        ("one command: the strict copy turns lowered, ignored, and hidden rules back on and leaves the project alone; an untouched project needs none", strict("s1", pro(0.0, ("shorting_items", "silk_overlap"), 2)) == (0.2, "error", "ignore", 0, True) and strict("s2", pro()) is None),
+        ("one command: a folder is checked without a config, and what nobody checked is named", (lambda got: got[0] in (0, 1, 2) and "files" in got[1] and "NOT CHECKED voltages, currents" in got[1] and "NOT CHECKED pins against" in got[1] and "Traceback" not in got[2])(run("run_checks.py", folder("one", good)))
+         and "2 boards could be meant" in run("run_checks.py", str(d / "two"))[1]),
+    ]
+
+
+def test_ledger(d: Path) -> list[tuple[str, bool]]:
+    """Pins that stay open, quotes that are not in the datasheet, and changes nobody planned."""
+    def net(name: str, parts: dict[str, str], nets: dict[str, str]) -> str:
+        body = "".join(f'<comp ref="{k}"><value>{v.split("@")[0]}</value><footprint>F</footprint><tstamps>{(v.split("@") + [k])[1]}</tstamps></comp>' for k, v in parts.items())
+        rows = "".join(f'<net name="{n}">' + "".join(f'<node ref="{t.split(":")[0].split(".")[0]}" pin="{t.split(":")[0].split(".")[1]}" pinfunction="{(t.split(":") + [""])[1]}"/>' for t in pins.split()) + "</net>" for n, pins in nets.items())
+        (d / f"{name}.xml").write_text(f"<export><components>{body}</components><nets>{rows}</nets></export>", encoding="utf-8")
+        return str(d / f"{name}.xml")
+
+    def go(*a: str) -> tuple[int, str]:
+        c, o, e = run("ledger.py", *a)
+        return (c, o) if "Traceback" not in e else (99, e)
+
+    parts = {"U1": "REG", "R1": "10k", "R2": "1k", "C1": "1u", "Q1": "FET", "Q2": "FET", "R3": "10", "R4": "10"}
+    nets = {"VIN": "U1.1:VIN C1.1 R1.1", "EN": "U1.2:EN R1.2", "GND": "U1.3:GND C1.2 R2.2", "OUT": "U1.4:OUT R2.1", "G1": "Q1.1:G R3.1", "G2": "Q2.1:G R4.1", "D1": "Q1.2:D", "D2": "Q2.2:D", "DRV": "R3.2 R4.2"}
+    base = net("base", parts, nets)
+    led = str(d / "led.json")
+    start = go("draft", base, "--out", led)
+    untouched, second = go("check", led, base), go("draft", base, "--out", led)
+    texts = d / "texts"
+    texts.mkdir()
+    (texts / "REG.txt").write_text("Absolute maximum\nVIN  –0.3 to 42 V\nEN rising threshold   1.25 V typical", encoding="utf-8")
+
+    def filled(change=lambda p: None) -> str:
+        data = json.loads((d / "led.json").read_text(encoding="utf-8"))
+        for e in data["parts"].values():
+            for p in e["pins"].values():
+                p.update(status="ok", rule="as the datasheet asks")
+        data["parts"]["U1"]["pins"]["2"].update(quote="EN rising threshold 1.25V", page=6)
+        data["parts"]["U1"]["facts"] = [{"name": "vin_max", "value": 42, "page": 4, "quote": "VIN -0.3 to 42 V"}]
+        change(data["parts"])
+        (d / "f.json").write_text(json.dumps(data), encoding="utf-8")
+        return str(d / "f.json")
+
+    chk = lambda change=lambda p: None, xml=base, *a: go("check", filled(change), xml, "--texts", str(texts), *a)
+    graph = lambda v: (d / "g.json").write_text(json.dumps({"nodes": {"U1": {"limits": {"vin_max": v, "iout_max": 1}}}}), encoding="utf-8") and str(d / "g.json")
+    other_r = net("r1", {**parts, "R1": "100k"}, nets)
+    moved = net("moved", parts, {**nets, "VIN": "U1.1:VIN C1.1", "EN": "U1.2:EN", "OUT": "U1.4:OUT R2.1 R1.1", "X": "R1.2"})
+    renamed = net("ren", {**{k: v for k, v in parts.items() if k != "R1"}, "R9": "10k@R1"}, {**{k: v.replace("R1.", "R9.") for k, v in nets.items() if k != "OUT"}, "VOUT": nets["OUT"]})
+    plan = lambda *items: (d / "plan.json").write_text(json.dumps({"changes": [{"id": str(k + 1), "why": "x", **i} for k, i in enumerate(items)]}), encoding="utf-8") and str(d / "plan.json")
+    has = lambda got, rc, *needles: got[0] == rc and all(n in got[1] for n in needles)
+    return [
+        ("ledger: a new ledger holds every pin of every chip and transistor and is open, and it is never overwritten", has(start, 0, "3 part(s), 8 pin(s)") and has(untouched, 2, "U1 (REG): 4 of 4 pin(s) not read") and second[0] == 2),
+        ("ledger: read pins with reasons and quotes that are in the text are complete", has(chk(), 0, "2 quote(s) found", "8 of 8 pin(s) read")),
+        ("ledger: one unread pin, one without a reason, one wrong pin", has(chk(lambda p: p["U1"]["pins"]["4"].update(status="open")), 2, "1 of 4 pin(s) not read: 4 (OUT)") and has(chk(lambda p: p["U1"]["pins"]["4"].update(rule=" ")), 2, "[no-reason]")
+         and has(chk(lambda p: p["U1"]["pins"]["4"].update(status="wrong", rule="needs 10 uF")), 1, "[wrong-pin] U1.4 (OUT) on OUT: needs 10 uF")),
+        ("ledger: an invented quote and a number that is not in its quote are violations", has(chk(lambda p: p["U1"]["pins"]["2"].update(quote="EN threshold 2.0 V")), 1, "[false-quote]") and has(chk(lambda p: p["U1"]["facts"][0].update(value=65)), 1, "[fact-not-in-quote]")
+         and has(chk(lambda p: p["U1"]["facts"][0].update(quote="VIN up to 42 V")), 1, "[false-quote]") and has(go("check", filled(), base), 0, "[quotes-not-checked] 2 quote(s)")),
+        ("ledger: a quote may skip words with '...' but not change their order", has(chk(lambda p: p["U1"]["pins"]["2"].update(quote="EN rising ... 1.25 V")), 0) and has(chk(lambda p: p["U1"]["pins"]["2"].update(quote="1.25 V ... EN rising")), 1, "[false-quote]")),
+        ("ledger: a resistor that changed beside a pin opens that pin again, and only the pins it touches", has(chk(xml=other_r), 2, "[pins-changed] U1", "R1.2=100k") and "4 (OUT)" not in chk(xml=other_r)[1]),
+        ("ledger: same_as holds for two FETs with equal parts around them, and breaks with another gate resistor",
+         has(chk(lambda p: p["Q2"].update(same_as="Q1")), 0) and has(chk(lambda p: p["Q2"].update(same_as="Q1"), net("r4", {**parts, "R4": "100"}, nets)), 1, "[same-as] Q2 is not wired like Q1", "R=100") and has(chk(lambda p: p["Q2"].update(same_as="U1")), 1, "different parts")),
+        ("ledger: a limit in the board graph that differs from its quoted fact is a violation, one without a fact is counted", has(chk(lambda p: None, base, "--graph", graph(60)), 1, "calculates with 60, the quoted fact is 42") and has(chk(lambda p: None, base, "--graph", graph(42)), 0, "1 of 2 limits", "U1.iout_max")),
+        ("ledger diff: nothing changed, and a new net name or part number is no change", has(go("diff", base, base), 0, "0 change(s)") and has(go("diff", base, renamed), 0, "R1 is now R9", "net OUT is now VOUT, same pins", "0 change(s)")),
+        ("ledger diff: another value and a moved resistor are found pin by pin", has(go("diff", base, other_r), 2, "R1 value: 10k -> 100k") and has(go("diff", base, moved), 2, "R1.1 (-) moved from VIN to OUT", "R1.2 (-) moved from EN to X")),
+        ("ledger diff: every change needs a plan and every plan its change", has(go("diff", base, other_r, "--plan", plan({"parts": ["R1"]})), 0, "[planned]") and has(go("diff", base, other_r, "--plan", plan({"parts": ["R2"]})), 1, "[unplanned] R1 value", "[not-done] planned change 1")
+         and has(go("diff", base, moved, "--plan", plan({"pins": ["R1.*"]})), 0) and go("diff", base, moved, "--plan", plan({"pins": ["R1.1"], "why": ""}))[0] == 2),
+    ]
 
 
 def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
@@ -1305,6 +1461,12 @@ def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
     def chk(rc_exp: int, needle: str, *a: str) -> bool:
         c, o, e = run("netlist_rules.py", *a)
         return c == rc_exp and needle in o + e and "Traceback" not in e
+
+    def pinout(order: str, package: str) -> tuple[int, str]:
+        f = Path(net(f"pin{order}{package}", {"Q1": "X", "J1": "x"}, {f"N{k}": f"Q1.{k}/{fn} J1.{k}" for k, fn in enumerate(order, 1)}))
+        f.write_text(f.read_text(encoding="utf-8").replace("Package_SO:SOIC-8", f"Package_TO:{package}"), encoding="utf-8")
+        c, o, _ = run("netlist_rules.py", str(f))
+        return c, next((t for t in ("pad 2 is the tab", "pad 3 of a three-pin SOT-23") if t in o), "")
 
     rails = d / "nr_rails.json"
     rails.write_text(json.dumps({"VBUS": [0, 60], "\\+3V3": [0, 3.6]}), encoding="utf-8")
@@ -1333,6 +1495,8 @@ def test_netlist_rules(d: Path) -> list[tuple[str, bool]]:
         ("rules: correct low-side switch is clean", chk(0, "0 violations", ok) and "REVIEW" not in run("netlist_rules.py", ok)[1]),
         ("rules: coverage is stated without rails", chk(0, "voltage limits NOT checked", ok)),
         ("rules: reversed flyback diode", chk(1, "[flyback-reversed] D1", net("fly", *low_side("2/A", "1/K")))),
+        ("rules: the tab of a SOT-223 transistor is its drain, pad 3 of a SOT-23 nearly always too", pinout("GSD", "SOT-223-3_TabPin2") == (1, "pad 2 is the tab") and pinout("GDS", "SOT-223-3_TabPin2") == (0, "") and pinout("GDS", "SOT-23") == (0, "pad 3 of a three-pin SOT-23")
+         and pinout("GSD", "SOT-23") == (0, "") and pinout("BEC", "TO-252-3_TabPin2") == (1, "pad 2 is the tab") and pinout("GSD", "TO-263-7_TabPin4") == (0, "")),
         ("rules: gate divider halves the drive", chk(1, "to 50%", net("div", *low_side("1/K", "2/A", "330")))),
         ("rules: missing gate pull-down is a review item", chk(0, "[gate-pulldown] Q1", net("nopd", *low_side("1/K", "2/A", "none")))),
         ("rules: supply pins reversed", chk(1, "[supply-pin] U1", net("sup", {"U1": "OPA", "U2": "REG"}, {"+3V3": "U1.4/V-/power_in U2.1/OUT/power_out", "GND": "U1.8/V+/power_in U2.2/GND/power_in"}))),
@@ -3356,7 +3520,7 @@ def main() -> int:
         return mutate(args.mutate, args.limit)
     with tempfile.TemporaryDirectory() as t, ThreadPoolExecutor(8) as pool:
         groups = (test_intent, test_gates, test_drc_audit, test_pcb_audit, test_assembly_prep, test_datasheet_lookup,
-                  test_gerber_audit, test_field_checks, test_netlist_rules, test_block_check, test_graph_gaps, test_graph_power_path, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
+                  test_gerber_audit, test_field_checks, test_project_scan, test_ledger, test_netlist_rules, test_block_check, test_graph_gaps, test_graph_power_path, test_graph_copper, test_board_graph, test_graph_c2, test_graph_c2_extra, test_graph_c3_c4, test_graph_c3_c4_physics, test_graph_numeric_guards, test_graph_deep_physics, test_graph_c5_c6, test_graph_crystals, test_graph_c7, test_graph_c7_extra,
                   test_empty_input, test_validator)
         if args.only:
             groups = tuple(fn for fn in groups if fn.__name__ in args.only.split(","))

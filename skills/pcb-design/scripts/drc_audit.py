@@ -324,7 +324,8 @@ def cmd_erc(args: argparse.Namespace) -> int:
             items = v.get("items") or []
             loc = _fmt_pos(items[0]) if items else ""
             sh = v.get("_sheet", "")
-            print(f"  [ERROR] {sh} {v.get('type')}{loc}: {v.get('description', '')}")
+            who = "; ".join(str(i.get("description", "")) for i in items[:3])
+            print(f"  [ERROR] {sh} {v.get('type')}{loc}: {v.get('description', '')}" + (f" ({who})" if who else ""))
         for v in crit_active:
             items = v.get("items") or []
             loc = _fmt_pos(items[0]) if items else ""
@@ -332,7 +333,9 @@ def cmd_erc(args: argparse.Namespace) -> int:
             print(f"  [CRITICAL WARNING] {sh} {v.get('type')}{loc}: {v.get('description', '')}")
         for v in crit_waived:
             print(f"  [WAIVED] {v.get('type')}: {v.get('description', '')[:80]}")
-        for v in review_warns:
+        for kind, n in Counter(str(v.get("type")) for v in review_warns if str(v.get("type")).startswith("lib_")).items():
+            print(f"  [REVIEW] {kind}: {n} symbol(s)")
+        for v in (v for v in review_warns if not str(v.get("type")).startswith("lib_")):
             items = v.get("items") or []
             loc = _fmt_pos(items[0]) if items else ""
             sh = v.get("_sheet", "")

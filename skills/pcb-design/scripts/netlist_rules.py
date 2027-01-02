@@ -198,6 +198,27 @@ def check_fets(d: Netlist):
             yield "REVIEW", "flyback-missing", ref, f"{d.sheet_short(dr)} leaves the board without a flyback diode or clamp (required for inductive loads)"
 
 
+TAB_PACKAGE = re.compile(r"SOT-?223|SOT-?89|TO-?(252|263|220|247|264|268|3P)|D2?PAK", re.I)
+
+
+def check_transistor_pins(d: Netlist):
+    """Symbol pin order against the package: the tab is the back of the die, so it is the drain or the collector."""
+    for ref in sorted(d.value):
+        if not d.is_a(ref, "Q"):
+            continue
+        fn = {p: re.sub(r"\d+$", "", f).upper() for p, (_, f, _) in d.pins[ref].items()}
+        kind = {"G", "D", "S"} if {"G", "D", "S"} <= set(fn.values()) else {"B", "C", "E"} if {"B", "C", "E"} <= set(fn.values()) else None
+        if kind is None:
+            continue
+        back = "D" if "D" in kind else "C"
+        fp = d.footprint[ref]
+        tab = (re.search(r"TabPin(\d+)", fp) or ["", "2"])[1]
+        if TAB_PACKAGE.search(fp) and not re.search(r"-[5-9](_|$)", fp) and fn.get(tab) in kind - {back}:
+            yield "VIOLATION", "package-pinout", ref, f"pad {tab} is the tab of {fp.split(':')[-1]} and the symbol calls it {fn[tab]}; the tab of a transistor is its {'drain' if back == 'D' else 'collector'}, so the symbol has the wrong pin order"
+        elif re.search(r"SOT-?23(-3)?(_|$)", fp) and fn.get("3") in kind - {back}:
+            yield "REVIEW", "package-pinout", ref, f"pad 3 of a three-pin SOT-23 is nearly always the {'drain' if back == 'D' else 'collector'}, the symbol calls it {fn['3']}; compare with the datasheet"
+
+
 def _i2c_role(text: str) -> str | None:
     t = re.sub(r"[^A-Z0-9]", " ", text.upper())
     if re.search(r"\b(SCL|I2C CLK|SMBCLK)\d?\b", t):
@@ -437,7 +458,7 @@ def main() -> int:
         if args.rails and (not isinstance(rails, dict) or not rails or any(not isinstance(v, list) or len(v) != 2 for v in rails.values())):
             raise Uncheckable("rails.json must map a regex to [min, max]")
         stat: Counter = Counter()
-        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
+        found = [*check_supply_pins(d), *check_single_pins(d), *check_fets(d), *check_transistor_pins(d), *check_i2c(d, mates), *check_usb(d), *check_power_parts(d, rails), *check_channels(d)]
         if rails:
             found += check_voltage(d, rails, read_bom(args.bom) if args.bom else {}, stat)
     except (Uncheckable, OSError, ValueError, re.error, ET.ParseError) as exc:
