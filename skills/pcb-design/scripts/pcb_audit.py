@@ -21,12 +21,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
-from netlist_rules import part_kind, plain_name, plain_names, read_xml
+from netlist_rules import SWITCH_NODE, part_kind, plain_name, plain_names, read_xml
 
 COPPER_LAYERS_ORDER = ("F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu", "B.Cu")
 SKIP_BBOX_RE = re.compile(r"^(H\d+|FID\d*|MH\d*|TP\d*)$", re.IGNORECASE)
 SENSE_PIN_RE = re.compile(r"V?O?_?(SNS|SENSE)\w*|V?FB\d?|VOUT_?S\w*", re.I)
 SUPPLY_NAME_RE = re.compile(r"V\+|\+VS|[ADP]?VDD\w*|[ADP]?VCC\w*|P?VIN\d?|VBAT\w?|VMOT|VM|VS\+?|VBUS|VSUP\w*", re.I)
+READY_BOARD_RE = re.compile(r"WeAct|Mini ?Core|Blue ?Pill|Black ?Pill|NUCLEO|Feather|Teensy|dev(elopment)?[ -]?(board|kit)|breakout|RaspberryPi_Pico|Raspberry Pi Pico|Arduino[_ ](Nano|Uno|Mega|Micro)", re.I)  # plugged or soldered on as a whole
 PUMP_PIN_RE = re.compile(r"V?CP\d?|CP[HLNP]\d?|CP\d?[+-]|V?B(OO)?ST\d?|BOOST\d?|V?BST_(BK|[A-D1-4])|C?BOOT\d?", re.I)  # their capacitor goes to the supply or the switch node, not to ground
 
 
@@ -1500,7 +1501,17 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
         except (OSError, ET.ParseError) as exc:
             return _err(f"Netlist: {exc}")
         types = {(d.get("ref", ""), d.get("pin", "")): d.get("pintype") or "" for d in root.iter("node")}
+        named = {(d.get("ref", ""), d.get("pin", "")): d.get("pinfunction") or "" for d in root.iter("node")}
+        for fp in board.footprints.values():
+            for p in fp.pads:
+                p.pinfunction = p.pinfunction or named.get((fp.ref, p.num), "")
         about = {c.get("ref", ""): (lib.get("description") or "") if (lib := c.find("libsource")) is not None else "" for c in root.iter("comp")}
+    ties: dict[str, set[str]] = defaultdict(set)  # grounds joined by a net tie or a 0 ohm part
+    for fp in board.footprints.values():
+        ends = {p.net for p in fp.pads if p.net}
+        if len(ends) == 2 and "dnp" not in fp.attrs and (fp.ref.startswith("NT") or fp.letter == "R" and re.fullmatch(r"0+(\.0+)?\s*(R|Ω|ohms?)?|0R0*", fp.value.strip(), re.I)):
+            for n in ends:
+                ties[n] |= ends
     checked = bad = 0
     for fp in sorted(board.footprints.values(), key=lambda f: f.ref):
         if "dnp" in fp.attrs or fp.letter != "U":
@@ -1509,15 +1520,20 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
         kind = lambda p: types.get((fp.ref, p.num)) or p.pintype
         half_bridge = any(re.fullmatch(r"VB|HB|BOOT|HO|HG|GH", p.pinfunction, re.I) for p in fp.pads)  # there VS is the switch node: a capacitor to ground would be a fault
         grounds = {p.pinfunction.upper(): p.net for p in fp.pads if p.net and re.fullmatch(r"[ADP]?GND\w*|VSS\w?|V?IN-|RTN", p.pinfunction, re.I)}
-        own = set(grounds.values())  # an isolated side has a ground of another name
+        floating = next((p.net for p in fp.pads if p.net and p.pinfunction.upper() == "COM" and (kind(p).startswith("power") or any(q.pinfunction.upper() == "VEE" for q in fp.pads))), None)
+        own = set(grounds.values()) | ({floating} if floating else set())  # an isolated side has a ground of another name
         by_name = not any(kind(p).startswith("power_in") and p.net and p.net not in own and not _is_ground(p.net, board) for p in fp.pads)  # many makers deliver symbols whose pins are all "passive"
         for p in fp.pads:
-            if (SUPPLY_NAME_RE.fullmatch(p.pinfunction) if by_name else kind(p).startswith("power_in")) and p.net and not _is_ground(p.net, board) and p.net not in own and not PUMP_PIN_RE.fullmatch(p.pinfunction) and not SENSE_PIN_RE.fullmatch(p.pinfunction) and not (half_bridge and p.pinfunction.upper() in ("VS", "VS1", "VS2", "VSA", "VSB")):
+            if (SUPPLY_NAME_RE.fullmatch(p.pinfunction) if by_name else kind(p).startswith("power_in")) and p.net and not _is_ground(p.net, board) and p.net not in own and not PUMP_PIN_RE.fullmatch(p.pinfunction) and not SWITCH_NODE.fullmatch(p.pinfunction) and not re.fullmatch(r"D(RAIN)?[_\d]*|S(OURCE)?\d?|L[12][AB]?", p.pinfunction or _short(p.net, board), re.I) and not SENSE_PIN_RE.fullmatch(p.pinfunction) and not (half_bridge and p.pinfunction.upper() in ("VS", "VS1", "VS2", "VSA", "VSB")):
                 pins[p.net].append(p)
         for net, pads in pins.items():
             checked += 1
             side = {n for p in pads for name, n in grounds.items() if re.search(r"\d$", name) and p.pinfunction[-1:] == name[-1]} if len(own) > 1 else set()  # VDD2 of an isolator belongs to GND2
-            mine = [c for c, far in caps if c.net == net and any(n in side if side else n in own or _is_ground(n, board) for n in far)]
+            mine = [c for c, far in caps if c.net == net and any(n in side if side else n in own or _is_ground(n, board) or any(m in own or _is_ground(m, board) for m in ties.get(n, ())) for n in far)]
+            if READY_BOARD_RE.search(f"{fp.value} {fp.lib_id} {about.get(fp.ref, '')}"):
+                if not mine:
+                    print(f"REVIEW {fp.ref} {_short(net, board)}: no capacitor to ground on this net. {fp.value} is a finished board with its own; a long supply line still wants one beside it")
+                continue
             if not mine and net.startswith("unconnected-"):
                 print(f"REVIEW {fp.ref}: supply pin {pads[0].num} ({pads[0].pinfunction or '?'}) is connected to nothing: right only if the datasheet allows it")
                 continue
@@ -1544,7 +1560,7 @@ def cmd_decoupling(args: argparse.Namespace) -> int:
                 gap, pin, ref = max(far)
                 clamp = bool(re.search(r"\bTVS\b|\bESD\b|USBLC|SRV05|TPD\dE|PRTR", f"{fp.value} {about.get(fp.ref, '')}", re.I))
                 fast = any(re.fullmatch(r"(SW|LX|PH|PHASE|BST|BOOT|VB|HB|HO|LO|HG|LG|GATE|OUT[HL]|DR[VN])_?\w?\d?", p.pinfunction, re.I) for p in fp.pads) or re.search(r"buck|boost|step-?(down|up)|switching|gate.?driver", about.get(fp.ref, ""), re.I)
-                slow = clamp or not fast and len({p.num for p in fp.pads if p.num}) < 16 and gap <= 2 * args.max_mm  # an amplifier lives with it; a controller and everything that switches do not
+                slow = clamp or gap <= (1.5 if fast or len({p.num for p in fp.pads if p.num}) >= 16 else 2) * args.max_mm  # the limit is a habit, no law; an amplifier lives with more than a controller or anything that switches
                 bad += not slow
                 print(f"{'REVIEW' if slow else 'VIOLATION'} {fp.ref} {_short(net, board)}: {len(far)} of {len(pads)} supply pin(s) too far, worst pin {pin}: nearest is {ref} at {gap:.1f} mm (> {args.max_mm:g} mm)")
     if not checked and board.footprints and not any(f.letter == "U" for f in board.footprints.values()):
@@ -1654,6 +1670,57 @@ def cmd_parity(args: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
+OLD_PIN = {"I": "input", "O": "output", "B": "bidirectional", "T": "tri_state", "P": "passive", "U": "unspecified", "W": "power_in", "w": "power_out", "C": "open_collector", "E": "open_emitter", "N": "no_connect"}
+
+
+def symbol_pins(top: Path) -> tuple[dict[str, dict[str, tuple[str, str]]], dict[str, str]]:
+    """Pin names and types from the symbols inside a schematic and its sheets: {symbol id or reference: {pin: (name, type)}} and descriptions.
+
+    A board drawn by a script, or by an old KiCad, has nets on its pads and no pin names, and then every rule that looks for a name is blind."""
+    found: dict[str, dict[str, tuple[str, str]]] = {}
+    about: dict[str, str] = {}
+    todo, seen = [top], set()
+    while todo:
+        path = todo.pop()
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.suffix == ".sch":  # KiCad 5 and before: one cache library for the project
+            lib: dict[str, dict[str, tuple[str, str]]] = {}
+            for cache in path.parent.glob("*-cache.lib"):
+                for part in re.split(r"^ENDDEF", cache.read_text(encoding="utf-8", errors="replace"), flags=re.M):
+                    if name := re.search(r"^DEF\s+~?(\S+)", part, re.M):
+                        lib[name[1]] = {m[2]: ("" if m[1] == "~" else m[1], OLD_PIN.get(m[3], "")) for m in re.finditer(r"^X\s+(\S+)\s+(\S+)(?:\s+\S+){8}\s+(\S)", part, re.M)}
+            for part in re.findall(r"^\$Comp\n(.*?)^\$EndComp", text, re.M | re.S):
+                if m := re.search(r"^L\s+(\S+)\s+(\S+)", part, re.M):
+                    pins = lib.get(m[1]) or lib.get(m[1].replace(":", "_")) or lib.get(m[1].rsplit(":", 1)[-1])
+                    for ref in {m[2], *re.findall(r'Ref="([^"]+)"', part)} if pins else ():
+                        found[ref] = pins
+            todo += [path.parent / m for m in re.findall(r'^F1 "([^"]+\.sch)"', text, re.M)]
+            continue
+        library: dict[str, tuple[dict[str, tuple[str, str]], str]] = {}
+        placed = []
+        for tag, blk in iter_top_blocks(text, {"lib_symbols", "symbol", "sheet"}):
+            node = _tokenize_sexp(blk)
+            if tag == "lib_symbols":
+                for sym in _children(node, "symbol"):
+                    pins = {str((_child(p, "number") or ["", ""])[1]): (str((_child(p, "name") or ["", ""])[1]), str(p[1])) for unit in [sym, *_children(sym, "symbol")] for p in _children(unit, "pin")}
+                    words = {str(p[1]): str(p[2]) for p in _children(sym, "property") if len(p) > 2}
+                    library[str(sym[1])] = ({k: ("" if n == "~" else n, t) for k, (n, t) in pins.items()}, words.get("Description") or words.get("ki_description") or "")
+            elif tag == "sheet":
+                todo += [path.parent / str(p[2]) for p in _children(node, "property") if len(p) > 2 and str(p[1]) in ("Sheetfile", "Sheet file")]
+            else:
+                placed.append(node)
+        for node in placed:
+            pins, words = library.get(str((_child(node, "lib_name") or _child(node, "lib_id") or ["", ""])[1]), ({}, ""))
+            refs = {str(p[2]) for p in _children(node, "property") if len(p) > 2 and str(p[1]) == "Reference"}
+            refs |= {str((_child(p, "reference") or ["", ""])[1]) for prj in _children(_child(node, "instances") or [""], "project") for p in _children(prj, "path")}
+            for key in {str((_child(node, "uuid") or ["", ""])[1]), *refs} if pins else ():
+                found[key], about[key] = pins, words
+    return found, about
+
+
 def cmd_netlist(args: argparse.Namespace) -> int:
     """A KiCad XML netlist made from the board file, for a schematic that the installed KiCad cannot open."""
     try:
@@ -1661,6 +1728,9 @@ def cmd_netlist(args: argparse.Namespace) -> int:
         nets = {int(m[1]): m[2] for m in re.finditer(r'^\s*\(net (\d+) "?((?<=")(?:[^"\\]|\\.)*|[^\s()"]+)"?\)', text, re.M)}
         out, comps, sheets = ET.Element("export", version="E"), [], set()
         rows: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+        drawn = next((p for p in (Path(args.board).with_suffix(".kicad_sch"), Path(args.board).with_suffix(".sch")) if p.is_file()), None)
+        symbols, words = symbol_pins(drawn) if drawn else ({}, {})
+        filled = blank = 0
         for tag, blk in iter_top_blocks(text, {"footprint", "module"}):
             node = _tokenize_sexp(blk)
             props = {str(p[1]): str(p[2]) for p in _children(node, "property") if len(p) > 2} | {str(p[1]).capitalize(): str(p[2]) for p in _children(node, "fp_text") if len(p) > 2 and str(p[1]) in ("reference", "value")}
@@ -1676,6 +1746,10 @@ def cmd_netlist(args: argparse.Namespace) -> int:
                 if key not in ("Reference", "Value", "Footprint", "Datasheet", "Description"):
                     ET.SubElement(fields, "field", name=key).text = val
             ET.SubElement(comp, "libsource", lib="", part="", description=props.get("Description", "") or one("descr"))
+            uid = one("path").rsplit("/", 1)[-1]
+            drawn_pins = symbols.get(uid) or symbols.get(ref) or {}
+            if not comp.find("libsource").get("description") or comp.find("libsource").get("description") == one("descr"):
+                comp.find("libsource").set("description", words.get(uid) or words.get(ref) or one("descr"))
             sheet = one("sheetname") or "/"
             sheets.add(sheet)
             ET.SubElement(comp, "sheetpath", names=sheet, tstamps="/")
@@ -1692,7 +1766,11 @@ def cmd_netlist(args: argparse.Namespace) -> int:
                 num = str(p[1])
                 if net and num and num not in seen:
                     seen.add(num)
-                    rows[_decode_pcb_net(net)].append((ref, num, fn, str((_child(p, "pintype") or ["", ""])[1])))
+                    typ = str((_child(p, "pintype") or ["", ""])[1])
+                    if not fn and not typ:
+                        fn, typ = drawn_pins.get(num, ("", ""))
+                        filled, blank = filled + bool(fn or typ), blank + (not fn and not typ)
+                    rows[_decode_pcb_net(net)].append((ref, num, plain_name(fn), typ))
     except (OSError, UnicodeError, ValueError, IndexError) as exc:
         return _err(str(exc))
     if not comps or not rows:
@@ -1709,7 +1787,9 @@ def cmd_netlist(args: argparse.Namespace) -> int:
         for ref, num, fn, typ in pins:
             ET.SubElement(net, "node", ref=ref, pin=num, **({"pinfunction": fn} if fn else {}), **({"pintype": typ} if typ else {}))
     Path(args.out).write_bytes(ET.tostring(out, encoding="utf-8", xml_declaration=True))
-    print(f"NETLIST {args.out}: {len(comps)} parts, {len(rows)} nets, made from the board file: what the schematic says beyond it is not in here")
+    print(f"NETLIST {args.out}: {len(comps)} parts, {len(rows)} nets, made from the board file: what the schematic says beyond it is not in here" + (f"; names and types of {filled} pins come from the symbols in {drawn.name}" if filled else ""))
+    if blank > filled and blank > 0.5 * sum(map(len, rows.values())):
+        print(f"REVIEW {blank} pins have neither name nor type, in the board or in a schematic beside it: rules that look for pin names cannot see them")
     return 0
 
 

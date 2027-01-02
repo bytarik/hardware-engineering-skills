@@ -1341,10 +1341,10 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
     pair = go("run_checks.py", folder("pair", {"low": plug_part("J1", "GND", "+5V", "M1_PWM", "M1_DIR") + cap, "top": plug_part("J4", "GND", "+5V", "M1_PWM", "M1_DIR") + cap}), "--out", str(d / "pair-report"))
     many = go("run_checks.py", folder("many", {f"b{k}": cap for k in range(9)}))
 
-    def scan_values(board_value: str, variables: dict) -> str:
+    def scan_values(board_value: str, variables: dict, own: str = "") -> str:
         root = d / f"vars{len(list(d.iterdir()))}"
         root.mkdir()
-        (root / "m.kicad_sch").write_text('(kicad_sch (version 20250114) (uuid "r") (symbol (lib_id "L:R") (unit 1) (dnp no) (uuid "u") (property "Reference" "R1" (at 0 0 0)) (property "Value" "${RA}" (at 0 0 0)) (property "Footprint" "L:R" (at 0 0 0))))', encoding="utf-8")
+        (root / "m.kicad_sch").write_text('(kicad_sch (version 20250114) (uuid "r") (symbol (lib_id "L:R") (unit 1) (dnp no) (uuid "u") (property "Reference" "R1" (at 0 0 0)) (property "Value" "${RA}" (at 0 0 0)) (property "Footprint" "L:R" (at 0 0 0))' + own + "))", encoding="utf-8")
         (root / "m.kicad_pro").write_text(json.dumps({"text_variables": variables}), encoding="utf-8")
         board(f"{root.name}/m", fp("R1", board_value, 10, 10, pad("1", "A")))
         return go("project_scan.py", str(root))[1]
@@ -1433,6 +1433,21 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
     newer = lambda text, have: (d / "v.kicad_pcb").write_text(text, encoding="utf-8") and written_by_newer(d / "v.kicad_pcb", have)
     many_lines = [{"level": "error", "text": f"[ERROR] clearance: {k}"} for k in range(7)] + [{"level": "error", "text": "[ERROR] shorting_items: x"}, {"level": "warning", "text": "REVIEW [loop] a"}]
     short_list = rc.condense(many_lines)
+    nameless = (re.sub(r' \(pin(function|type) "[^"]*"\)', "", chip), cap)
+
+    def lent(kind: str) -> str:
+        """A board without pin names beside a schematic that has them: in a sub-sheet of KiCad 9, or in the cache library of KiCad 5."""
+        pcb = Path(board(f"lent-{kind}/b", *nameless))
+        if kind == "new":
+            pcb.with_suffix(".kicad_sch").write_text('(kicad_sch (version 20250114) (sheet (property "Sheetname" "s") (property "Sheetfile" "s.kicad_sch")))', encoding="utf-8")
+            (pcb.parent / "s.kicad_sch").write_text('(kicad_sch (version 20250114) (lib_symbols (symbol "L:M" (property "Description" "m") (symbol "M_1_1" (pin power_in line (name "VDD") (number "1")) (pin passive line (name "~") (number "2")))))'
+                                                    ' (symbol (lib_id "L:M") (uuid "abc") (property "Reference" "U7")))', encoding="utf-8")
+        else:
+            pcb.with_suffix(".sch").write_text("EESchema Schematic File Version 4\n$Comp\nL L:M U1\nU 1 1 5A\n$EndComp\n", encoding="utf-8")
+            (pcb.parent / "b-cache.lib").write_text("DEF L_M U 0 40 Y Y 1 F N\nDRAW\nX VDD 1 0 0 100 R 50 50 1 1 W\nX PA0 2 0 0 100 R 50 50 1 1 B\nENDDRAW\nENDDEF\n", encoding="utf-8")
+        go("pcb_audit.py", "netlist", str(pcb), "--out", str(d / f"lent-{kind}.xml"))
+        return str(d / f"lent-{kind}.xml")
+
     return [
         ("half board: parts without copper, some copper, and every net with copper are three stages", "STAGE placed, not routed: 3 parts" in bare[1] and "0 of 3 nets" in bare[1] and bare[0] == 2
          and "STAGE partly routed" in half[1] and "1 of 3 nets" in half[1] and half[0] == 2 and "STAGE routed" in done[1] and done[0] == 0),
@@ -1456,7 +1471,7 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
          and len(json.loads((d / "pair-report.json").read_text(encoding="utf-8"))["results"]) >= 8 and many[0] == 2 and "9 boards could be meant" in many[1]),
         ("one command: wiring is checked from the board file when there is no netlist, and that is said", "netlist: made from the board file" in pair[1]),
         ("one command: long lists are shortened kind by kind, so that a rare finding is not buried", len(short_list) == 3 and "6 more" in short_list[0] and "shorting_items" in short_list[1]),
-        ("project scan: text variables are filled in before values are compared", "value-differs" not in scan_values("1.78k", {"RA": "1.78k"}) and "value-differs" in scan_values("2k", {"RA": "1.78k"}) and "text-variable" in scan_values("${RA}", {})),
+        ("project scan: text variables are filled in before values are compared", "value-differs" not in scan_values("1.78k", {"RA": "1.78k"}) and "value-differs" in scan_values("2k", {"RA": "1.78k"}) and "value-differs" not in scan_values("5k", {}, '(property "RA" "5k" (at 0 0 0))') and "text-variable" in scan_values("${RA}", {})),
         ("project scan: pin_to_pin as a warning is how KiCad delivers it, the strict run raises it all the same", severities("warning") == (False, "error")),
         ("KiCad 10 writes the pin number behind every pin name: it is taken off again, names of older files stay",
          ten("12=VCP_12", "1=PH/IN2_1", "3=") == ["VCP", "PH/IN2", ""] and ten("1=Pin_1_1", "2=Pin_2_2") == ["Pin_1", "Pin_2"] and ten("1=Pin_1", "2=Pin_2") == ["Pin_1", "Pin_2"] and ten("1=IO_1", "2=GND") == ["IO_1", "GND"] and ten("7=7_7", "8=8") == ["7", "8"]
@@ -1539,6 +1554,22 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
          sketch["blocks"]["Q1 AO3401A"]["type"] == "series" and sketch["blocks"]["U1 LM62440"]["in"] == "VSYS" and len(sketch["blocks"]) == sketch["count"] and "body-diode-bypass" not in sketch["check"]),
         ("graph: a crystal, a plug, a coupling capacitor, and a symbol that calls everything an input are no undriven inputs, a capacitor to ground at EN is",
          "[undriven-input] (board) net EN " in sketch["check"] and all(f"net {n} " not in sketch["check"] for n in ("XIN", "PLUG", "AUD", "DUMB")) and "0 crystal(s)" in sketch["check"]),
+        ("netlist from a board without pin names: the symbols of the schematic lend them, by identity, by reference, from a sub-sheet, and from a KiCad 5 library",
+         all(f(Netlist(x).pins["U1"]) for x, f in ((lent("new"), lambda p: p["1"] == ("+3V3", "VDD", "power_in") and p["2"][1:] == ("", "passive")), (lent("old"), lambda p: p["1"][1:] == ("VDD", "power_in") and p["2"][1:] == ("PA0", "bidirectional"))))
+         and "neither name nor type" in go("pcb_audit.py", "netlist", board("alone", *nameless), "--out", str(d / "alone.xml"))[1]),
+        ("decoupling: a driver that rides on its own COM, a switch node and a drain typed as supply, and two grounds joined by 0 ohm need no capacitor to ground",
+         "no capacitor" not in go("pcb_audit.py", "decoupling", board("ride", fp("U1", "DRV", 10, 10, pad("1", "VH", 0, "VDD", "power_in"), pad("2", "SWX", 1, "COM", "power_in"), pad("3", "SWX2", 2, "SW", "power_in"), pad("4", "DR", 3, "DRAIN", "power_in")), fp("C1", "1u", 11, 11, pad("1", "VH"), pad("2", "SWX", 1))))[1]
+         and all(("no capacitor" in go("pcb_audit.py", "decoupling", board(f"tie{k}", fp("U1", "LDO", 10, 10, pad("1", "VX", 0, "VIN", "power_in"), pad("2", "GNDD", 1, "GND", "power_in")), fp("C1", "1u", 11, 11, pad("1", "VX"), pad("2", "/N", 1)), fp("R1", v, 20, 10, pad("1", "GNDD"), pad("2", "/N", 1))))[1]) == bad for k, (v, bad) in enumerate((("0", False), ("10k", True))))),
+        ("decoupling: a controller board soldered on as a whole brings its own capacitors, 7 mm at a switching regulator is a question", "VIOLATION" not in go("pcb_audit.py", "decoupling", board("ready", fp("U1", "WeAct_STM32 MiniCore", 10, 10, pad("1", "+5V", 0, "5V", "power_in")), cap))[1]
+         and "REVIEW U1" in go("pcb_audit.py", "decoupling", board("nearsw", fp("U1", "X", 4.3, 10, pad("1", "+3V3", 0, "VIN", "power_in"), pad("2", "S", 0, "SW", "output")), cap))[1]),
+        ("rules: crossed USB is found behind an ESD array and at a controller pin that is named after its port", "usb-crossed" in rules(xml("esdx", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/I/O2", "OUT": "U2.4/I/O2 U1.33/PA11/bidirectional"}))
+         and "usb-crossed" not in rules(xml("esdy", {"J1": "USB", "U1": "STM32G431", "U2": "USBLC6-2SC6"}, {"IN+": "J1.1/D+/bidirectional U2.3/I/O2", "OUT": "U2.4/I/O2 U1.34/PA12/bidirectional"}))),
+        ("rules: NRST of an STM32 with its capacitor is complete, on another chip it is a question, without anything a violation", "floating-control" not in rules(xml("rs1", {"U1": "STM32F030", "C1": "100n"}, {"R": "U1.1/NRST/input C1.1"}))
+         and "REVIEW [floating-control]" in rules(xml("rs2", {"U1": "XYZ", "C1": "100n"}, {"R": "U1.1/RST/input C1.1"})) and "VIOLATION [floating-control]" in rules(xml("rs3", {"U1": "XYZ"}, {"R": "U1.1/RST/input"}))),
+        ("rules: a regulator buffered against the negative bus rides on it, its ground on a live rail stays a fault", "supply-pin" not in rules(xml("rd1", {"U1": "LDO", "C1": "1u", "U2": "X"}, {"HV_DCN": "U1.3/GND/power_in C1.2 U2.1/Z/power_in", "VISO": "U1.1/IN/power_in C1.1"}))
+         and "[supply-pin] U1" in rules(xml("rd2", {"U1": "LDO", "C1": "1u", "U2": "X"}, {"VBAT": "U1.3/GND/power_in C1.2 U2.1/Z/power_in", "VISO": "U1.1/IN/power_in C1.1"}))),
+        ("project scan: a parts list belongs to the board it is named after, else to the nearest one", (lambda o, a, b: o(Path("/p/A/fab/A_BOM.csv"), [a, b]) == [a] and o(Path("/p/B/fab/bom.csv"), [a, b]) == [b] and o(Path("/p/bom.csv"), [a, b]) == [a, b])(__import__("project_scan").owners, Path("/p/A/A.kicad_pcb"), Path("/p/B/B.kicad_pcb"))),
+        ("one command: two versions of one board are not plugged into each other", "MATES" not in go("run_checks.py", folder("twins", {n: plug_part("J1", "GND", "+3V3", "SIG_A", "SIG_B", "SIG_C") + cap + res for n in ("full", "lite")}))[1]),
         ("a file of a newer KiCad is named as such, an older or unnamed one is not", newer('(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")', "9.0.0") == "10.0" and newer('(kicad_pcb (version 20241229) (generator_version "9.0")', "9.0.4") == "" and newer("(kicad_pcb (version 20221018) (generator pcbnew)", "9.0.0") == ""),
     ]
 

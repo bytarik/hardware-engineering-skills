@@ -244,6 +244,9 @@ class Netlist:
             return not any(f == fn and n != name and GROUND.match(self.sheet_short(n)) for r, fn in chips for n, f, _ in self.pins[r].values())
 
         self.far_ground = {n for n, rows in self.net.items() if far(n, rows)}
+        # Many makers deliver symbols whose pins are all "passive": there the names of the pins must tell which net is a supply.
+        self.fed_by_name = {n for r in self.pins if self.is_a(r, "U") and not any(t.startswith("power") for *_, t in self.pins[r].values())
+                            for n, fn, _ in self.pins[r].values() if re.fullmatch(r"[ADP]?VCC\w?|[ADP]?VDD\w*|VCCIO|VIN|VIN_\d\w*|VOUT|VBAT", fn) and not n.startswith("unconnected") and not any(t.startswith("power") for *_, t in self.net[n])}
         if not self.raw_net or not self.all_value:
             raise Uncheckable(f"no components/pins in {path} (is this a KiCad XML netlist?)")
 
@@ -274,7 +277,7 @@ class Netlist:
         return [n for n, _, _ in self.pins[ref].values() if n != net]
 
     def is_supply(self, net: str) -> bool:
-        return not self.is_gnd(net) and any(t.startswith("power") for *_, t in self.net.get(net, ()))
+        return not self.is_gnd(net) and (net in self.fed_by_name or any(t.startswith("power") for *_, t in self.net.get(net, ())))
 
 
 def check_supply_pins(d: Netlist):
@@ -290,6 +293,8 @@ def check_supply_pins(d: Netlist):
                     continue  # the negative supply of an amplifier
             if GROUND_PIN.fullmatch(fn) and re.match(r"EARTH", d.sheet_short(net), re.I):
                 continue  # drawn with the earth symbol: a ground, but never counted as the return of a capacitor
+            if GROUND_PIN.fullmatch(fn) and re.search(r"(COM|RTN|NEG|DCN|_N|-|0V|GND\w*|VSS\w*)$", short(net), re.I) and any((SUPPLY_PIN.fullmatch(f) or t.startswith("power") and not GROUND_PIN.fullmatch(f)) and n != net and not d.is_gnd(n) and any(d.is_a(r, "C") and n in d.others(r, net) for r, *_ in d.net[net]) for n, f, t in d.pins[ref].values()):
+                continue  # its own supply is buffered against this net: a part that rides on another potential
             if (SUPPLY_PIN.fullmatch(fn) and d.is_gnd(net)) or (GROUND_PIN.fullmatch(fn) and d.is_supply(net)):
                 yield "VIOLATION", "supply-pin", ref, f"pin {pin} ({fn}) is on net {d.sheet_short(net)}"
 
@@ -301,7 +306,7 @@ def check_single_pins(d: Netlist):
             ref, pin, fn, typ = nodes[0]
             if ref in d.dnp:
                 continue
-            if d.is_a(ref, "U") and (fn or not short(net).startswith("Net-(")):  # KiCad 5 gives every open pin a net
+            if d.is_a(ref, "U") and not re.match(r"Net-\(.*-Pad\w+\)$", short(net)) and (fn or not short(net).startswith("Net-(")):  # KiCad 5 gives every open pin a net
                 bare = lambda t: re.sub(r"[^A-Z0-9]", "", t.upper())
                 twins = [n for n in d.net if n != net and short(n) == short(net) and len(d.net[n]) > 1 and not any(d.value.get(r) == d.value[ref] for r, *_ in d.net[n])]  # the same chip there means a repeated sheet
                 own = not twins and PORT_PIN.match(fn) and len(bare(short(net))) > 1 and bare(short(net)) in {bare(x) for x in (fn, *re.split(r"[/ ]", fn))}  # a label that only repeats the name of a port pin; on RON or FB it is a missing resistor
@@ -380,6 +385,8 @@ def check_fet_sides(d: Netlist):
                             held = True
                         elif v <= 100e3 and x not in line and len(line) < 6:
                             line.append(x)
+                        elif v > 100e3 and x not in line and any(d.is_a(c, "C") for c, *_ in d.net[x]) and any(d.is_a(q, "D") and f == "K" for q, _, f, _ in d.net[x]):
+                            held = True  # 1M to the store of a charge pump
         rows = [(r, f, t) for n in line for r, _, f, t in d.net[n] if r != ref and not d.is_a(r, "(R|C|TP|D)") and not (d.is_a(r, "Q") and f.startswith("G"))]
         if held or d.is_gnd(g):
             continue
@@ -428,6 +435,8 @@ def check_transistor_pins(d: Netlist):
         back = "D" if "D" in kind else "C"
         fp = d.footprint[ref]
         tab = (re.search(r"TabPin(\d+)", fp) or ["", "2"])[1]
+        if re.search(r"TO-?2(47|64)-4", fp):
+            tab = "1"  # D, S, Kelvin source, G
         if TAB_PACKAGE.search(fp) and not re.search(r"-[5-9](_|$)", fp) and fn.get(tab) in kind - {back}:
             yield "VIOLATION", "package-pinout", ref, f"pad {tab} is the tab of {fp.split(':')[-1]} and the symbol calls it {fn[tab]}; the tab of a transistor is its {'drain' if back == 'D' else 'collector'}, so the symbol has the wrong pin order"
         elif TAB_PACKAGE.search(fp) and len(fn) == 3 and fn.get("1") in ("S", "E") and fn.get(tab) == back:
@@ -523,7 +532,7 @@ def check_i2c(d: Netlist, mates: list[tuple[Netlist, dict[str, str]]]):
     nets: set[str] = set()
     for ref in d.value:
         for pin, (net, fn, _) in d.pins[ref].items():
-            if not re.search(r"SCL(?!K)|SDA(?!TA)", fn) or net.startswith("unconnected") or d.is_gnd(net) or d.is_supply(net) or re.search(r"SPI|SCK|MOSI|MISO", short(net), re.I) or ("/" in fn and not _i2c_role(short(net))):
+            if not re.search(r"SCL(?!K)|SDA(?!TA)", fn) or net.startswith("unconnected") or d.is_gnd(net) or d.is_supply(net) or re.search(r"SPI|SCK|MOSI|MISO|MDC|MDIO", short(net), re.I) or ("/" in fn and not _i2c_role(short(net))):
                 continue
             if len(d.net[net]) < 2:
                 continue  # an unused line; check_single_pins names it
@@ -669,6 +678,15 @@ def check_usb(d: Netlist):
 def check_usb_path(d: Netlist):
     """From the connector through resistors and chokes to the chip: D+ must arrive at D+ also when the net names do not tell."""
     side = lambda f: "D+" if re.fullmatch(r"(USB\d?_?)?D(\+|P)\d?", f, re.I) else "D-" if re.fullmatch(r"(USB\d?_?)?D(-|M|N)\d?", f, re.I) else None
+    fixed = [(r"STM32", "PA12", "PA11"), (r"ESP32-?S3", "(GPIO|IO)20", "(GPIO|IO)19"), (r"ESP32-?C3", "(GPIO|IO)19", "(GPIO|IO)18")]  # pins that carry USB and are named after the port
+
+    def at_chip(r: str, f: str) -> str | None:
+        for chip, plus, minus in fixed:
+            if re.match(chip, d.value[r], re.I) and side(f) is None:
+                return "D+" if re.fullmatch(plus + r"(/.*)?", f) else "D-" if re.fullmatch(minus + r"(/.*)?", f) else None
+        return side(f)
+
+    esd = lambda r: bool(re.search(r"USBLC6|\bESD\b|TPD\dE|PRTR|SRV05", f"{d.value[r]} {d.about[r]}", re.I))
     for ref in d.value:
         if not d.is_a(ref, "J"):
             continue
@@ -678,7 +696,8 @@ def check_usb_path(d: Netlist):
                 continue  # check_usb has named it already
             for n in line:
                 line += [x for r, *_ in d.net[n] if d.is_a(r, "R") and (v := ohms(d.value[r])) is not None and v <= 100 or d.is_a(r, "(L|FB)") and len(d.pins[r]) == 2 for x in d.others(r, n) if x not in line and not d.is_gnd(x)]
-            wrong = [(r, f) for n in line for r, _, f, _ in d.net[n] if d.is_a(r, "U") and side(f) and side(f) != want and not re.search(r"\bhub\b|switch|\bmux|ESD|protect", f"{d.value[r]} {d.about[r]}", re.I)]
+                line += [x for r, _, f, _ in d.net[n] if f and d.is_a(r, "(U|D)") and esd(r) for x, g, _ in d.pins[r].values() if g == f and x not in line and not d.is_gnd(x) and not x.startswith("unconnected")]  # in at one pin and out at its twin
+            wrong = [(r, f) for n in line for r, _, f, _ in d.net[n] if d.is_a(r, "U") and at_chip(r, f) not in (None, want) and not re.search(r"\bhub\b|switch|\bmux|ESD|protect", f"{d.value[r]} {d.about[r]}", re.I)]
             if wrong:
                 yield "VIOLATION", "usb-crossed", ref, f"pin {pin} ({fn}) arrives at {wrong[0][0]} pin {wrong[0][1]}"
 
@@ -696,7 +715,7 @@ def check_power_parts(d: Netlist, rails: dict):
                 yield "VIOLATION", "tvs-reversed", ref, f"unidirectional clamp has its cathode on ground and anode on {d.sheet_short(a)}: conducts forward"
         if d.is_a(ref, "Q") and fet_type(d, ref) == "P":
             s, dr = d.by_function(ref, "S"), d.by_function(ref, "D")
-            if s and dr and d.is_supply(dr) and not d.is_supply(s):
+            if s and dr and d.is_supply(dr) and (not d.is_supply(s) or s in d.fed_by_name and dr not in d.fed_by_name):
                 yield "REVIEW", "pmos-body-diode", ref, f"drain on supply {short(dr)}: body diode always conducts (correct only for reverse-polarity protection)"
         if not d.is_a(ref, "U"):
             continue
@@ -716,6 +735,9 @@ def check_power_parts(d: Netlist, rails: dict):
                 holds = [r for r, _, f, t in peers if d.letter(r) in "RUQJSKDPXC" and not d.is_a(r, "C") and not (d.is_a(r, "D") and all(x == net or d.is_gnd(x) for x, _, _ in d.pins[r].values())) or "output" in t]  # a clamp to ground holds nothing
                 if not holds and "no_connect" in typ:
                     yield "REVIEW", "floating-control", ref, f"pin {pin} ({fn}) is left open on purpose: right only if the datasheet names a pull inside the chip"
+                elif not holds and re.search(r"RST|RESET", fn, re.I) and (peers or typ == "passive"):
+                    if not re.search(r"(STM32|GD32|CH32|AT32|APM32|N32)\w", f"{d.value[ref]} {d.about[ref]}") or not peers:  # these have a pull-up inside, and the maker draws a capacitor only
+                        yield "REVIEW", "floating-control", ref, f"pin {pin} ({fn}) has no pull resistor or driver" + (" (only a capacitor)" if peers else "") + ": right only if the datasheet names a pull-up inside the chip"
                 elif not holds:
                     yield "VIOLATION", "floating-control", ref, f"pin {pin} ({fn}) has no pull resistor or driver" + (" (only a capacitor)" if peers else "")
             if re.fullmatch(r"V?FB\d?|ADJ|VSENSE", fn):
@@ -779,6 +801,9 @@ def check_channels(d: Netlist):
                     yield "REVIEW", "channel-differs", r, f"serves another purpose than the {n} equal {value} channels ({', '.join(sorted(work(sig[r]) - work(major)))}), so it was not compared with them"
                     continue
                 pins = sorted({p for p, _ in set(sig[r]) ^ set(major)})
+                if not theirs - mine:
+                    yield "REVIEW", "channel-differs", r, f"has everything the {n} other {value} channels have and something more at pin(s) {', '.join(pins)}"
+                    continue
                 yield "VIOLATION", "channel-differs", r, f"differs from {n} other {value} channels at pin(s) {', '.join(pins)}"
 
 

@@ -165,15 +165,19 @@ def condense(findings: list[dict]) -> list[str]:
 def find_mates(nets: dict[str, Path]) -> list[tuple[str, str, str, str, int, int]]:
     """Connector pairs of two boards whose pins carry mostly the same net names: (board, ref, board, ref, same, pins)."""
     plugs: dict[str, dict[str, dict[str, str]]] = {}
+    parts: dict[str, set[tuple[str, str, str]]] = {}
     for name, xml in nets.items():
         try:
             d = Netlist(str(xml))
         except (Uncheckable, OSError, ValueError):
             continue
+        parts[name] = {(r, v, d.footprint[r]) for r, v in d.value.items() if "@" not in r}
         plugs[name] = {r: {p: short(n) for p, (n, _, _) in d.pins[r].items()} for r in d.value if d.is_a(r, "(J|P|CN|X)") and len(d.pins.get(r, ())) >= 4}
     out, names = [], list(plugs)
     for i, a in enumerate(names):
         for b in names[i + 1:]:
+            if len(parts[a] & parts[b]) > 0.5 * min(len(parts[a]), len(parts[b])):
+                continue  # two versions of one board: equal plugs, but not for each other
             pairs = [(sum(x[p] == y[p] and not x[p].startswith("unconnected") for p in x if p in y), r, s, max(len(x), len(y))) for r, x in plugs[a].items() for s, y in plugs[b].items()
                      if len({x[p] for p in x if x[p] == y.get(p) and not COMMON_NET.fullmatch(x[p])}) >= 2]
             used: set[str] = set()

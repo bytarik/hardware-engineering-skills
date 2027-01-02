@@ -116,6 +116,8 @@ def read_sheet(path: Path) -> dict[str, Any]:
             out["symbols"].append({"uuid": str((_child(node, "uuid") or ["", ""])[1]), "ref": prop(node, "Reference"), "value": prop(node, "Value"), "footprint": prop(node, "Footprint"), "datasheet": prop(node, "Datasheet"),
                                    "dnp": yes(node, "dnp", False), "in_bom": yes(node, "in_bom", True), "on_board": yes(node, "on_board", True), "unit": str((_child(node, "unit") or ["", "1"])[1]), "paths": paths, "units": units,
                                    "lib": str((_child(node, "lib_id") or ["", ""])[1])})
+            own = {str(p[1]): str(p[2]) for p in _children(node, "property") if len(p) > 2}
+            out["symbols"][-1]["value"] = re.sub(r"\$\{([^{}:]+)\}", lambda m: own.get(m[1], m[0]) if m[1] != "Value" else m[0], out["symbols"][-1]["value"])  # a value may point to a field of the same symbol
     return out
 
 
@@ -313,6 +315,16 @@ def compare(pj: Project, where: str, left: dict[str, dict], right: dict[str, dic
     say("REVIEW", "dnp-differs", [r for r in both if left[r]["dnp"] != right[r]["dnp"]], f"do-not-fit mark(s) differ between schematic and {name}")
 
 
+def owners(table: Path, boards: list[Path]) -> list[Path]:
+    """The boards a parts list can belong to: the one it is named after, else the nearest in the folder tree."""
+    named = [b for b in boards if re.search(rf"(?<![a-z0-9]){re.escape(b.stem.lower())}(?![a-z0-9])", table.name.lower())]
+    if named:
+        longest = max(len(b.stem) for b in named)
+        named = [b for b in named if len(b.stem) == longest]
+    near = {b: len(os.path.commonprefix([b.parent.parts, table.parent.parts])) for b in named or boards}
+    return [b for b, n in near.items() if n == max(near.values())]
+
+
 def scan_board(pj: Project, pcb: Path, files: list[Path], netlists: list[Path]) -> dict[str, Any]:
     where = pj.rel(pcb)
     out: dict[str, Any] = {"board": where}
@@ -336,7 +348,8 @@ def scan_board(pj: Project, pcb: Path, files: list[Path], netlists: list[Path]) 
         p["value"] = fill(p["value"])
     top = next((p for p in (pcb.with_suffix(".kicad_sch"), pro.with_suffix(".kicad_sch") if pro else pcb) if p.is_file() and p.suffix == ".kicad_sch"), None)
     if top is None:
-        pj.add("MISSING", "no-schematic", where, "no schematic with the name of this board")
+        old = pcb.with_suffix(".sch").is_file()
+        pj.add("MISSING", "no-schematic", where, "its schematic is in the format of KiCad 5 or older and was not read: open it in a newer KiCad and save it" if old else "no schematic with the name of this board")
         return out
     instances, parts = pj.tree(top)
     for p in parts.values():
@@ -374,7 +387,7 @@ def scan_board(pj: Project, pcb: Path, files: list[Path], netlists: list[Path]) 
             compare(pj, pj.rel(x), parts, comps, "netlist (export it again)")
     out["netlists"] = matched
     for t in files:
-        if t.suffix.lower() == ".csv" and re.search(r"bom|cpl|pos|placement|parts", t.name, re.I):
+        if t.suffix.lower() == ".csv" and re.search(r"bom|cpl|pos|placement|parts", t.name, re.I) and pcb in owners(t, [f for f in files if f.suffix == ".kicad_pcb"]):
             try:
                 refs = {r for r in _extract_refs(t) if re.fullmatch(r"[A-Z]+\d+", r)}
             except (OSError, ValueError, UnicodeError, IndexError):
