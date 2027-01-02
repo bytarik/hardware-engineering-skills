@@ -1507,7 +1507,7 @@ def _crystal_gaps(board: Board) -> list[tuple[float, str, str, str]]:
         """No ground and no supply: not by its name, by a supply pin on it, or by a capacitor far too large for a crystal."""
         if not n or _is_ground(n, board) or LIVE_NAME.match(_short(n, board)) or re.match(r"(?:\w*_)?[ADP]?V(?:DD|CC|OSC|IO|REF|OUT)", _short(n, board), re.I):
             return False
-        return not any(SUPPLY_NAME_RE.fullmatch(p.pinfunction) or p.pintype.startswith("power") or board.footprints[p.ref].letter == "C" and re.search(r"\d\s*[nuµμ]|^0?\.\d+$", board.footprints[p.ref].value) for p in at[n])
+        return not any(SUPPLY_NAME_RE.fullmatch(p.pinfunction) or p.pintype.startswith("power") or board.footprints[p.ref].letter == "C" and re.search(r"\d\s*[nuµμ]|^0?\.\d+$", board.footprints[p.ref].value, re.I) for p in at[n])
 
     rows = []
     for f in board.footprints.values():

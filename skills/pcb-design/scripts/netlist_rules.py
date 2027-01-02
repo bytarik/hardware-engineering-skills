@@ -919,17 +919,20 @@ def check_polarised(d: Netlist, rails: dict):
         if v := volts(net):
             return None if v[0] < 0 < v[1] else (1 if v[1] > 0 else -1 if v[0] < 0 else 0, True)
         name = d.sheet_short(net)
-        if re.fullmatch(r"V_?N_?\d\w*|[NM]\d+V\d*(?:_\w+)?", name, re.I):
-            return -1, False  # V_N5, N12V, M15V
-        if re.search(r"^-|V-$|(?:^|[^A-Z])(?:V?NEG|VEE)(?![A-Z])|\dV?\d*_?MINUS$|" + MINUS, name, re.I):
-            return -1, True
-        if re.search(r"[A-Z]-\d|[+-]$|PLUS$|MINUS$|_N$|OFF|BIAS|INV|COM|V[GS]L|VSN|CAP", name, re.I) and not re.match(r"(?:V?BATT?|VIN|\+?\d+V\d*)\+$", name, re.I):
-            return None  # the end of a pair, or a rail that may be negative
-        if LIVE_NAME.match(name) or any(re.fullmatch(r"[AD]?V(?:CC|DD)\w?", fn) for r, _, fn, _ in d.net[net] if d.is_a(r, "U")):
+        if re.fullmatch(r"0(?:\.0+)?V0*[AD]?", name, re.I):
+            return 0, True
+        if re.fullmatch(r"\+?\d+(?:\.\d+)?V\d*[AD]?|\+\d+(?:\.\d+)?V\d*_(?!N$|NEG|MINUS)\w+|VCC[AD]?|VDD[AD]?|VBUS|VIN|VSYS|VMOT|V?BATT?\(?\+\)?|VBATT?", name, re.I):
             return 1, True
-        return (1, False) if re.match(r"(?:\w*_)?[ADP]?V(?:[A-Z]{2,}|_?P?\d)", name, re.I) else None
+        if re.fullmatch(r"-\d+(?:\.\d+)?V\d*[AD]?|VEE|VNEG|V-", name, re.I):
+            return -1, True
+        if re.search(r"NEG|VEE|V_?N_?\d|(?:^|_)(?:[NM]_?|MINUS_?|-)\d+V|\dV\d*(?:N|_?MINUS)$|V\d+_?MINUS$", name, re.I):
+            return -1, False
+        if re.search(r"[A-Z]-\d|[+-]$|PLUS|MINUS|_N$|OFF|BIAS|INV|COM|V[GS]L|VSN|CAP", name, re.I):
+            return None  # one end of a pair, or a rail that may be negative
+        fed = any(re.fullmatch(r"[AD]?V(?:CC|DD)\w?", fn) for r, _, fn, _ in d.net[net] if d.is_a(r, "U"))
+        return (1, False) if fed or LIVE_NAME.match(name) or re.match(r"(?:\w*_)?[ADP]?V(?:[A-Z]{2,}|_?P?\d)", name, re.I) else None
 
-    stem = lambda net: (m := re.fullmatch(r"(.+?)_?(\+|-|PLUS|MINUS)", d.sheet_short(net), re.I)) and (m[1].upper(), m[2].upper() in ("+", "PLUS"))
+    stem = lambda net: (m := re.fullmatch(r"(.+?)_?\(?(\+|-|PLUS|MINUS)\)?", d.sheet_short(net), re.I)) and (m[1].upper(), m[2].upper() in ("+", "PLUS"))
     for ref in d.value:
         pins = d.pins[ref]
         text = f"{d.footprint[ref]} {d.about[ref]} {d.value[ref]}"
@@ -944,12 +947,12 @@ def check_polarised(d: Netlist, rails: dict):
         up = plus[0] if len(plus) == 1 else next(p for p in pins if p != minus[0]) if named else "1"
         high, low = pins[up][0], next(net for p, (net, _, _) in pins.items() if p != up)
         a, b, pair, va, vb = sign(high), sign(low), (stem(high), stem(low)), volts(high), volts(low)
-        under = va[1] <= vb[0] and va[1] < vb[1] if va and vb else bool(a and b and a[0] < b[0])
+        under = va[1] <= vb[0] and va != vb if va and vb else bool(a and b and a[0] < b[0])
         where = f"{d.value[ref]}: + (pin {up}) is on {d.sheet_short(high)}, - on {d.sheet_short(low)}"
         crossed = bool(pair[0] and pair[1] and pair[0][0] == pair[1][0] and pair[1][1] and not pair[0][1])  # + on BAT-, - on BAT+
         if crossed or under:
             poles = named or re.search(r"(?:^|:)Capacitor_\w+:CP\d?_", d.footprint[ref])
-            sure = poles and (crossed or a[1] and b[1])
+            sure = poles and (crossed or bool(va and vb) or a[1] and b[1])
             yield "VIOLATION" if sure else "REVIEW", "cap-reversed", ref, where + ("" if sure else "; right only if that net is below ground" if poles else "; right only if pin 1 of this footprint is the minus end")
         elif b is None and d.true_gnd(high) and high != low:
             yield "REVIEW", "cap-reversed", ref, where + ": right only if that net stays below ground"
@@ -958,7 +961,7 @@ def check_polarised(d: Netlist, rails: dict):
 SPI_PORTS = {**dict.fromkeys(("PA6", "PB4", "PB14", "PC11"), "MISO"), **dict.fromkeys(("PA7", "PB5", "PB15", "PC12"), "MOSI")}  # the usual ones, the same on all STM32
 CHIP_SELECT = re.compile(r"(?:^|[^A-Z])(?:N?S?CS[NB]?|N?SS|N?SCS|SEN)(?![A-Z])", re.I)
 SPI_CLOCK = re.compile(r"(?:^|[^A-Z])S?P?I?_?(?:S?CLK|SCK)(?![A-Z])", re.I)
-SPI_MASTER = re.compile(r"bridge|\bUSB\b|FPGA|CPLD|\bhost\b|^(FT\d|CP21|CH34|MCP22|ICE40|ECP5|XC\d)", re.I)
+SPI_MASTER = re.compile(r"ADUM[34]15\d|bridge|\bUSB\b|FPGA|CPLD|\bhost\b|^(FT\d|CP21|CH34|MCP22|ICE40|ECP5|XC\d)", re.I)
 
 
 def check_spi(d: Netlist):
@@ -996,7 +999,7 @@ def check_spi(d: Netlist):
         return None
 
     for ref in slave:
-        lanes = {int(m[1]): (fn, net) for net, fn, _ in d.pins[ref].values() if (m := re.search(r"\b(?:S?IO|DQ)_?([0-3])\b", fn))}
+        lanes = {int(m[1]): (fn, net) for net, fn, _ in d.pins[ref].values() if len(d.pins[ref]) <= 24 and (m := re.search(r"\b(?:S?IO|DQ)_?([0-3])\b", fn))}  # a memory with more pins may have its data lines in any order
         at = {k: int(m[1]) for k, (_, net) in lanes.items() if (m := re.search(r"(?:^|[^A-Z0-9])(?:S?IO|D|DQ|SD|QD|DATA)_?([0-3])(?:_R)?$", short(net), re.I))}
         off = [lanes[k] for k in at if at[k] != k]
         if off and set(at) == set(at.values()) == {0, 1, 2, 3}:  # the same four numbers in another order, not the port numbers of a controller
@@ -1007,7 +1010,9 @@ def check_spi(d: Netlist):
             continue
         line = [net]
         for n in line:
-            line += [x for r, *_ in d.net[n] if d.is_a(r, "R") and len(d.pins[r]) == 2 and (v := ohms(d.value[r])) is not None and v <= 100 for x in d.others(r, n) if x not in line and not d.is_gnd(x)]
+            line += [x for r, *_ in d.net[n] if d.is_a(r, "R") and len(d.pins[r]) == 2 and (v := ohms(d.value[r])) is not None and v <= 100 for x in d.others(r, n) if x not in line and not d.is_gnd(x) and not LIVE_NAME.match(short(x))]
+        if any(re.search(r"I2S|TDM", n, re.I) for n in line):
+            continue
         said = [(r, fn, *w) for n in sorted(line) for r, _, fn, _ in d.net[n] if r in names and (w := role(r, fn))]
         both = {x[0] for x in said if any(x[0] == y[0] and x[2] != y[2] for y in said)}  # input and output of one chip joined: three wires, on purpose
         if said := [x for x in said if x[0] not in both]:
@@ -1017,7 +1022,7 @@ def check_spi(d: Netlist):
         called = lambda n: None if short(n).startswith("Net-(") else spoken(short(n))
         at = next((n for n in line if called(n)), None)
         label, kinds, free = at and called(at), {x[2] for x in said}, any(turns(x[0]) for x in said)
-        if label and kinds == {"MISO", "MOSI"} - {label} and len({x[0] for x in said}) > 1 and any(x[0] in control for x in said):
+        if label and kinds == {"MISO", "MOSI"} - {label} and len({x[0] for x in said}) > 1 and any(x[0] not in slave for x in said):
             yield "REVIEW", "spi-names", said[0][0], f"net {short(at)} joins the {kinds.pop()} pins of {', '.join(sorted({x[0] for x in said}))}: the wiring is right, the name says the opposite"
         elif label:
             bus = re.sub(r"MISO|MOSI|CIPO|COPI|POCI|PICO", "", short(at), flags=re.I)

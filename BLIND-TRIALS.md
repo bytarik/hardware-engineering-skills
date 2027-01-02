@@ -90,25 +90,25 @@ One board by one agent is an example, not a measurement.
 Blind rounds need a described board, so there are few of them. The rules that need nothing but the wiring can be tried on many boards. The boards of 26 public repositories, chosen for variety (an 800 V inverter, battery packs, chargers, isolated links, audio, radio, motor drivers, laboratory supplies; most of them drawn in KiCad 10), were run for the first time and every violation was traced to its cause. This is development, not a blind test: the rules were corrected on these boards, so the numbers below are the best case.
 
 - **Silence that looked like a pass.** The command-line tool of KiCad 9 cannot open a KiCad 10 schematic, and many board files do not carry pin names. On such boards the wiring rules had nothing to compare and reported 0 violations. The names are now taken from the symbols in the schematic file.
-- **False alarms.** The wiring rules of version 1.3.0 print 125 violation lines on 84 netlists of public boards (these and the ones used before), the rules of 1.3.1 print 24. In the 27 netlists of the new boards 56 lines became 10, and those 10 come from six places: a USB pair that arrives crossed (four lines), two I2C buses joined (two lines), a transistor symbol whose pin order does not exist in that package, a ground pad left open, and two pins that are alone on a named net. The first four look like real faults of the boards; the last two may be intended, and only the designer can say. The other 14 are in the 57 older netlists: another crossed USB pair (four lines), a battery that is charged through the body diode of a transistor, a CC pin without a resistor, three enable or reset pins that nothing holds (right only if the datasheet names a pull inside the chip), and five pins that are alone on a named net. Nothing was reported to the designers, and nobody has confirmed any of it.
-- **Planted faults.** One fault at a time, by a script, in these and the older public boards, 84 netlists, each board counted once. The author of the rules chose the kinds, so this says how often a rule fails on foreign names and symbols, not how many faults are found in general:
+- **False alarms.** The wiring rules of version 1.3.0 print 133 violation lines on 82 netlists of public boards (these and the ones used before, one netlist per design), the rules of 1.3.1 print 23. In the 27 netlists of the new boards 56 lines became 10, and those 10 come from six places: a USB pair that arrives crossed (four lines), two I2C buses joined (two lines), a transistor symbol whose pin order does not exist in that package, a ground pad left open, and two pins that are alone on a named net. The first four look like real faults of the boards; the last two may be intended, and only the designer can say. The other 13 are in the 55 older netlists: another crossed USB pair (four lines), a battery that is charged through the body diode of a transistor, three enable or reset pins that nothing holds (right only if the datasheet names a pull inside the chip), and five pins that are alone on a named net. Nothing was reported to the designers, and nobody has confirmed any of it.
+- **Planted faults.** One fault at a time, by a script, in these and the older public boards, 82 netlists, one per design. The author of the rules chose the kinds, so this says how often a rule fails on foreign names and symbols, not how many faults are found in general:
 
-| Planted | Violation | Question | Silent |
+| Planted | New violation | Question | Silent |
 |---|---|---|---|
-| A wire cut off one pin | 201 of 201 | 0 | 0 |
-| Supply and ground exchanged | 122 of 124 | 0 | 2 |
-| Bootstrap capacitor removed, or tied to ground | 52 of 52 | 0 | 0 |
-| CC resistor removed, or 51 kOhm | 74 of 74 | 0 | 0 |
-| SDA and SCL exchanged | 38 of 40 | 0 | 2 |
-| Enable or reset left open | 77 of 83 | 3 | 3 |
-| USB D+ and D- exchanged | 44 of 50 | 0 | 6 |
-| I2C pull-ups removed | 28 of 62 | 32 | 2 |
-| Source and drain exchanged | 53 of 80 | 14 | 13 |
-| Electrolytic capacitor reversed (new rule) | 38 of 109 | 57 | 14 |
-| SPI data lines exchanged (new rule) | 19 of 24 | 0 | 5 |
-| Gate resistor to ground or supply removed | 18 of 39 | 10 | 11 |
+| A wire cut off one pin | 214 of 214 | 0 | 0 |
+| CC resistor removed, or 51 kOhm | 72 of 72 | 0 | 0 |
+| Supply and ground exchanged | 115 of 117 | 0 | 2 |
+| SDA and SCL exchanged | 39 of 41 | 0 | 2 |
+| Enable or reset left open | 75 of 80 | 2 | 3 |
+| Bootstrap capacitor removed, or tied to ground | 60 of 68 | 3 | 5 |
+| USB D+ and D- exchanged | 43 of 49 | 0 | 6 |
+| SPI data lines exchanged (new rule) | 23 of 28 | 0 | 5 |
+| Source and drain exchanged | 56 of 79 | 11 | 12 |
+| Gate resistor to ground or supply removed | 18 of 40 | 9 | 13 |
+| I2C pull-ups removed | 24 of 58 | 32 | 2 |
+| Electrolytic capacitor reversed (new rule) | 32 of 115 | 70 | 13 |
 
-Silent cases are mostly nets without a telling name, and gates that something else may hold. A reversed capacitor is often only a question, because a rail called `VOUT` may be negative and footprints outside the KiCad library may count their pins the other way; with the rail in `--rails` or in the board graph, and a `CP_` footprint of the KiCad library or poles named in the symbol, it is a violation.
+Silent cases are mostly nets without a telling name, gates that something else may hold, and motor drivers with a controller inside, whose `BOOT1` may be either kind of pin. A reversed capacitor is often only a question, because only names that leave no doubt (`+12V`, `VCC`) count as proof, a rail called `VOUT` may be negative, and footprints outside the KiCad library may count their pins the other way; with the rail in `--rails` or in the board graph, and a `CP_` footprint of the KiCad library or poles named in the symbol, it is a violation.
 
 - **Broken projects.** Twelve ways to hand over a wrong project (an old netlist, a parts list of another revision, a deleted sheet, switched-off design rules, and so on) were tried on KiCad 10 projects with KiCad 9 installed. Eleven were named, and none returned exit code 0. The twelfth, Gerber files of another board, could not be checked with this KiCad version, and the output says so.
 
