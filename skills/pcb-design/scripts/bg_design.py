@@ -40,7 +40,7 @@ def part_value(cn: ComponentNode) -> float | None:
 
 def zener_volts(cn: ComponentNode) -> float | None:
     """12 for BZT52C12 and 5.1 for BZT52C5V1, or limits.vz_v."""
-    if not cn.is_a("D"):
+    if not cn.is_a("(D|CR|ZD)"):
         return None
     if cn.limits.get("vz_v"):
         return float(cn.limits["vz_v"])
@@ -511,18 +511,20 @@ INDUCTIVE_NAME = re.compile(r"(?<![a-z])(?:v_?)?(pumps?|pompa|pmp|motors?|mot|re
 
 def _clamps(cn: ComponentNode) -> bool:
     """A part made to break down at a stated voltage."""
-    return bool(cn.limits.get("vrwm") or cn.limits.get("vz_v") or TVS.match(cn.value) or zener_volts(cn) or re.search(r"\bTVS\b|zener|D_TVS|1\.5KE|SM15T|SM6T|P6KE", f"{cn.value} {cn.about} {cn.sym}", re.I))
+    return bool(cn.limits.get("vrwm") or cn.limits.get("vz_v") or TVS.match(cn.value) or zener_volts(cn) or re.search(r"\bTVS\b|zener|D_TVS|1N(4[67]|53)\d\d|BZ[A-Z]\d{2}|SMAZ|1\.5KE|SM15T|SM6T|P6KE", f"{cn.value} {cn.about} {cn.sym}", re.I))
 
 
 def _pole(names: set[str], all_names: set[str]) -> str | None:
-    """Which end of a diode sits on a net: 'A', 'K', 'COM' (the middle of a pair), '' for a pin without a function, None when the names tell nothing."""
-    plain = lambda n: re.sub(r"_?\d+$", "", n.upper())
+    """Which end of a diode sits on a net: 'A', 'K', 'COM' (the middle of a pair), '' for a pin without a function, None when the names tell nothing.
+
+    A name that nobody knows gives None, so that the answer is a question and never a violation."""
+    plain = lambda n: "COM" if re.fullmatch(r"(A_?\d?[/_]?[KC]|[KC]_?\d?[/_]?A)_?\d?", n, re.I) else re.sub(r"_?\d+$", "", n.upper())
     has_k = any(plain(n) in ("K", "CATHODE") for n in all_names)
-    known = {"A": "A", "ANODE": "A", "K": "K", "CATHODE": "K", "COM": "COM", "C": "COM" if has_k else "K"}
-    poles = {known[plain(n)] for n in names if plain(n) in known}
-    if not any(plain(n) in known for n in all_names):
-        return None
-    return poles.pop() if len(poles) == 1 else "" if not poles else None
+    known = {"A": "A", "ANODE": "A", "K": "K", "CATHODE": "K", "CC": "K", "AA": "A", "COM": "COM", "C": "COM" if has_k else "K", **({"COMMON": "COM"} if has_k else {})}
+    poles = {known.get(plain(n)) for n in names if not re.fullmatch(r"~?|NC_?\d*|N/C|DNC|EP|E?PAD|TAB|SH(IE)?LD|MP", n, re.I)}
+    if not poles:
+        return "" if names - {"", "~"} else None
+    return poles.pop() if len(poles) == 1 else None
 
 
 def _diode_paths(g: BoardGraph, net: str, goal, used: tuple[str, ...] = ()) -> list[tuple[str, list[tuple[str, bool | str | None, bool]]]]:
@@ -534,7 +536,7 @@ def _diode_paths(g: BoardGraph, net: str, goal, used: tuple[str, ...] = ()) -> l
             continue
         names = lambda n: {p.fn for p in cn.pins.values() if p.net == n}
         every = {p.fn for p in cn.pins.values()}
-        two_way = _clamps(cn) and (re.search(r"bidir", f"{cn.about} {cn.sym}", re.I) or re.search(r"(SMAJ|SMBJ|SMCJ|SMDJ|P6SMB|P4SMA|SMF|1\.5KE|P6KE|SM15T|SM6T)\d+(\.\d+)?CA?(?![A-Z])", cn.value, re.I) or all(re.fullmatch(r"A_?\d", n, re.I) for n in every))
+        two_way = _clamps(cn) and (re.search(r"bidir", f"{cn.about} {cn.sym}", re.I) or re.search(r"(SMAJ|SMBJ|SMCJ|SMDJ|P6SMB|P4SMA|SMF|1\.5KE|P6KE|SM15T|SM6T)\d+(\.\d+)?CA?Y?(?![A-Z])", cn.value, re.I) or all(re.fullmatch(r"A_?\d", n, re.I) for n in every))
         for far in dict.fromkeys(cn.other_nets(net)):
             here, there = _pole(names(net), every), _pole(names(far), every)
             if two_way:
@@ -592,8 +594,8 @@ def check_inductive_loads(g: BoardGraph, add) -> None:
         if b.get("type") not in ("load", "switch") or b.get("inductive") is False:
             continue
         said, low = bool(b.get("inductive")), b.get("type") == "switch" and bool(b.get("low_side"))
-        rail = net_of(b, "in")
-        if not rail or (b["type"] == "switch" and not (said and g.nodes.get(str(b.get("part"))))):
+        rail = net_of(b, "in") or ("" if said and low else None)
+        if rail is None or (b["type"] == "switch" and not (said and g.nodes.get(str(b.get("part"))))):
             continue  # without the word of the designer, netlist_rules asks about transistors to ground
         if b["type"] == "load" and rail in sinks:  # the load is drawn at the drain
             low, switch, net, rail = True, sinks[rail], rail, net_of(sinks[rail], "in") or ""
@@ -624,7 +626,7 @@ def check_inductive_loads(g: BoardGraph, add) -> None:
         hint = INDUCTIVE_NAME.search(f"{b['name']} {g.sheet_short(net)}".replace("_", " ")) if leaves and not said else None
         if not (said or hint):
             continue
-        varistor = any(g.nodes[t.ref].is_a("(RV|MOV)") for n in nets for t in g.nets[n].terminals)
+        varistor = any(g.nodes[t.ref].is_a("(RV|MOV)") and not re.search(r"pot|trim", f"{g.nodes[t.ref].value} {g.nodes[t.ref].about} {g.nodes[t.ref].sym}", re.I) for n in nets for t in g.nets[n].terminals)
         kind, names = _freewheel(g, nets, rail, low)
         where, ref = g.sheet_short(net), str(switch["part"])
         amps = max(float(flows.get(net) or 0.0) if not low else 0.0, *(float(x.get(k) or 0.0) for x in g.blocks if x is b or (not low and x.get("type") == "load" and net_of(x, "in") == net) for k in ("peak_a", "current_a")))

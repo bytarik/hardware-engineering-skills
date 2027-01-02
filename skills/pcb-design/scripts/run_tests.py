@@ -4022,8 +4022,8 @@ def test_graph_converter_bridge(d: Path) -> list[tuple[str, bool]]:
     fused = {"FAR": "F1.2 J2.5", "VPUMP": "Q1.1:S F1.1 D1.1:K C1.1", "GND": "J1.2 J2.2 C1.2 D1.2:A"}
     fuse_yes = {"value": "SS54", "load": {"in": "FAR", "inductive": True}, "extra_blocks": [{"name": "fuse", "type": "series", "part": "F1", "in": "VPUMP", "out": "FAR"}]}
 
-    def low_side(wires: dict, value: str = "SS54", second: str = "SS54", blocks: list | None = None, **switch) -> list[str]:
-        g = graph(base={"VB": "J1.1 J2.1 " + wires.get("VB", ""), "DR": "J2.2 Q1.5:D " + wires.get("DR", ""), "GND": "J1.2 Q1.1:S " + wires.get("GND", ""), "G1": "Q1.4:G J1.3", **({"M": wires["M"]} if "M" in wires else {})}, values={"D1": value, "D2": second, "TVS1": "SMAJ24A", "ZD1": "BZX84C33", "RV1": "MOV"}, volts={"VB": [11, 14]},
+    def low_side(wires: dict, value: str = "SS54", second: str = "SS54", blocks: list | None = None, zener: str = "BZX84C33", varistor: str = "MOV", **switch) -> list[str]:
+        g = graph(base={"VB": "J1.1 J2.1 " + wires.get("VB", ""), "DR": "J2.2 Q1.5:D " + wires.get("DR", ""), "GND": "J1.2 Q1.1:S " + wires.get("GND", ""), "G1": "Q1.4:G J1.3", **({"M": wires["M"]} if "M" in wires else {})}, values={"D1": value, "D2": second, "TVS1": "SMAJ24A", "ZD1": zener, "RV1": varistor}, volts={"VB": [11, 14]},
                   blocks=blocks or [{"name": "valve", "type": "switch", "low_side": True, "part": "Q1", "in": "VB", "current_a": 1, "source": "x", **switch}])
         got: list[str] = []
         design.check_inductive_loads(g, lambda lv, sc, rule, text: got.append(f"{lv} {rule}"))
@@ -4174,6 +4174,11 @@ def test_graph_converter_bridge(d: Path) -> list[tuple[str, bool]]:
          and has(pump(extra="D1.1:K1 D1.2:K2", part="D1.3:C", value="BAT54A", **yes), "INFO freewheel-ok") and has(pump(extra="D1.3:C", part="D1.1:K1 D1.2:K2", value="BAT54A", **yes), "VIOLATION freewheel-reversed") and has(pump(extra="D1.1:C D1.9:EP", part="D1.2:A", value="SS54", **yes), "INFO freewheel-ok")),
         ("inductive load: a switch to ground without its supply is not judged, and a varistor hides no reversed diode", low_side({"VB": "D1.1:K", "DR": "D1.2:A"}, blocks=[{"name": "s", "type": "switch", "low_side": True, "part": "Q1"}, {"name": "valve", "type": "load", "in": "DR", "inductive": True}]) == ["REVIEW freewheel-not-judged"]
          and low_side({"VB": "RV1.1", "DR": "RV1.2"}, inductive=True) == [] and low_side({"VB": "RV1.1 D1.1:A", "DR": "RV1.2 D1.2:K"}, inductive=True) == ["VIOLATION freewheel-reversed"]),
+        ("inductive load: a Zener called ZD1 or CR1 without any word about it, and the middle pin of a pair written K1/A2 or AK", low_side({"DR": "ZD1.1:K", "GND": "ZD1.2:A"}, zener="BZT52C36", inductive=True) == ["INFO freewheel-ok"] and low_side({"DR": "ZD1.1:K", "GND": "ZD1.2:A"}, zener="1N4752A", inductive=True) == ["INFO freewheel-ok"]
+         and all(low_side({"GND": "D1.1:A1", "VB": "D1.2:K2", "DR": f"D1.3:{mid}"}, value="BAT54S", inductive=True) == ["INFO freewheel-ok"] and low_side({"VB": "D1.1:A1", "GND": "D1.2:K2", "DR": f"D1.3:{mid}"}, value="BAT54S", inductive=True) == ["VIOLATION freewheel-reversed"] for mid in ("K1/A2", "A2/K1", "AK", "K1A2", "common"))),
+        ("inductive load: a pin name that nobody knows makes a question, never a violation", low_side({"VB": "D1.1:X7", "DR": "D1.2:FOO"}, inductive=True) == ["REVIEW freewheel-unknown"] and low_side({"VB": "D1.1:K", "DR": "D1.2:FOO"}, inductive=True) == ["REVIEW freewheel-unknown"]),
+        ("inductive load: a switch block to ground without a supply says that it is not judged, and a trimmer is no varistor", low_side({}, blocks=[{"name": "s", "type": "switch", "low_side": True, "part": "Q1", "inductive": True}]) == ["REVIEW freewheel-not-judged"]
+         and low_side({"VB": "RV1.1", "DR": "RV1.2"}, varistor="Trimpot 10k", inductive=True) == ["VIOLATION freewheel-missing"]),
         ("inductive load: one that no switch block turns off is said to be not judged", has(pump(load={"in": "VB", "inductive": True}), "REVIEW freewheel-not-judged")),
         ("inductive load: the diode may sit on either side of a fuse, blocks with missing parts or in a circle do not stop the check, and the current comes from the load",
          has(pump(more=fused, **fuse_yes), "INFO freewheel-ok D1") and pump(more=fused, extra_blocks=[{"name": "lost", "type": "series", "part": "F9", "in": "VB", "out": "FAR"}], load={"in": "FAR", "inductive": True})[0].startswith("REVIEW freewheel-not-judged")
