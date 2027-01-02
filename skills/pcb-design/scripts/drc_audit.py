@@ -443,7 +443,8 @@ def cmd_gerber_match(args: argparse.Namespace) -> int:
         proc = subprocess.run(cmd, capture_output=True, text=True)
         fresh_files = [p for p in sorted(fresh_dir.iterdir()) if p.is_file() and p.suffix.lower() != ".gbrjob"]
         if proc.returncode != 0 or not fresh_files:
-            return _err(f"kicad-cli gerber export failed (rc={proc.returncode}): {proc.stderr[-300:]}")
+            newer = written_by_newer(pcb, subprocess.run([cli, "version"], capture_output=True, text=True).stdout.strip())
+            return _err(f"the board was written by KiCad {newer}, and the installed kicad-cli cannot open it: compare the Gerbers with KiCad {newer}" if newer else f"kicad-cli gerber export failed (rc={proc.returncode}): {proc.stderr[-300:]}")
 
         if target.is_file() and target.suffix.lower() == ".zip":
             cmp_dir = tmp / "target"

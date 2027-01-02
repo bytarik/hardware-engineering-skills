@@ -609,6 +609,8 @@ def check_mates(d: Netlist, mates: list[tuple[Netlist, dict[str, str]]]):
                 a, b = d.pins[ref][pin][0], other.pins[far][pin][0]
                 if d.is_gnd(a) != other.is_gnd(b) and not loose(a) and not loose(b) and (d.is_supply(a) or other.is_supply(b)):
                     yield "VIOLATION", "mate-ground", ref, f"pin {pin} is {short(a)} here and {short(b)} on {far} of the other board: a supply meets ground"
+                elif d.is_gnd(a) != other.is_gnd(b) and not loose(a) and not loose(b) and (line := short(b) if d.is_gnd(a) else short(a)) and not line.startswith("Net-(") and not re.search(r"DET|PRES|SENS|ID|CFG|CONF|SEL|STRAP|BOOT|ADDR|EN$|PLUG|SHIELD|CHASSIS|EARTH", line, re.I):
+                    yield "VIOLATION", "mate-ground", ref, f"pin {pin} is {short(a)} here and {short(b)} on {far} of the other board: a signal is held at ground"
                 elif not alike(short(a), short(b)) and not (loose(a) and loose(b)):
                     differ.append(f"{pin} ({'open' if loose(a) else short(a)} / {'open' if loose(b) else short(b)})")
             if differ:

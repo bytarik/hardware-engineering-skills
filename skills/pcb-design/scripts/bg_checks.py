@@ -392,7 +392,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
         push_pull_drivers: list[str] = []
         any_drivers: list[str] = []
         strict_inputs: list[str] = []
-        has_passive = False
+        has_passive = unknown = False
         on_cap = any(g.nodes[t.ref].is_a("C") for t in nn.terminals)
         coupled = any(g.nodes[t.ref].is_a("C") and not any(g.is_gnd_net(x) for x in g.nodes[t.ref].other_nets(nname)) for t in nn.terminals)  # a signal comes through the capacitor
         for t in nn.terminals:
@@ -401,6 +401,8 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
             role = ps.get("role", "")
             if ps:
                 checked_pins += 1
+            if not role and cn.is_a("U") and t.kicad_type.lower() in ("passive", "unspecified", "") and not dumb(t.ref):
+                unknown = True  # an optocoupler or a symbol without pin types may be the driver
             if not cn.is_a("(U|C|TP|D|Q)"):  # a resistor, plug, button, crystal, coil, or a part of unknown kind may set the level
                 has_passive = True
             # Determine driver vs input from explicit pin_spec first, then KiCad pintype
@@ -418,7 +420,7 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
                     any_drivers.append(f"{t.ref}.{t.pin}")
                 elif kt in ("bidirectional", "open_collector", "open_emitter", "tri_state"):
                     any_drivers.append(f"{t.ref}.{t.pin}")
-                elif kt == "input" and not (on_cap and (coupled or CAP_ONLY_PIN_RE.fullmatch(t.fn) or re.search(r"BP$|VMID|VCM|VR[PN]$|REF", t.fn))) and not PORT_PIN.match(t.fn) and not dumb(t.ref):
+                elif kt == "input" and not cn.is_a("D") and not (on_cap and (coupled or CAP_ONLY_PIN_RE.fullmatch(t.fn) or re.fullmatch(r"IN[LR][-+NP]?", t.fn) or "RST" in t.fn.upper() and re.match(r"(STM32|GD32|CH32|AT32|APM32|N32)", cn.value, re.I) or re.search(r"BP$|VMID|VCM|VR[PN]$|REF", t.fn))) and not PORT_PIN.match(t.fn) and not dumb(t.ref):
                     strict_inputs.append(f"{t.ref}.{t.pin}({t.fn or kt})")
 
         if len(push_pull_drivers) >= 2:
@@ -428,8 +430,8 @@ def check_c2_interface(g: BoardGraph, target_block: str | None = None) -> CheckS
                 add("VIOLATION", scope, "multi-driver",
                     f"net {nn.short_name} has {len(distinct_refs)} push-pull drivers: {', '.join(push_pull_drivers[:4])}")
         if strict_inputs and len(nn.terminals) > 1 and not any_drivers and not has_passive and not nn.is_supply and nn.v_range is None:
-            add("VIOLATION", scope, "undriven-input",
-                f"net {nn.short_name} feeds input(s) {', '.join(strict_inputs[:4])} with no driver, pull resistor, or supply")
+            add("REVIEW" if unknown else "VIOLATION", scope, "undriven-input",
+                f"net {nn.short_name} feeds input(s) {', '.join(strict_inputs[:4])} with no driver, pull resistor, or supply" + (", unless a pin that its symbol calls passive drives it" if unknown else ""))
 
     # 3. Logic threshold margins & Pin absolute-max / ESD clamp / Back-feed (including powered-off rails!)
     power_states: set[str] = {nn.powered_when for nn in g.nets.values() if nn.powered_when}

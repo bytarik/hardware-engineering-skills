@@ -35,7 +35,7 @@ python3 -B <S>/scripts/ledger.py accept design/ledger.json design/gates/netlist.
 
 **Ledger fields:** `quote` must stand in the datasheet text, `page` is for the reader and is not checked. `source` names another document when the proof is not in the datasheet of the part, for example `"source": "AN2606.pdf"`. A `quotes-not-checked` or `tolerance-without-quote` line keeps the ledger open (exit code 2).
 
-**Change plan:** `{"changes": [{"id": "1", "why": "RE and DE float in reset", "parts": ["R48"], "expect": {"R48": "10k", "R48.2": "GND"}}]}`. Without `expect` a new part with the wrong value or on the wrong rail counts as planned.
+**Change plan:** `{"changes": [{"id": "1", "why": "RE and DE float in reset", "parts": ["R48"], "expect": {"R48": "10k", "R48.2": "GND"}}]}`. Without `expect` a new part with the wrong value or on the wrong rail counts as planned. A change of copper alone goes under `layout` with the parts or nets it may touch: `{"id": "2", "why": "C39 closer to U3", "layout": ["C39"]}`. With `design/baseline.kicad_pcb` in place, every other part that moved and every other net with new copper (ground excepted) is a violation, and without a plan the check is not done.
 
 ## 1. Gates, evidence, release manifest
 

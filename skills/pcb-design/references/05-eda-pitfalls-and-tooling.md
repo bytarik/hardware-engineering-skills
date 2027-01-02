@@ -89,7 +89,7 @@ An agent without a graphical editor can write a complete KiCad project. One file
 7. **Fill and check.** `pcbnew` 9.0.0 crashes when zones are filled on a board that was only built in memory: save it, load it in a new process, fill, save. Keep a copy of `.kicad_pro`, saving the board may rewrite it.
 8. **Audit the copper** with the board graph on the routed board, `esd-ground`, `open-vias`, and `gerber-match`. DRC was at 0 while surge clamps hung on a single via.
 9. **Regenerating the ledger by script defeats it.** Only the entries whose surroundings did not change may be carried over; close the others one by one with `ledger.py accept`.
-10. **Revise, do not rebuild.** Running all scripts again moves most tracks, and the old review is worth nothing. Load the accepted board, keep its copper as fixed obstacles, remove only the tracks of the planned nets, and route those. `pcb_audit.py layout-diff` against `design/baseline.kicad_pcb` must then name the planned nets and parts and no others.
+10. **Revise, do not rebuild.** Running all scripts again moves most tracks, and the old review is worth nothing. Load the accepted board, keep its copper as fixed obstacles, remove only the tracks of the planned nets, and route those. `pcb_audit.py layout-diff` against `design/baseline.kicad_pcb` must then name the planned nets and parts and no others; with `--plan` (and always in `run_checks.py`) it fails if it does.
 
 ### 1D. Hardware-as-Code Principles
 - **Single source of truth & determinism:** Generate schematic, intent assertions, BOM, and placement from one authoritative definition; sort pad lists deterministically before passing them to routers so schematic reordering never perturbs routing.

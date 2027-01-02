@@ -285,7 +285,7 @@ def auto_config(folder: Path, board: str | None, work: Path) -> dict:
     checks += [] if not found else [{"name": "outline", "run": ["pcb_audit.py", "density", str(pcb), "--max-cell-pct", "1e9"]}, {"name": "decoupling", "run": ["pcb_audit.py", "decoupling", str(pcb), *(["--netlist", str(net)] if net.is_file() else [])]}, {"name": "screws", "run": ["pcb_audit.py", "mounting-holes", str(pcb), "--allow-no-holes"]}]
     have = {n: next((p for p in (folder / "design" / n, pcb.parent / "design" / n, pcb.parent / n) if p.is_file()), None) for n in ("board-graph.json", "ledger.json", "intent.json", "change-plan.json", "baseline.xml", "baseline.kicad_pcb")}
     if have["baseline.kicad_pcb"] and found:
-        checks.append({"name": "copper changes", "run": ["pcb_audit.py", "layout-diff", str(have["baseline.kicad_pcb"]), str(pcb)]})
+        checks.append({"name": "copper changes", "run": ["pcb_audit.py", "layout-diff", str(have["baseline.kicad_pcb"]), str(pcb), "--plan", str(have["change-plan.json"] or have["baseline.kicad_pcb"].with_name("change-plan.json"))]})
     if net.is_file():
         checks.append({"name": "wiring", "run": ["netlist_rules.py", str(net)]})
         graph, led = have["board-graph.json"], have["ledger.json"]

@@ -10,6 +10,7 @@ Exit codes: 0 clean | 1 violation | 2 uncheckable (missing pin, corrupt file, di
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import heapq
 import json
 import math
@@ -2139,6 +2140,28 @@ def cmd_layout_diff(args: argparse.Namespace) -> int:
     moved = sorted(r for r in was if r in now and was[r] != now[r])
     print(f"TOUCHED {len(touched)} net(s) with other tracks or vias: {', '.join(touched[:15]) or 'none'}" + (f" and {len(touched) - 15} more" if len(touched) > 15 else "")
           + f" | moved parts: {', '.join(moved[:10]) or 'none'} | added: {', '.join(sorted(set(now) - set(was))[:10]) or 'none'} | removed: {', '.join(sorted(set(was) - set(now))[:10]) or 'none'}")
+    unplanned = missing = 0
+    if args.plan and (touched or moved or set(was) ^ set(now)):
+        try:
+            items = json.loads(Path(args.plan).read_text(encoding="utf-8"))["changes"] if Path(args.plan).is_file() else None
+            said = [(key, str(pat)) for i in items or [] for key in ("pins", "parts", "nets", "layout") for pat in i.get(key) or []]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return _err(f"Plan {args.plan}: {exc!r}")
+        fits = lambda name, *keys: any(k in keys and fnmatch.fnmatchcase(name, pat) for k, pat in said)
+        parts = {r for r in {*was, *now} if fits(r, "parts", "layout") or any(k == "pins" and pat.split(".")[0] == r for k, pat in said)}
+        nets = {_short(p.net, q[0]) for q in sides for r in parts if r in q[0].footprints for p in q[0].footprints[r].pads if p.net}
+        stray_parts = sorted(r for r in {*moved, *(set(was) ^ set(now))} if r not in parts)
+        stray_nets = [n for n in touched if n not in nets and not fits(n, "nets", "layout") and not _is_ground(n, new[0])]
+        if items is None:
+            missing = 1
+            print(f"MISSING no plan at {args.plan}: nobody wrote down why this copper and these parts changed")
+        elif stray_parts or stray_nets:
+            unplanned = 1
+            print("VIOLATION unplanned layout change: " + "; ".join(f"{what} {', '.join(x[:12])}" + (f" and {len(x) - 12} more" if len(x) > 12 else "") for what, x in (("parts", stray_parts), ("nets", stray_nets)) if x) + ". Undo it, or add it to the plan with a reason ('layout')")
+        for key, pat in said:
+            if key == "layout" and not fnmatch.filter([*touched, *moved, *(set(was) ^ set(now))], pat):
+                unplanned = 1
+                print(f"VIOLATION planned layout change of {pat} did not happen")
     for net in common:
         name = _short(net, new[0])
         if net in old[4] or net in new[4]:
@@ -2178,7 +2201,7 @@ def cmd_layout_diff(args: argparse.Namespace) -> int:
     print(f"LAYOUT DIFF: {len(common)} common nets | violations: {bad} | to review: {notes} | {poured} poured net(s): re-run copper_solver.py with the same rules")
     if not bad and args.nets and (gone or poured):
         return _err("Some of the named nets are poured or renamed, so their neck was not compared.")
-    return 1 if bad else 0
+    return 1 if bad or unplanned else 2 if missing else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2262,6 +2285,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_f.add_argument("old", help="Last accepted .kicad_pcb")
     p_f.add_argument("new", help="Re-routed .kicad_pcb")
     p_f.add_argument("--nets", default="", help="Regex of nets whose neck must not shrink; without it changes are only listed for review")
+    p_f.add_argument("--plan", default="", help="design/change-plan.json: parts and nets outside its pins, parts, nets, and layout must not change")
     p_f.add_argument("--neck-pct", type=float, default=20.0, help="Allowed neck shrink in percent (default 20)")
     p_f.add_argument("--length-pct", type=float, default=20.0, help="Track growth worth a review note (default 20)")
     p_f.set_defaults(func=cmd_layout_diff)

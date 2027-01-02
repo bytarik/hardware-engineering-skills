@@ -400,7 +400,7 @@ def diff(old: Nets, new: Nets, plan: dict[str, Any] | None) -> list[tuple[str, s
         left = [str(pat) for key in ("pins", "parts") for pat in i.get(key) or [] if (k, str(pat)) not in used]
         if k in done and left:
             out.append(("VIOLATION", "not-done", f"planned change {i.get('id', k + 1)}: nothing happened to {', '.join(left)}"))
-        if k not in done:
+        if k not in done and not (i.get("layout") and not any(i.get(key) for key in ("pins", "parts", "nets", "expect"))):  # a change of copper alone is judged by pcb_audit.py layout-diff
             out.append(("VIOLATION", "not-done", f"planned change {i.get('id', k + 1)} ({str(i['why'])[:80]}) is not in the new netlist"))
     return out
 

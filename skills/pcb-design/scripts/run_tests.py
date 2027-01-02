@@ -970,6 +970,10 @@ def test_field_checks(d: Path) -> list[tuple[str, bool]]:
     ends2 = _fp("U1", 10, 20, _pad("1", "SW")) + _fp("L1", 50, 20, _pad("1", "SW"))
     tr = lambda x1, x2, w, y=20, net="SW": f'  (segment (start {x1} {y}) (end {x2} {y}) (width {w}) (layer "F.Cu") (net "{net}"))\n'
     wide = pcb("ld_old", ends2 + tr(10, 50, 0.5))
+
+    def plan_file(name: str, **what: list[str]) -> str:
+        (d / f"{name}.json").write_text(json.dumps({"changes": [{"id": "1", "why": "test", **what}]}), encoding="utf-8")
+        return str(d / f"{name}.json")
     thin = pcb("ld_thin", ends2 + tr(10, 29, 0.5) + tr(29, 31, 0.18) + tr(31, 50, 0.5))
     spur = pcb("ld_spur", ends2 + tr(10, 50, 0.5) + tr(30, 31, 0.18))
     open_ = pcb("ld_open", ends2 + tr(10, 29, 0.5) + tr(31, 50, 0.5))
@@ -983,6 +987,10 @@ def test_field_checks(d: Path) -> list[tuple[str, bool]]:
         ("return-path: 2 mm detour passes, but not with a 2 mm limit", chk(au, 0, "violations: 0", "return-path", split("rp1", 1), "--nets", "SCK") and chk(au, 1, "violations: 1", "return-path", split("rp1", 1), "--nets", "SCK", "--max-extra-mm", "1.5")),
         ("return-path: track two layers from the plane is not a pass", chk(au, 2, "without a ground plane", "return-path", split("rpb", 8, "B.Cu", seg("/SCK2", "F.Cu").replace("20)", "70)")), "--nets", "SCK")),
         ("return-path: a pour full of tracks is not a plane", chk(au, 2, "No solid ground plane", "return-path", pcb("rpn", seg("/SCK", "F.Cu") + _zone("GND", "F.Cu", _rect(0, 0, 80, 80))))),
+        ("layout-diff: with a plan, copper and parts outside it are a violation, without one the check is not done, and planned copper that did not change is named",
+         chk(au, 2, "MISSING no plan", "layout-diff", wide, thin, "--plan", str(d / "none.json")) and chk(au, 1, "unplanned layout change: nets SW", "layout-diff", wide, thin, "--plan", plan_file("p1", nets=["OTHER"]))
+         and chk(au, 0, "LAYOUT DIFF", "layout-diff", wide, thin, "--plan", plan_file("p2", layout=["SW"])) and chk(au, 1, "of L1 did not happen", "layout-diff", wide, thin, "--plan", plan_file("p3", layout=["SW", "L1"]))
+         and chk(au, 0, "LAYOUT DIFF", "layout-diff", wide, wide, "--plan", str(d / "none.json"))),
         ("layout-diff: identical layouts are clean", chk(au, 0, "violations: 0 | to review: 0", "layout-diff", wide, wide, "--nets", "SW")),
         ("layout-diff: new 0.18 mm neck in a 0.5 mm path", chk(au, 1, "narrowest copper L1.1 to U1.1 went 0.50 -> 0.18", "layout-diff", wide, thin, "--nets", "SW") and chk(au, 0, "REVIEW SW: narrowest", "layout-diff", wide, thin)),
         ("layout-diff: thin side spur is not a neck", chk(au, 0, "violations: 0 | to review: 0", "layout-diff", wide, spur, "--nets", "SW")),
@@ -1448,6 +1456,19 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
         go("pcb_audit.py", "netlist", str(pcb), "--out", str(d / f"lent-{kind}.xml"))
         return str(d / f"lent-{kind}.xml")
 
+    def sketch_bead() -> bool:
+        net = xml("bead", {"U1": "AP2204", "FB1": "600R", "U2": "MCU", "J1": "IN"}, {"VBUS": "J1.1 U1.1/VIN/power_in", "+3V3": "U1.3/VOUT/power_out FB1.1 U2.1/VDD/power_in", "+3V3A": "FB1.2 U2.2/VDDA/power_in", "GND": "J1.2 U1.2/GND/power_in U2.3/VSS/power_in"})
+        Path(net).write_text(Path(net).read_text(encoding="utf-8").replace("<value>AP2204</value>", '<value>AP2204</value><libsource lib="R" part="AP2204" description="linear regulator"/>'), encoding="utf-8")
+        go("board_graph.py", "draft", net, "--out", str(d / "bead.json"))
+        return [b["type"] for b in json.loads((d / "bead.json").read_text(encoding="utf-8"))["blocks"]].count("filter") == 1
+
+    def undriven_ok() -> bool:
+        net = xml("und", {"U1": "LNK3202", "U2": "PC817", "U3": "STM32F030", "C1": "100n", "U4": "PAM8403", "C2": "1u", "U5": "X", "C3": "1n", "J1": "P"},
+                  {"FBK": "U1.2/FB/input U2.3//passive", "RS": "U3.4/NRST/input C1.1", "INR": "U4.1/INR/input C2.1", "CUT": "U5.1/EN/input C3.1", "VS": "J1.2 U1.3/VIN/power_in", "GND": "C1.2 C2.2 C3.2 J1.1 U1.1/GND/power_in U3.1/VSS/power_in U4.2/GND/power_in U5.2/GND/power_in"})
+        (d / "und.json").write_text(json.dumps({"schema_version": 1, "ambient_c": [0, 40], "supplies": {"VS": {"connector": "J1", "v_range": [4, 6]}}, "nets": {"VS": {"v_range": [4, 6]}}, "nodes": {}, "blocks": [{"name": "l", "type": "load", "stage": "schematic", "in": "VS", "parts": ["U1"], "current_a": 0.1, "source": "x"}]}), encoding="utf-8")
+        said = [x for x in go("board_graph.py", "check", str(d / "und.json"), net)[1].splitlines() if "undriven-input" in x]
+        return len(said) == 2 and any("REVIEW" in x and "FBK" in x for x in said) and any("VIOLATION" in x and "CUT" in x for x in said)
+
     return [
         ("half board: parts without copper, some copper, and every net with copper are three stages", "STAGE placed, not routed: 3 parts" in bare[1] and "0 of 3 nets" in bare[1] and bare[0] == 2
          and "STAGE partly routed" in half[1] and "1 of 3 nets" in half[1] and half[0] == 2 and "STAGE routed" in done[1] and done[0] == 0),
@@ -1570,6 +1591,9 @@ def test_half_boards(d: Path) -> list[tuple[str, bool]]:
          and "[supply-pin] U1" in rules(xml("rd2", {"U1": "LDO", "C1": "1u", "U2": "X"}, {"VBAT": "U1.3/GND/power_in C1.2 U2.1/Z/power_in", "VISO": "U1.1/IN/power_in C1.1"}))),
         ("project scan: a parts list belongs to the board it is named after, else to the nearest one", (lambda o, a, b: o(Path("/p/A/fab/A_BOM.csv"), [a, b]) == [a] and o(Path("/p/B/fab/bom.csv"), [a, b]) == [b] and o(Path("/p/bom.csv"), [a, b]) == [a, b])(__import__("project_scan").owners, Path("/p/A/A.kicad_pcb"), Path("/p/B/B.kicad_pcb"))),
         ("one command: two versions of one board are not plugged into each other", "MATES" not in go("run_checks.py", folder("twins", {n: plug_part("J1", "GND", "+3V3", "SIG_A", "SIG_B", "SIG_C") + cap + res for n in ("full", "lite")}))[1]),
+        ("draft: one bead is one block, also when it is reached from both sides", sketch_bead()),
+        ("graph: an input that only an optocoupler without pin types can drive is a question, NRST of an STM32 with its capacitor is none, an unused audio input on a capacitor neither", undriven_ok()),
+        ("rules: a signal that meets ground in the plug is a violation, a detect pin is none", "a signal is held at ground" in plug("plsig", "GND", "+5V", "GND", "B") and "mate-ground" not in rules(xml("det1", {"J1": "H", "U1": "X"}, {"GND": "J1.1 U1.1/GND/power_in", "A": "J1.2", "PLUG_DET": "J1.3", "B": "J1.4"}), "--mate", xml("det2", {"J9": "H", "U3": "X"}, {"GND": "J9.1 J9.3 U3.1/GND/power_in", "A": "J9.2", "B": "J9.4"}), "J1:J9")),
         ("a file of a newer KiCad is named as such, an older or unnamed one is not", newer('(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")', "9.0.0") == "10.0" and newer('(kicad_pcb (version 20241229) (generator_version "9.0")', "9.0.4") == "" and newer("(kicad_pcb (version 20221018) (generator pcbnew)", "9.0.0") == ""),
     ]
 

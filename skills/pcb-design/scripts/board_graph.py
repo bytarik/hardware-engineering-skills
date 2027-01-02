@@ -1275,7 +1275,7 @@ def _draft_power_path(g: BoardGraph, draft_net: Any, taken: set[str], returns: s
         for t in g.nets[net].terminals:
             cn = g.nodes[t.ref]
             legs = {p.net for p in cn.pins.values() if not re.fullmatch(r"G\d?|GATE", p.fn, re.I)}
-            if cn.ref in taken or any(cn.ref in g.twins(b) for b, _ in found) or len(legs) != 2 or any(g.is_gnd_net(n) or n in returns for n in legs):
+            if cn.ref in taken or any(cn.ref in (*g.twins(b), b.get("l")) for b, _ in found) or len(legs) != 2 or any(g.is_gnd_net(n) or n in returns for n in legs):
                 continue
             far = next(n for n in legs if n != net)
             tvs = re.search(r"SM[ABCDF]J|SMF|TVS|P[46]SM|zener|ESD", f"{cn.value} {cn.about}", re.I)
