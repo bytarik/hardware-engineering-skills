@@ -539,10 +539,13 @@ def _diode_paths(g: BoardGraph, net: str, goal, used: tuple[str, ...] = ()) -> l
         two_way = _clamps(cn) and (re.search(r"bidir", f"{cn.about} {cn.sym}", re.I) or re.search(r"(SMAJ|SMBJ|SMCJ|SMDJ|P6SMB|P4SMA|SMF|1\.5KE|P6KE|SM15T|SM6T)\d+(\.\d+)?CA?Y?(?![A-Z])", cn.value, re.I) or all(re.fullmatch(r"A_?\d", n, re.I) for n in every))
         for far in dict.fromkeys(cn.other_nets(net)):
             here, there = _pole(names(net), every), _pole(names(far), every)
+            way: bool | str | None
+            if "" in (here, there):
+                continue  # a pin without a function
             if two_way:
-                way: bool | str | None = "both"
-            elif "" in (here, there) or (here == there and here is not None):
-                continue  # a pin without a function, or from anode to anode of a pair: two diodes against each other
+                way = "both"
+            elif here == there and here is not None:
+                continue  # from anode to anode of a pair: two diodes against each other
             elif {"A1", "A2", "K1", "K2"} <= {n.upper() for n in every} and not {n[-1:] for n in names(net)} & {n[-1:] for n in names(far)}:
                 continue  # two separate diodes in one package
             else:
@@ -615,6 +618,9 @@ def check_inductive_loads(g: BoardGraph, add) -> None:
                     break
                 walked.add(up)
                 nets, switch = [*nets, *behind_shunt(g, up)], makers.get(up)
+        if said and low and not net:
+            add("REVIEW", b["name"], "freewheel-not-judged", f"no pin of {switch['part']} is called drain or output; name the net of the load as 'out' in its switch block")
+            continue
         if low and not rail:
             add("REVIEW", b["name"], "freewheel-not-judged", f"the switch block of {switch['part']} names no supply ('in'), so the way of the coil current from {g.sheet_short(net)} was not looked at")
             continue
