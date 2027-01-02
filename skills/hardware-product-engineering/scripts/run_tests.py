@@ -298,6 +298,43 @@ def main() -> int:
             and c_i2 == 0 and "{cmd:echo PWNED_INJECTION}" in o_i2 and "cmd: echo PWNED_INJECTION" not in o_i2,
         ))
 
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        fake_pem = "-----BEGIN " + "RSA PRIVATE KEY-----\nFAKEVALUE\n"  # split, so that no scanner takes this file for a leak
+        fake_token = "gh" + "p_" + "FAKEVALUE" * 4
+
+        def packet(body: str, *args: str):
+            (td / "t.txt").write_text(body, encoding="utf-8")
+            return run(rp, "--template", str(td / "t.txt"), "--root", str(td), "--out", str(td / "packet.txt"), *args)
+
+        bad_names = [".env", ".env.production", "prod.env", "SECRETS.h", "wifi_secrets.h", "mqtt-credentials.json", "credentials", "id_ed25519", "id_ed25519_prod", "id_rsa.bak", "mosquitto.passwd", "passwd.txt", "prod.env.bak", "server.key", "push.p8", ".npmrc",
+                     "secrets/wifi.h", "prod.template.key", ".env.example.local"]
+        good_names = [".env.example", "secrets.h.example", "secrets.example.h", "ca_root.pem", "id_rsa.pub", "keyboard.txt", "secretary.md", "environment.txt"]
+        for n in bad_names + good_names:
+            (td / n).parent.mkdir(exist_ok=True)
+            (td / n).write_text("FAKEVALUE\n", encoding="utf-8")
+        refused = [packet("{file:" + n + "}") for n in bad_names] + [packet("{cmd:cat .env}", "--allow-cmd"),  packet("{cmd:cat \"secrets/wifi.h\"|sort}", "--allow-cmd")]
+        nothing_written = not (td / "packet.txt").exists()
+        results.append(("review_packet: files that usually hold credentials are refused, value not printed", nothing_written and all(
+            c == 2 and "credentials" in e and "FAKEVALUE" not in o + e for c, o, e in refused)))
+        lists_env = ["env", "printenv API_KEY", "export -p", "true && env", "/usr/bin/env | sort", "(env)"]
+        results.append(("review_packet: commands that list the environment are refused, others are not", all(
+            packet("{cmd:" + k + "}", "--allow-cmd")[0] == 2 for k in lists_env) and all(packet("{cmd:" + k + "}", "--allow-cmd")[0] == 0 for k in ("echo environment set up", "echo set -e"))))
+        (td / "packet.txt").unlink()
+        results.append(("review_packet: sample files and look-alike names still work", all(packet("{file:" + n + "}")[0] == 0 for n in good_names)))
+
+        (td / "packet.txt").unlink()
+        (td / "ota.bin").write_bytes(b"\x00\x01FAKEVALUE")
+        c, o, e = packet("{file:ota.bin}")
+        results.append(("review_packet: binary file is refused", c == 2 and "Binary" in e and not (td / "packet.txt").exists()))
+        (td / "notes.txt").write_text("log\n" + fake_pem, encoding="utf-8")
+        (td / "key.pem").write_text(fake_pem, encoding="utf-8")
+        (td / "build.log").write_text("token " + fake_token + "\n", encoding="utf-8")
+        hidden = [packet("{file:notes.txt}"), packet("{file:build.log}"), packet("pasted " + fake_token), packet("{file:key.pem}"), packet("broker mqtts://dev:" + "FAKEVALUE@broker.local"),
+                  packet("{cmd:" + f'"{sys.executable}" -c "print(open(\'notes.txt\').read())"' + "}", "--allow-cmd")]
+        results.append(("review_packet: private key or token in a file, the template, or command output is refused", not (td / "packet.txt").exists() and all(
+            c == 2 and "token" in e and "FAKEVALUE" not in o + e for c, o, e in hidden)))
+
     c, o, e = run(VAL, str(S.parent))
     results.append(("package: validate_skill (0 errors, 0 warnings)", c == 0 and "WARNING:" not in o and "ALL CHECKS PASSED" in o))
 

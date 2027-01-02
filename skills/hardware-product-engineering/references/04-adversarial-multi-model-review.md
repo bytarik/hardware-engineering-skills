@@ -23,6 +23,7 @@ The agent or engineer who produced a design naturally re-confirms its own assump
 ## 2. Three-Stage Workflow: Full Context → Narrow Math → Closure Diff
 
 - **Embed primary sources programmatically — never paraphrase:** Inject schematics, code, BOM excerpts, and command outputs using `{file:rel/path}` and opt-in `{cmd:...}` in `scripts/review_packet.py`. Manual summaries hide the exact bug you need caught.
+- **No credentials in a packet:** a packet leaves your machine. The script refuses names that usually hold credentials (`.env`, `*.key`, `wifi_secrets.h`), binary files, and text with a private key or a known token format. It does not recognise an ordinary password, for example one in `sdkconfig` or in a `#define`, so read the packet before you send it.
 - **Say what nobody read:** attach the output of `project_scan.py`, `ledger.py check`, and `run_checks.py <folder>` of the `pcb-design` skill. A reviewer who sees the unread sheets, open pins, and `NOT CHECKED` lines starts where the faults are.
 - **Round 1 — Full-system overview:** Share goals, architecture, schematic/code excerpts, measurements, and pass/fail criteria in one view so cross-layer contradictions surface immediately.
 - **Round 2 — Narrow quantitative questions:** Ask targeted questions containing formula, result, limit, and verdict (preserves context budget and sharpens math verification).

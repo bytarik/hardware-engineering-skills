@@ -4,6 +4,8 @@
 Uses Python 3.10+ standard library only.
 Expands {file:rel/path} placeholders from --root (rejecting absolute and escaping paths).
 Expands {cmd:...} only when --allow-cmd is passed explicitly.
+Refuses names that usually hold credentials (.env, *.key, *secrets*), binary files, and any text with a private key or a
+known token format in it, because a packet is meant to be sent to somebody else. This is a net, not a guarantee.
 Exit codes: 0 ok | 2 missing file, security violation, or malformed input.
 """
 from __future__ import annotations
@@ -36,6 +38,16 @@ blind spots, unnecessary complexity, and cost/supply-chain risks. Challenge at l
 
 MACRO_RE = re.compile(r"\{(file|cmd):([^}]+)\}")
 
+SECRET_NAME_RE = re.compile(
+    r"(.+)?\.env(\..+)?|\.netrc|\.npmrc|\.pypirc|(.*[._-])?id_(rsa|dsa|ecdsa|ed25519)([._-](?!pub$).*)?|(.*[._-])?(ht)?passwd([._-].*)?|(.*[._-])?(credentials?|secrets?)([._-].*)?|.+\.(key|p8|p12|pfx|jks|keystore)",
+    re.IGNORECASE,
+)
+SECRET_SAMPLE_RE = re.compile(r".*\.(example|sample|template)(\.(h|hpp|c|py|json|ya?ml|toml|ini|cfg|txt|md))?", re.IGNORECASE)
+SECRET_TEXT_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----|\bA[KS]IA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}|\bgh[pousr]_[A-Za-z0-9]{36,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{40,}|\bglpat-[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bsk-[A-Za-z0-9_-]{32,}|\b[sr]k_live_[A-Za-z0-9]{16,}|://[^/\s:@\"'<>{}$]+:[^/\s@\"'<>{}$]{6,}@"
+)
+
 
 def _err(msg: str) -> int:
     print(f"ERROR: {msg}", file=sys.stderr)
@@ -54,6 +66,19 @@ def _resolve_safe(root: Path, rel: str) -> Path:
     return p
 
 
+def _refuse_secret_name(*paths: str) -> None:
+    for path in paths:
+        for name in re.split(r"[\\/]", path):
+            if SECRET_NAME_RE.fullmatch(name) and not SECRET_SAMPLE_RE.fullmatch(name):
+                raise ValueError(f"Name usually holds credentials, not embedded: {name} (share a copy without the values, e.g. {name}.example)")
+
+
+def _refuse_secret_text(text: str, where: str) -> str:
+    if SECRET_TEXT_RE.search(text):
+        raise ValueError(f"Private key or access token found, packet not written: {where}")
+    return text
+
+
 def expand_template(text: str, root: Path, allow_cmd: bool, max_file_bytes: int = 120_000) -> str:
     """Single-pass macro expansion over the original template only (never re-scans embedded file content)."""
     def rep_macro(m: re.Match[str]) -> str:
@@ -61,20 +86,26 @@ def expand_template(text: str, root: Path, allow_cmd: bool, max_file_bytes: int 
         arg = m.group(2).strip()
         if kind == "file":
             p = _resolve_safe(root, arg)
+            _refuse_secret_name(arg, str(p.relative_to(root)))
             raw = p.read_bytes()
             if len(raw) > max_file_bytes:
                 raise ValueError(f"File exceeds size limit ({len(raw)} > {max_file_bytes} bytes): {arg}")
+            if b"\0" in raw:
+                raise ValueError(f"Binary file, not embedded: {arg}")
             body = raw.decode("utf-8", errors="replace")
-            return f"\n--- {arg}\n{body.rstrip()}\n"
+            return f"\n--- {arg}\n{_refuse_secret_text(body, arg).rstrip()}\n"
         if not allow_cmd:
             raise ValueError(f"{{cmd:...}} requires --allow-cmd: {arg}")
+        if re.search(r"(^|[|&;(`\s/])(printenv\b|(set|(env|export|declare)(\s+-\w+)*)\s*([|>;&)`]|$))", arg):
+            raise ValueError(f"Lists the whole environment, which often holds credentials: {arg}")
+        _refuse_secret_name(*re.split(r"[\s'\"<>|;&()=]+", arg))
         proc = subprocess.run(
             arg, shell=True, cwd=str(root), capture_output=True, text=True, timeout=60
         )
         out = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
-        return f"\n--- cmd: {arg} (rc={proc.returncode})\n{out}\n"
+        return f"\n--- cmd: {arg} (rc={proc.returncode})\n{_refuse_secret_text(out, 'command output')}\n"
 
-    return MACRO_RE.sub(rep_macro, text)
+    return MACRO_RE.sub(rep_macro, _refuse_secret_text(text, "template"))
 
 
 def build_parser() -> argparse.ArgumentParser:
