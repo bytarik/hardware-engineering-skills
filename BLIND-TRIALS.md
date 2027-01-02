@@ -38,6 +38,22 @@ Between the rounds the gaps were closed and limits from the datasheets were adde
 | Charge-pump capacitor to ground | 2, 3 | Rule added after round 2. In round 3 it fired but measured from the wrong supply pin; corrected since |
 | A power net drawn 0.10 to 0.15 mm wide | 2 | Two errors corrected after round 2; found in round 3 |
 
+## A public board against its own history
+
+The [LibreSolar BMS C1](https://github.com/LibreSolar/bms-c1) is a tested 16-cell, 100 A battery board: about 210 parts, 4 layers, 5 sheets, CERN-OHL-W. Its issue list says what really went wrong, which makes it an answer key. The findings on the current version (v0.4.2, commit `7c2dcc1`) were written down **before** the README, test report, and issues were read. This is one board, and not a fourth blind round: the tool was corrected on it, mostly false alarms.
+
+| Reported by its users or maker | Result |
+|---|---|
+| [Voltage spikes destroy the buck converter](https://github.com/LibreSolar/bms-c1/issues/68) | **Found before reading:** the TVS clamps at 113 V, above the converter (85 V) and the MOSFETs (80 V) |
+| [Battery voltage too close to ground](https://github.com/LibreSolar/bms-c1/issues/10) | **Found before reading:** five net pairs at 67 V or more, 0.21 to 0.35 mm apart |
+| [87 to 91 C at 100 A without heat sink](https://github.com/LibreSolar/bms-c1/issues/42), 66 to 67 C above the room | **Calculated before reading:** MOSFETs 45 C (average one) to 64 C (busiest one) above the air, from the datasheet's test-board value, so a little too cool |
+| [Locating hole of the USB socket shorts 3.3 V to ground](https://github.com/LibreSolar/bms-c1/issues/55) (v0.4.0) | KiCad's DRC does not mention it, the rule was 0. Found by the second DRC with all rules on, **added after** reading the issue |
+| [MOSFET with the wrong pin order](https://github.com/LibreSolar/bms-c1/issues/36) (v0.3.1) | Found by the rule for transistor packages, **added after** reading. It reports the old version and is silent on the corrected one |
+| [Copper thickness in the note differs from the stackup](https://github.com/LibreSolar/bms-c1/issues/47) | Found by the project scan, **added after** reading |
+| [Is the reverse-polarity diode the wrong way round?](https://github.com/LibreSolar/bms-c1/issues/40), [pulse current of a small diode](https://github.com/LibreSolar/bms-c1/issues/33), [an unneeded diode](https://github.com/LibreSolar/bms-c1/issues/69) | **Not found.** Nothing calculates these parts; they are only listed as not calculated |
+
+The tool also reported two push-pull outputs on one CAN receive line. The schematic notes that only one of the two transceivers is fitted, but neither is marked so. Its first run on this board raised 17 violations; 7 were left after the false ones were corrected, and five of those are the spacing in the second row.
+
 ## Limits of this test
 
 - Two boards, 96 counted faults, and pickers that are AI models rather than engineers with field returns. The same model families were used while developing the checks, so they may share blind spots.

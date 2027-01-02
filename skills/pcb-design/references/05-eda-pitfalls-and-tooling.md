@@ -32,7 +32,37 @@ Lessons distilled from real production repositories and automated EDA runs:
 - **List-free rules are screening, not a gate:** `scripts/netlist_rules.py` produced no false violation on three real boards (679 parts), but caught only **2 of 22** faults that an independent reviewer chose blind. It sees names and topology (reversed parts, swapped buses, odd-one-out channels); it cannot see wrong *values* such as a 10× smaller inductor, an undersized fuse, or a bad RC. Those need `intent.json`, `pcb_calc.py`, the datasheet, and an independent reviewer reading the raw netlist.
 - **Part-name lists go stale:** an ESD, package, or bus-name regex silently misses the next vendor's part. Prefer pin types and topology; print what was *not* recognized.
 
-### 1B. Hardware-as-Code Principles
+### 1B. Where faults survive, and what catches them
+
+Each row cost somebody a board or a wrong review. The right column is the method, not a reminder to be careful.
+
+| Where it hides | Why everyone misses it | What catches it |
+|---|---|---|
+| **A design rule that is off or was lowered.** One public board shipped with copper 0.105 mm from a USB locating hole. Its copper-to-hole rule was 0, so DRC was silent, and in one batch the hole was plated and shorted 3.3 V to ground. | A clean DRC is read as "no fault", not as "no fault among the rules that are on" | `run_checks.py <folder>` runs DRC again on a copy with lowered, ignored, and excluded rules back on |
+| **Symbol pin order against the package** (`GDS` / `GSD`) | ERC and DRC agree with each other, both trust the symbol | `package-pinout` in `netlist_rules.py`; the pin ledger for everything else |
+| **A TVS that protects nothing:** its clamping voltage lies above the limit of the part behind it | The stand-off voltage looks right | clamp block in the board graph, with every protected part listed |
+| **Datasheet numbers from memory** | They are nearly right, and they look calculated | facts with page and quote in `ledger.py`; the quote must be in the text, the number in the quote |
+| **A second board, an old copy, or an unused sheet** in the folder | The first file that opens is taken for the project | `project_scan.py` |
+| **Parts list, netlist, or Gerber of another day** | File dates change with every copy | comparison by content: `project_scan.py`, `drc_audit.py gerber-match` |
+| **A side effect of a revision** | The review looks at what was meant to change | `ledger.py diff` with a plan: pins that moved without one |
+| **The unread remainder** ("the other pins are standard") | Nobody writes down what was not looked at | pins stay open in the ledger, parts stay uncalculated in the graph, `NOT CHECKED` lines |
+| **Text on the drawing that contradicts the data** (copper 70 um in the note, 35 um in the stackup) | The fabricator reads the note, the tool reads the file | `copper-note` in the scan; read every note |
+| **Equal parts that are wired unequally** | The first channel is checked, the others are "the same" | `same_as` in the ledger, `check_channels` in `netlist_rules.py` |
+| **Voltages that move together** (gate and source, cell taps) | Highest minus lowest gives absurd numbers, so the check is ignored | `rides` in the board graph |
+| **The current limit at its guaranteed end, not its typical one** | The curve in the datasheet shows typical | `i_max_from_r` with the datasheet minimum |
+
+**Reading traps in KiCad files and datasheets**
+
+- `300µ` on a shunt is 300 uOhm, `R001` is 1 mOhm, `2R2` is 2.2 Ohm. A reader that drops the unit is wrong by a factor of a million.
+- Ratings often sit in a symbol field ("Remarks: min. 100V"), not in the value.
+- Power resistors have three pads and two nets; four-terminal shunts have two current pins and two sense pins.
+- A net name is no proof of a connection, and a changed name no proof of a change: compare which pins are joined.
+- `dnp` may be set on the symbol, on the sheet, or only on the board. KiCad 6 keeps part numbers of all sheets in the root file, later versions in each sheet.
+- A reused sheet is one file and several circuits: count uses, not files.
+- A PDF that a tool cannot read returns an empty or garbled text, not an error. Look for a number you can see before trusting a search.
+- Assigning a pad's whole current to each layer, or to one via, invents hot spots. IPC-2221 treats a via as a long wire; between two pours the copper at both ends cools it.
+
+### 1C. Hardware-as-Code Principles
 - **Single source of truth & determinism:** Generate schematic, intent assertions, BOM, and placement from one authoritative definition; sort pad lists deterministically before passing them to routers so schematic reordering never perturbs routing.
 - **Single-command parallel verification:** Run independent checks concurrently (`& ... wait`) targeting 15–60 s turnaround; optimize slow tools with caching or compiled helpers instead of reducing test coverage.
 - **Multi-board families:** Drive core + daughterboard variants from one script suite via an environment selector (e.g., `BOARD=daughter`).
@@ -42,7 +72,9 @@ Lessons distilled from real production repositories and automated EDA runs:
 
 ## 2. Bundled Scripts & Open-Source Ecosystem
 
-- **Self-contained portable scripts bundled in `scripts/` (13 tools, Python 3.10+ stdlib only, zero mandatory third-party deps):**
+- **Self-contained portable scripts bundled in `scripts/` (Python 3.10+ stdlib only, zero mandatory third-party deps):**
+  - `scripts/project_scan.py` — Inventory of a project folder: boards, sheet tree, parity, switched-off rules, stale exports, reading list.
+  - `scripts/ledger.py` — Pin ledger with datasheet quotes, and netlist differences against a change plan.
   - `scripts/gate_state.py` — 11-phase gate state machine, evidence integrity, and SHA-256 release manifests.
   - `scripts/pcb_calc.py` — 15 deterministic physics, EMC, safety, PDN, SI, and lifetime calculators.
   - `scripts/intent_check.py` — Schematic intent assertions vs. KiCad XML netlist (structured list or flat pin map).
@@ -51,7 +83,7 @@ Lessons distilled from real production repositories and automated EDA runs:
   - `scripts/gerber_audit.py` — Released Gerber X2 + Excellon audit: unmasked vias in soldered pads with hole/solder volume ratio.
   - `scripts/netlist_rules.py` — *Experimental* list-free schematic screening with printed coverage.
   - `scripts/copper_solver.py` — *Experimental* DC solution of pours, tracks, and vias: drop, worst via share, local current density, grid error band.
-  - `scripts/run_checks.py` — Runs a JSON list of these checks in parallel and writes one verdict, JSON, and SARIF (`assets/checks-schema.md`).
+  - `scripts/run_checks.py` — Checks a whole project folder without a config, or runs a JSON list of checks; one verdict, JSON, and SARIF (`assets/checks-schema.md`).
   - `scripts/assembly_prep.py` — JLCPCB `cpl-fix` (top/bottom rotation & centroid offset, inch trap guard, orientation audit CSV) and `lcsc-check` (unofficial web-catalog JSON endpoint or `--mock-json`).
   - `scripts/datasheet_lookup.py` — Offline canonical OCM datasheet/errata/PCN URL builder & extensible regional search-query generator (`urls` and `bom-plan` with `--country` / `--extra-site`).
   - `scripts/validate_skill.py` — Agent Skills package integrity, symlink, link-parser, and Python syntax validator.

@@ -26,16 +26,24 @@ Goal: a board that is shown to work by numbers, files, and measurements, not one
 2. **Blocks first, then the whole.** Calculate each supply, switch, and motor stage alone, then all of them together at the lowest and highest input voltage.
 3. **Someone else looks.** Confirm the results that decide the design with a method that shares no formula with the first, and let a second reader try to break it.
 
-**Most useful first step on an existing KiCad board**
+**First command on any KiCad project, whole or scattered**
 
 ```bash
-kicad-cli sch export netlist --format kicadxml -o design/gates/netlist.xml board.kicad_sch
-python3 -B <S>/scripts/netlist_rules.py design/gates/netlist.xml                                   # wiring mistakes, no input needed
-python3 -B <S>/scripts/board_graph.py draft design/gates/netlist.xml --out design/board-graph.json # then fill the limits from the datasheets
-python3 -B <S>/scripts/board_graph.py check design/board-graph.json design/gates/netlist.xml --board board.kicad_pcb
+python3 -B <S>/scripts/project_scan.py <folder> --out design/intake.json --md design/intake.md   # every board, sheet, rule, and note; what contradicts what
+python3 -B <S>/scripts/run_checks.py <folder>                                                    # everything that needs no input, and what was NOT checked
 ```
 
-`<S>` is the folder of this file. What the file holds: [board-graph-schema.md](assets/board-graph-schema.md). All other commands: [09-commands.md](references/09-commands.md).
+**Then work in this loop. Do not skip a step because the board looks simple.**
+
+1. **Read everything on the reading list** in `intake.json`, tick each entry, and write one line of what it says. Several boards, missing sheets, or `rc=2`: ask or repair first. Notes on a sheet are requirements.
+2. **Freeze the start:** keep the first netlist as `design/baseline.xml`. For a new board this is the first netlist after the block plan.
+3. **Fill the two files that make a review complete.** `ledger.py draft` lists every pin of every chip, transistor, diode, and connector: give each a reason and a datasheet quote. `board_graph.py draft` lists the power blocks: give each its limits, from the same quotes. An open line means nobody looked.
+4. **Plan, then change one thing.** Write each intended change with its reason into `design/change-plan.json`. Change, export, run `run_checks.py <folder>` again. It reports what changed without a plan and what was planned and forgotten, and reopens every pin whose surroundings changed.
+5. **Done means:** scan with `--require-read` returns 0, the ledger returns 0, and every remaining line of the graph and the checks is fixed or answered in writing. Then tell the user what no tool and nobody judged.
+
+With `~*.lck` beside a board, KiCad has it open: that board is read-only for you.
+
+`<S>` is the folder of this file. What the graph holds: [board-graph-schema.md](assets/board-graph-schema.md). All other commands: [09-commands.md](references/09-commands.md).
 
 ## 1. Mode Selection (Avoid Over-Process)
 

@@ -294,6 +294,7 @@ def check_usb(d: Netlist):
 def check_power_parts(d: Netlist, rails: dict):
     table = [(re.compile(f"(?:{k})$"), v) for k, v in rails.items()]
     volts = lambda net: next((float(v[1]) for rx, v in table if rx.match(short(net))), None)
+    nominal = lambda net: next(((float(v[0]) + float(v[1])) / 2 if float(v[0]) > 0.8 * float(v[1]) else float(v[1]) / 1.09 for rx, v in table if rx.match(short(net))), None)
     for ref in d.value:
         if d.is_a(ref, "D"):
             k, a = d.by_function(ref, "K"), d.by_function(ref, "A")
@@ -326,7 +327,7 @@ def check_power_parts(d: Netlist, rails: dict):
                 low = [v for v, x in legs if d.is_gnd(x) and v]
                 high = [(v, x) for v, x in legs if not d.is_gnd(x) and v and volts(x)]
                 if len(low) == 1 and len(high) == 1:
-                    vref = volts(high[0][1]) / 1.09 / (1 + high[0][0] / low[0])
+                    vref = nominal(high[0][1]) / (1 + high[0][0] / low[0])
                     if not 0.38 <= vref <= 2.6:
                         yield "VIOLATION", "feedback", ref, f"divider {high[0][0]:g}/{low[0]:g} ohm needs a {vref:.2f} V reference to give {short(high[0][1])}: no common regulator has that"
                     else:

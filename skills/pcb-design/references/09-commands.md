@@ -3,6 +3,7 @@
 `<S>` is the folder that contains `SKILL.md`. Every script answers `--help`, needs only Python 3.10+, and returns `0` clean, `1` violation, `2` could not be checked. **`2` is never a pass.**
 
 ## Table of Contents
+- [0. Whole project: scan, one command, ledgers](#0-whole-project-scan-one-command-ledgers)
 - [1. Gates, evidence, release manifest](#1-gates-evidence-release-manifest)
 - [2. Calculators](#2-calculators)
 - [3. Whole-board calculation (board graph)](#3-whole-board-calculation-board-graph)
@@ -10,6 +11,19 @@
 - [5. Schematic screening without a list](#5-schematic-screening-without-a-list)
 - [6. Layout, DRC, Gerber, BOM, CPL, assembly, datasheets](#6-layout-drc-gerber-bom-cpl-assembly-datasheets)
 - [7. After changing this skill](#7-after-changing-this-skill)
+
+## 0. Whole project: scan, one command, ledgers
+
+```bash
+python3 -B <S>/scripts/project_scan.py <folder> --out design/intake.json --md design/intake.md
+python3 -B <S>/scripts/project_scan.py <folder> --board main.kicad_pcb --out design/intake.json --require-read  # 2 while a file is unread
+python3 -B <S>/scripts/run_checks.py <folder> --out design/gates/checks          # netlist, ERC, DRC, strict DRC, wiring, and every ledger that exists
+python3 -B <S>/scripts/ledger.py draft design/gates/netlist.xml --out design/ledger.json
+python3 -B <S>/scripts/ledger.py check design/ledger.json design/gates/netlist.xml --texts design/datasheets --graph design/board-graph.json
+python3 -B <S>/scripts/ledger.py diff design/baseline.xml design/gates/netlist.xml --plan design/change-plan.json
+```
+
+`run_checks.py <folder>` looks for `board-graph.json`, `ledger.json`, `intent.json`, `baseline.xml`, and `change-plan.json` in `design/`, and for datasheets in `design/datasheets/`. Files it cannot find appear as `NOT CHECKED`.
 
 ## 1. Gates, evidence, release manifest
 
@@ -68,7 +82,7 @@ python3 -B <S>/scripts/netlist_rules.py netlist.xml --rails design/rails.json --
 
 ```bash
 python3 -B <S>/scripts/pcb_audit.py proximity board.kicad_pcb design/proximity.json
-python3 -B <S>/scripts/pcb_audit.py mounting-holes board.kicad_pcb --radius-mm 5.0
+python3 -B <S>/scripts/pcb_audit.py mounting-holes board.kicad_pcb  # washer from the screw size in the footprint name; --radius-mm to set it
 python3 -B <S>/scripts/pcb_audit.py density board.kicad_pcb --grid-mm 10
 python3 -B <S>/scripts/pcb_audit.py trace-drop board.kicad_pcb design/trace-drop.json --oz 1.0 --temp-c 60
 python3 -B <S>/scripts/pcb_audit.py board-mate main.kicad_pcb daughter.kicad_pcb --dx 112 --dy 90 --pairs J1:J2,J3:J4

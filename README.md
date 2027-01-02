@@ -16,6 +16,21 @@ npx skills add bytarik/hardware-engineering-skills
 
 Then ask your agent: *"Use pcb-design to review this KiCad board."*
 
+## One command for a whole project
+
+```bash
+python3 skills/pcb-design/scripts/run_checks.py path/to/kicad-project
+```
+
+It finds the boards and every sheet, compares schematic, layout, and netlist, runs ERC and DRC, and then runs **DRC once more on a copy with every switched-off or lowered rule back on**. It ends with a list of what was not checked.
+
+That second DRC is there for a reason. Version 0.4.0 of a public 100 A battery board ([LibreSolar BMS C1](https://github.com/LibreSolar/bms-c1)) had copper 0.1 mm from a locating hole, and DRC said nothing because its copper-to-hole rule was 0. In one user's batch [that hole was plated and shorted 3.3 V to ground](https://github.com/LibreSolar/bms-c1/issues/55):
+
+```text
+REVIEW  [weak-rule] copper to hole (min_hole_clearance) is 0, so DRC does not test it
+[ERROR] hole_clearance (151.53, 107.89): hole clearance 0.2000 mm; actual 0.1050 mm
+```
+
 ## See it work in ten seconds
 
 The repository has a [small example board](examples/load-switch): 12-24 V in, a 5 V buck, a switched radio supply, and an infrared LED. Three resistors have the wrong value, which an electrical rules check cannot see.
@@ -47,6 +62,8 @@ Measured blind. People who write a checker always find the faults they thought o
 
 Read these with care. The boards stayed the same and pickers like the same faults, so later rounds repeat kinds the tool had learned. On kinds it had never seen it found 7 of 11 in round 2 and 1 of 3 in round 3. The tool still misses faults, and a clean result is not a guarantee. It does not judge comparator polarity, AC-coupling values, or control-loop stability, and it is only as good as the datasheet values it is given. A missing datasheet limit, a power part nobody calculated, and an unanswered question return `MISSING` and exit code 2, never a pass; things it could only judge in part are listed as `REVIEW`. Method, every fault, and every miss: [BLIND-TRIALS.md](BLIND-TRIALS.md).
 
+These scores belong to the code that was frozen for each round; what was added since has not been through a new blind round. A comparison with the faults that users of a public board reported, hits and misses, is in [BLIND-TRIALS.md](BLIND-TRIALS.md#a-public-board-against-its-own-history).
+
 \* Plus one violation that is real and that nobody had planted: a current-limit resistor chosen from the typical curve, so the worst-case switch trips 6 % below the planned load.
 
 ## What is inside
@@ -70,6 +87,9 @@ Through an agent, the agent fills `board-graph.json` from your datasheets and pa
 S=skills/pcb-design/scripts
 kicad-cli sch export netlist --format kicadxml -o netlist.xml board.kicad_sch
 
+python3 $S/project_scan.py path/to/project --md intake.md                # every board, sheet, and rule; what does not fit together
+python3 $S/ledger.py draft netlist.xml --out ledger.json                 # every pin to read, with reason and datasheet quote
+python3 $S/ledger.py diff old.xml new.xml                                # what a revision really changed
 python3 $S/netlist_rules.py netlist.xml                                   # wiring mistakes, no other input
 python3 $S/board_graph.py draft netlist.xml --out board-graph.json        # finds regulators, fuses, loads; you fill in the limits
 python3 $S/board_graph.py check board-graph.json netlist.xml --board board.kicad_pcb
@@ -85,6 +105,8 @@ All commands: [09-commands.md](skills/pcb-design/references/09-commands.md).
 
 | Script | Purpose |
 |---|---|
+| `project_scan.py` | Inventory of a project folder, scattered ones included: several boards, sheet tree with reused and missing sheets, schematic against layout and netlist, switched-off design rules, stale parts lists, notes that contradict the stackup, and a reading list that reopens when a file changes |
+| `ledger.py` | One entry per pin with reason and datasheet quote (quotes are looked up in the text, and pins reopen when the circuit beside them changes), and the real difference between two netlists against a change plan |
 | `gate_state.py` | 11-phase gate state machine with suffix-closed invalidation, evidence hashes, independent-reviewer enforcement, and SHA-256 release manifests |
 | `pcb_calc.py` | 15 deterministic calculators: `via`, `trace`, `kelvin`, `emc`, `divider`, `crystal`, `stub`, `snubber`, `reliability`, `creepage`, `therm`, `buck`, `filter`, `skew`, `pdn` |
 | `intent_check.py` | Verifies KiCad XML netlists against `must_connect` / `must_not_connect` / `must_be_open` intent assertions or flat pin maps |
@@ -94,7 +116,7 @@ All commands: [09-commands.md](skills/pcb-design/references/09-commands.md).
 | `netlist_rules.py` | Finds wiring mistakes with no input but the netlist: reversed diodes and FETs, swapped buses, USB-C CC, bootstrap, floating enable pins, and voltage limits. Prints its coverage. It sees wiring, not values or heat, so it does not replace `intent_check.py` |
 | `copper_solver.py` | Current flow in pours, tracks, and vias: voltage drop, the hardest-working via, and local current density, with a grid error band |
 | `board_graph.py` (+ `bg_checks.py`, `bg_physics.py`, `bg_postlayout.py`) | Solves the whole board from netlist, datasheet limits, and layout: rail voltages and currents, part stress, pin levels and back-feed, ripple, temperature, copper, voltage spacing, and single faults. Cross-checked with `ngspice`. [What goes in](skills/pcb-design/assets/board-graph-schema.md) |
-| `run_checks.py` | Runs a JSON list of checks in parallel and writes one verdict plus JSON and SARIF reports |
+| `run_checks.py` | Checks a project folder without a config, strict DRC included, or runs a JSON list of checks; one verdict plus JSON and SARIF reports |
 | `assembly_prep.py` | JLCPCB `cpl-fix` (rotation/centroid offset, orientation audit CSV, inch-scale trap rejection) and `lcsc-check` (live API or `--mock-json`) |
 | `datasheet_lookup.py` | Offline canonical OCM datasheet/errata/PCN URL builder & 4-region distributor/search-query generator (`urls` and `bom-plan`) |
 | `validate_skill.py` | Validates Agent Skills frontmatter, symlinks, balanced Markdown links, single-level references, placeholders, Python syntax, and executable bits |

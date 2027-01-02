@@ -1715,9 +1715,10 @@ def check_c4_stress(g: BoardGraph, target_block: str | None = None) -> CheckSumm
                         add("MISSING", name, "clamp-vabs", f"{ref}: v_abs_max (or vds_max) missing for {', '.join(r for v, r in weak if v is None)}")
                     else:
                         v_min_prot, ref_min = min((float(v), r) for v, r in weak)
+                        others = [f"{r} {float(v):g} V" for v, r in sorted(weak, key=lambda x: (float(x[0]), x[1])) if float(v) < float(p["vc_max"]) and r != ref_min]
                         if float(p["vc_max"]) > v_min_prot:
                             add("VIOLATION", name, "tvs-clamp-too-high",
-                                f"{ref} clamps at V_C={p['vc_max']:g} V > {ref_min} {'v_abs_max' if g.nodes[ref_min].limits.get('v_abs_max') else 'vds_max'} {v_min_prot:g} V")
+                                f"{ref} clamps at V_C={p['vc_max']:g} V > {ref_min} {'v_abs_max' if g.nodes[ref_min].limits.get('v_abs_max') else 'vds_max'} {v_min_prot:g} V" + (f", also {', '.join(others[:6])}" if others else ""))
             if bt in ("buck", "boost", "linear"):
                 check_feedback(b)
         except Uncheckable as exc:
